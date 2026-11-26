@@ -41,17 +41,26 @@ export function createGitTools(runContext?: Pick<RunGitExecutionContext, "forCal
       },
     },
     {
-      definition: definition("git.diff", "Read a Git patch without changing state", true),
+      definition: definition("git.diff", "Read a Git patch without changing state. Pass statOnly: true for a file-change summary or paths: [...] to scope large diffs to specific files.", true),
       validate: objectInput,
       assessAccess: () => readAccess("git.diff"),
       execute: async (input, context) => {
-        const args = ["diff", "--no-ext-diff", "--full-index"];
+        const args = ["diff", "--no-ext-diff"];
+        if (input.statOnly === true) args.push("--stat");
+        else args.push("--full-index");
         if (input.staged === true) args.push("--cached");
         if (input.base !== undefined) {
           if (!validRevision(input.base)) return invalidRevision();
           args.push(input.base);
         }
-        args.push("--");
+        const paths: string[] = [];
+        if (input.paths !== undefined) {
+          if (!Array.isArray(input.paths) || input.paths.length > 50 || input.paths.some((p) => !validRevisionPath(p))) {
+            return failure("invalid_path", "paths must be an array of up to 50 valid workspace-relative paths.");
+          }
+          paths.push(...(input.paths as string[]));
+        }
+        args.push("--", ...paths);
         const output = await git(runContext, context, args, false, 64 * 1024 * 1024);
         return { content: [{ type: "text", text: output.stdout }], isError: false };
       },
@@ -196,6 +205,12 @@ export function createGitTools(runContext?: Pick<RunGitExecutionContext, "forCal
             "Workers may commit only to runner-owned task branches."
           );
         }
+        // Rebuild the worktree index from HEAD under the Runner's isolated Git policy before
+        // `git add -A`. If an ambient worker shell command staged CRLF files with Windows
+        // `core.autocrlf=true`, stale LF index entries would otherwise survive `git add -A` and
+        // commit a tree that differs from `captureWorkingTreeIdentity` (falsely marking fresh
+        // evidence stale on `submit_task`).
+        await git(runContext, context, ["read-tree", "HEAD"]);
         await git(runContext, context, ["add", "-A"]);
         const changed = await git(runContext, context, ["diff", "--cached", "--quiet"], true);
         if (changed.exitCode === 0) {
@@ -236,6 +251,8 @@ function gitSchema(name: string): Record<string, unknown> {
         {
           staged: { type: "boolean" },
           base: { type: "string", minLength: 1 },
+          statOnly: { type: "boolean" },
+          paths: { type: "array", maxItems: 50, items: { type: "string", minLength: 1 } },
         },
         []
       );

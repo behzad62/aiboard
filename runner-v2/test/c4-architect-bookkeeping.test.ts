@@ -304,7 +304,9 @@ test("C4: docs-v2 planning turn drops templates, keeps one write line, carries t
           : line)
         // VF5: the Architect may run commands while planning, in its disposable copy.
         .map((line) => line.startsWith("No worker starts until the plan is ready")
-          ? "No worker starts until the plan is ready, and plan-only runs never start workers. Outside plan-only runs you may run commands while planning, in your disposable copy, to learn how the project builds, tests and behaves before you plan."
+          ? "No worker starts until the plan is ready, and plan-only runs never start workers. Outside plan-only runs you may run commands while planning, in your disposable copy, to learn how the project builds, tests and behaves before you plan.\n" +
+            "Batch independent read-only inspections in parallel instead of issuing one small read/search per turn, and move to persist_planning_ledger and draft_planning_plan promptly once the requirements and verification layout are understood.\n" +
+            "Keep draft_planning_plan concise (short task titles, focused descriptions and acceptance criteria without repeating full spec prose) so reasoning plus the complete JSON arguments fit comfortably within the model output token cap."
           : line)
         .join("\n"),
     );

@@ -458,3 +458,32 @@ test("only processes the run's stores record as released for good are named for 
   const named = releasedWindowsJobRecords(runId, settled, streaming).map((entry) => entry.processId).sort();
   assert.deepEqual(named, ["process_cleaned", "process_launch", "process_session"]);
 });
+
+test("retention yields to the event loop across record batches so concurrent timers and process retirement are not starved", async () => {
+  const f = fixture();
+  try {
+    const count = 48;
+    const released = Array.from({ length: count }, (_, index) => {
+      const processId = `process_batch_${index}`;
+      f.write({ processId });
+      return f.named(processId);
+    });
+    const host = f.host();
+    let timerTicks = 0;
+    let retentionDone = false;
+    const retention = host.retireReleasedRecords!({ runId, released }).then((result) => {
+      retentionDone = true;
+      return result;
+    });
+    // Without setImmediate yields between disk-backed records, every record's synchronous SQLite lock check,
+    // fsync and rmSync would run inside the microtask queue before a single setImmediate turn could fire.
+    await new Promise<void>((resolveImmediate) => setImmediate(() => {
+      if (!retentionDone) timerTicks += 1;
+      resolveImmediate();
+    }));
+    const result = await retention;
+    assert.deepEqual(result, { deleted: count, kept: 0 });
+    assert.ok(timerTicks >= 1, "retention must yield to the event loop before finishing all disk-backed records");
+  } finally { f.close(); }
+});
+

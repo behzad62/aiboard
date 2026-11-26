@@ -354,12 +354,19 @@ export function createFilesystemTools(
         if (deniedList) return deniedList;
         const depth = integer(input.maxDepth, 1, 0, 20);
         const entries: Array<{ path: string; type: string }> = [];
-        if (options.repository && context.workspacePath) {
+        let snapshotTruncated = false;
+        if (options.repository && context.workspacePath && isWithin(context.workspacePath, root)) {
+          const prefix = normalizeDisplayPath(context.workspacePath, root);
           const snapshot = await options.repository.snapshot(
             context.workspacePath,
-            { maxEntries: Math.min(20_000, maxEntries) },
+            {
+              maxEntries: 20_000,
+              ...(prefix && prefix !== "." ? { pathPrefix: prefix } : {}),
+              classify: false,
+            },
             context.signal,
           );
+          snapshotTruncated = snapshot.truncated;
           entries.push(...repositoryListEntries(
             snapshot.entries,
             context.workspacePath,
@@ -379,7 +386,7 @@ export function createFilesystemTools(
           ? await filterHiddenListEntries(context, entries, options.hiddenPaths)
           : entries;
         visibleEntries.sort((left, right) => left.path.localeCompare(right.path));
-        return { content: [json({ entries: visibleEntries, truncated: entries.length >= maxEntries })], isError: false };
+        return { content: [json({ entries: visibleEntries, truncated: snapshotTruncated || entries.length >= maxEntries })], isError: false };
       },
     },
     {
@@ -407,8 +414,8 @@ export function createFilesystemTools(
         }
         let include: ((path: string) => boolean) | undefined, exclude: ((path: string) => boolean) | undefined;
         try {
-          include = compileGlobs(input.include as unknown[] | undefined, "include");
-          exclude = compileGlobs(input.exclude as unknown[] | undefined, "exclude");
+          include = compileGlobs(input.include as unknown[] | string | undefined, "include");
+          exclude = compileGlobs(input.exclude as unknown[] | string | undefined, "exclude");
         } catch (cause) {
           return error("invalid_glob", cause instanceof Error ? cause.message : "Invalid glob.");
         }
@@ -453,8 +460,28 @@ export function createFilesystemTools(
             candidates.push({ absolutePath: path, displayPath: display });
           };
           if (rootDetails.isFile()) await admit(root);
-          else if (options.repository && context.workspacePath) {
-            const snapshot = await options.repository.snapshot(context.workspacePath, { includeIgnored: input.includeIgnored === true, maxEntries: 20_000 }, context.signal);
+          else if (options.repository && context.workspacePath && isWithin(context.workspacePath, root)) {
+            const prefix = normalizeDisplayPath(context.workspacePath, root);
+            const classifyPath = include || exclude
+              ? (relativePath: string) => {
+                  const candidatePath = resolve(context.workspacePath!, relativePath);
+                  if (!isWithin(root, candidatePath)) return false;
+                  const display = displayPath(context, candidatePath);
+                  if (include && !include(display)) return false;
+                  if (exclude && exclude(display)) return false;
+                  return true;
+                }
+              : undefined;
+            const snapshot = await options.repository.snapshot(
+              context.workspacePath,
+              {
+                includeIgnored: input.includeIgnored === true,
+                maxEntries: 20_000,
+                ...(prefix && prefix !== "." ? { pathPrefix: prefix } : {}),
+                ...(classifyPath ? { classifyPath } : {}),
+              },
+              context.signal,
+            );
             source = snapshot.source; snapshotTruncated = snapshot.truncated;
             const entries = [...snapshot.entries].sort((left, right) => left.path.localeCompare(right.path));
             for (const entry of entries) {

@@ -195,6 +195,10 @@ export interface BuildToolObservation {
   occurredAt: string;
   isError?: boolean;
   errorCode?: string;
+  errorMessage?: string;
+  errorDetail?: string;
+  targetPath?: string;
+  durationMs?: number;
 }
 
 export interface BuildCapabilitiesObservation {

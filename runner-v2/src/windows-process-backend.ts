@@ -37,6 +37,17 @@ export class WindowsBatchLaunchUnavailableError extends Error {
   }
 }
 
+export class WindowsBatchUnsafeArgumentError extends Error {
+  readonly code = "windows_batch_unsafe_argument";
+  constructor() {
+    super(
+      "Unsafe .cmd/.bat argument rejected before launch. Batch shims support ordinary argv values " +
+      "(including spaces), but not cmd.exe metacharacters. Invoke the underlying .exe for arbitrary argument data.",
+    );
+    this.name = "WindowsBatchUnsafeArgumentError";
+  }
+}
+
 export class WindowsProcessBackend extends NativeOwnedProcessBackend {
   private readonly windowsBatchArgv: ProcessHostSemanticFact;
   constructor(options: WindowsProcessBackendOptions = {}) {
@@ -389,6 +400,9 @@ export class WindowsJobObjectProcessBackend implements ProcessBackend {
   }
 }
 
+/** Matches cmd.exe metacharacters rejected by BuildBatchLaunch and portable-process-child.mjs. */
+const WINDOWS_BATCH_UNSAFE_ARGUMENT = /["%!^&|<>()\r\n]/;
+
 /**
  * The batch rule both Windows backends apply to the executable they launch: a `.cmd` or `.bat` path is refused
  * unless this host's batch-argv fact is `verified`. Pure; it reads only the path's extension. CW5a: the managed
@@ -400,13 +414,43 @@ export function assertWindowsBatchLaunchAvailable(executable: string, fact: Proc
     throw new WindowsBatchLaunchUnavailableError();
 }
 
+export function assertWindowsBatchArgumentsSafe(executable: string, args: readonly string[]): void {
+  const extension = extname(executable).toLowerCase();
+  if (extension !== ".cmd" && extension !== ".bat") return;
+  for (const argument of args) {
+    if (WINDOWS_BATCH_UNSAFE_ARGUMENT.test(argument)) {
+      throw new WindowsBatchUnsafeArgumentError();
+    }
+  }
+}
+
+/**
+ * Checks a Windows launch intent (explicit `.cmd`/`.bat` or extensionless PATH-resolved `.cmd`/`.bat`)
+ * before durable streaming launch state (`begin_launch`) is recorded.
+ */
+export function assertWindowsBatchArgumentsSafeForLaunch(
+  intent: Pick<ProcessLaunchRequest["intent"], "executable" | "arguments" | "workingDirectory">,
+  environment: Readonly<Record<string, string>>,
+): void {
+  assertWindowsBatchArgumentsSafe(intent.executable, intent.arguments);
+  if (extname(intent.executable)) return;
+  const canonical = canonicalizeWindowsResolutionEnvironment({
+    intent: intent as ProcessLaunchRequest["intent"],
+    environment,
+  } as ProcessLaunchRequest);
+  const resolved = resolveWindowsExecutable(canonical);
+  if (resolved) assertWindowsBatchArgumentsSafe(resolved, intent.arguments);
+}
+
 function assertWindowsBatchSemantics(request: ProcessLaunchRequest, fact: ProcessHostSemanticFact): ProcessLaunchRequest {
   request = canonicalizeWindowsResolutionEnvironment(request);
   assertWindowsBatchLaunchAvailable(request.intent.executable, fact);
+  assertWindowsBatchArgumentsSafe(request.intent.executable, request.intent.arguments);
   if (extname(request.intent.executable)) return request;
   const resolved = resolveWindowsExecutable(request);
   if (!resolved) return request;
   assertWindowsBatchLaunchAvailable(resolved, fact);
+  assertWindowsBatchArgumentsSafe(resolved, request.intent.arguments);
   return { ...request, intent: { ...request.intent, executable: resolved } };
 }
 

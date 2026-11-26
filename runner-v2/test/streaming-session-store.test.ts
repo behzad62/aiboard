@@ -2052,3 +2052,53 @@ for (const backend of ["memory", "sqlite"] as const) for (const fault of [
     assert.deepEqual(kernel.store.readOutputCheckpoint("stream-1"), checkpoint);
   }
 });
+
+test("observe_verified_quiescence resolves only an exact workload_outcome_unknown blocker under current fence", () => {
+  const kernel = createInMemoryStreamingSessionStore();
+  const writer = getStreamingSessionStoreWriter(kernel);
+  let record = claimCurrentCleanup(writer);
+  record = writer.apply({
+    type: "begin_cleanup_resource", sessionId: "stream-1", expectedRevision: record.revision,
+    ownerId: "owner-1", fencingToken: 1, effectId: "cleanup-1", resource: "workload_quiescence",
+    startedAt: "2026-08-29T00:00:03.000Z", deadlineAt: "2026-08-29T00:00:30.000Z",
+    at: "2026-08-29T00:00:03.000Z",
+  });
+  const attempt = cleanupResources(record as unknown as Record<string, unknown>)[0]!.attempt as { attemptId: string; ownerId: string; fencingToken: number };
+  record = writer.apply({
+    type: "settle_cleanup_resource", sessionId: "stream-1", expectedRevision: record.revision,
+    ownerId: "owner-1", fencingToken: 1, effectId: "cleanup-1", resource: "workload_quiescence",
+    attemptId: attempt.attemptId, attemptOwnerId: attempt.ownerId, attemptFencingToken: attempt.fencingToken,
+    result: "blocked", blocker: { code: "workload_outcome_unknown", message: "Workload quiescence could not be verified." },
+    at: "2026-08-29T00:00:04.000Z",
+  });
+  assert.equal(record.state, "cleanup_blocked");
+  // Blind retry must still be refused.
+  assert.throws(() => writer.apply({
+    type: "retry_cleanup_resource", sessionId: "stream-1", expectedRevision: record.revision,
+    ownerId: "owner-1", fencingToken: 1, effectId: "cleanup-1", resource: "workload_quiescence",
+    at: "2026-08-29T00:00:05.000Z",
+  }), StreamingSessionStoreError);
+  const fact = cleanupResources(record as unknown as Record<string, unknown>)[0]!;
+  // Stale fence or wrong identity is rejected.
+  assert.throws(() => writer.apply({
+    type: "observe_verified_quiescence", sessionId: "stream-1", expectedRevision: record.revision,
+    ownerId: "owner-1", fencingToken: 2, effectId: "cleanup-1", resourceIdentity: fact.identity,
+    at: "2026-08-29T00:00:05.000Z", deadlineAt: "2026-08-29T00:10:00.000Z",
+  }), StreamingSessionStoreError);
+  assert.throws(() => writer.apply({
+    type: "observe_verified_quiescence", sessionId: "stream-1", expectedRevision: record.revision,
+    ownerId: "owner-1", fencingToken: 1, effectId: "cleanup-1", resourceIdentity: "workload:wrong",
+    at: "2026-08-29T00:00:05.000Z", deadlineAt: "2026-08-29T00:10:00.000Z",
+  }), StreamingSessionStoreError);
+  // Exact observed verification advances workload_quiescence to verified and returns session to cleanup_pending.
+  const observed = writer.apply({
+    type: "observe_verified_quiescence", sessionId: "stream-1", expectedRevision: record.revision,
+    ownerId: "owner-1", fencingToken: 1, effectId: "cleanup-1", resourceIdentity: fact.identity,
+    at: "2026-08-29T00:00:05.000Z", deadlineAt: "2026-08-29T00:10:00.000Z",
+  });
+  assert.equal(observed.state, "cleanup_pending");
+  const after = cleanupResources(observed as unknown as Record<string, unknown>)[0]!;
+  assert.equal(after.status, "verified");
+  assert.equal(after.attempts, 1);
+  assert.equal(after.blocker, undefined);
+});

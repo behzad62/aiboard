@@ -4,8 +4,10 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 
 import {
+  collectJsTsStaticImportClosure,
   computeAffectedTests,
   detectWideningTriggers,
+  extractJsTsImportSpecifiers,
   isDocumentationPath,
   isRunnableTestFile,
   followLspReferences,
@@ -1259,4 +1261,120 @@ test("R11: long cross-project openers fail closed; configure lists and Allman pr
     const files = new Map<string, string>([settings, ["build.gradle", root], ["app/build.gradle", "dependencies {\n  implementation project(':core')\n}"]]);
     assert.equal(parseMavenGradleGraph(files)?.edgesUnknown, undefined, root);
   }
+});
+
+test(".mts and .cts source and test files do not trigger unknown-file-type widening and work in module graph", () => {
+  for (const file of [
+    "scripts/test-runner-effort-parity.mts",
+    "src/util.mts",
+    "src/legacy.cts",
+    "packages/a/test/a.test.mts",
+    "packages/a/test/b.spec.cts",
+  ]) {
+    assert.deepEqual(detectWideningTriggers([file]), [], file);
+    assert.equal(isDocumentationPath(file), false, file);
+  }
+  assert.equal(isRunnableTestFile("scripts/test-runner-effort-parity.mts"), true);
+  assert.equal(isRunnableTestFile("packages/a/test/a.test.mts"), true);
+  assert.equal(isRunnableTestFile("packages/a/test/b.spec.cts"), true);
+  assert.equal(isRunnableTestFile("packages/a/src/helper_test.cts"), true);
+  assert.equal(isRunnableTestFile("packages/a/src/util.mts"), false);
+  assert.equal(isRunnableTestFile("packages/a/src/legacy.cts"), false);
+
+  const fileContents = new Map([
+    ["package.json", JSON.stringify({ workspaces: ["packages/*"] })],
+    ["packages/a/package.json", JSON.stringify({ name: "a" })],
+    ["packages/b/package.json", JSON.stringify({ name: "b", dependencies: { a: "*" } })],
+    ["packages/c/package.json", JSON.stringify({ name: "c" })],
+  ]);
+  const allFiles = [
+    "packages/a/src/util.mts",
+    "packages/a/src/legacy.cts",
+    "packages/a/test/util.test.mts",
+    "packages/b/test/consumer.spec.cts",
+    "packages/c/test/unrelated.test.mts",
+  ];
+  const result = computeAffectedTests({
+    changedFiles: ["packages/a/src/util.mts", "packages/a/src/legacy.cts"],
+    moduleGraph: { allFiles, fileContents },
+    fullSuiteTests: ["packages/a/test/util.test.mts", "packages/b/test/consumer.spec.cts", "packages/c/test/unrelated.test.mts"],
+  });
+  assert.equal(result.widened, false);
+  assert.deepEqual(result.wideningReasons, []);
+  assert.equal(result.rung, "module_graph");
+  assert.deepEqual(result.tests, ["packages/a/test/util.test.mts", "packages/b/test/consumer.spec.cts"]);
+});
+
+test("collectJsTsStaticImportClosure resolves .mts/.cts/.ts/.js imports transitively and fails closed on ambiguity", () => {
+  const sources = new Map<string, string>([
+    ["test/a.test.mts", [
+      'import test from "node:test";',
+      'import type { IgnoredType } from "../src/type-only.ts";',
+      'import { run } from "../src/entry.mjs";',
+      '// import { commented } from "../src/unrelated.ts";',
+      'const fixture = `import { fake } from "../src/unrelated.ts"`;',
+      'const regex = /[\'"]from[\'"]/;',
+      'export const note = fixture + String(regex);',
+    ].join("\n")],
+    ["src/entry.mts", [
+      'export { helper } from "./helper";',
+      'const cjs = require("./legacy.cjs");',
+      'export function run() { return cjs; }',
+    ].join("\n")],
+    ["src/helper/index.mts", [
+      'import { aliased } from "@/lib/shared";',
+      'export const helper = () => aliased;',
+    ].join("\n")],
+    ["src/legacy.cts", 'module.exports = { ok: true };\n'],
+    ["lib/shared.ts", 'export const aliased = 42;\n'],
+    ["src/type-only.ts", 'export interface IgnoredType { x: number }\n'],
+    ["src/unrelated.ts", 'export const unused = 0;\n'],
+  ]);
+  const allFiles = [...sources.keys(), "tsconfig.json"];
+  const fileContents = new Map<string, string>([
+    ["tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } })],
+  ]);
+
+  const closure = collectJsTsStaticImportClosure({
+    entryFiles: ["test/a.test.mts"],
+    allFiles,
+    fileContents,
+    readFile: (path) => sources.get(path),
+  });
+  if (!closure.complete) assert.fail(closure.reason);
+  assert.deepEqual([...closure.files].sort(), [
+    "lib/shared.ts",
+    "src/entry.mts",
+    "src/helper/index.mts",
+    "src/legacy.cts",
+    "test/a.test.mts",
+  ]);
+  assert.equal(closure.files.has("src/type-only.ts"), false, "type-only imports are erased at runtime");
+  assert.equal(closure.files.has("src/unrelated.ts"), false, "comments and template fixtures are ignored");
+
+  // Unresolved relative import (e.g. compiled dist output) fails closed.
+  const distSources = new Map<string, string>([
+    ["test/dist.test.mjs", 'import { clamp } from "../dist/calc.js";\n'],
+  ]);
+  const unresolved = collectJsTsStaticImportClosure({
+    entryFiles: ["test/dist.test.mjs"],
+    allFiles: ["test/dist.test.mjs", "src/calc.ts"],
+    readFile: (path) => distSources.get(path),
+  });
+  assert.equal(unresolved.complete, false);
+
+  // Non-literal dynamic import in a test file fails closed; method `this.require(...)` does not.
+  const dynSources = new Map<string, string>([
+    ["test/dyn.test.ts", 'const target = "./a.js"; const m = await import(target);\n'],
+  ]);
+  const dynamicTest = collectJsTsStaticImportClosure({
+    entryFiles: ["test/dyn.test.ts"],
+    allFiles: ["test/dyn.test.ts"],
+    readFile: (path) => dynSources.get(path),
+  });
+  assert.equal(dynamicTest.complete, false);
+
+  const methodSpecs = extractJsTsImportSpecifiers("class X { private async require(id: string) { return this.require(id); } }\n");
+  assert.equal(methodSpecs.hasDynamicImport, false);
+  assert.deepEqual(methodSpecs.specifiers, []);
 });

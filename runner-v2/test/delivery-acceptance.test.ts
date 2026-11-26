@@ -315,6 +315,7 @@ interface HarnessOptions {
   reviewerRuntimeIds?: string[];
   authorRuntimeId?: string;
   reviewer?: ScriptedReviewer;
+  modelsByRuntimeId?: ReadonlyMap<string, AgentModel>;
   architect?: ArchitectScript;
   changedPaths?: (taskId: string, attempt: number) => string[];
   boundaryOutcome?: (taskId: string, call: number) => "passed" | "failed" | "unknown" | "not_run";
@@ -391,7 +392,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
     architectRuntimeId: options.architectRuntimeId ?? "architect-runtime",
     router,
     candidates,
-    models: new Map(candidates.map((candidate) => [candidate.runtimeId, reviewer])),
+    models: options.modelsByRuntimeId ?? new Map(candidates.map((candidate) => [candidate.runtimeId, reviewer])),
     reviewerRuntimeIds: options.reviewerRuntimeIds ?? ["reviewer-runtime"],
     sessions,
     ledger,
@@ -971,6 +972,92 @@ test("retry: a provider failure pauses with a delivery reason and resume opens a
   }
 });
 
+test("failover: a usage-limit provider error cools down the primary reviewer and completes on the fallback reviewer without pausing", async () => {
+  const candidates: AgentRuntimeCandidate[] = [
+    { runtimeId: "architect-runtime", providerId: "architect", modelId: "architect-model", capabilities: ["code"], priority: 1 },
+    { runtimeId: "author-runtime", providerId: "author", modelId: "author-model", capabilities: ["code"], priority: 2 },
+    { runtimeId: "primary-reviewer", providerId: "chatgpt", modelId: "gpt-6.2-sol", capabilities: ["code"], priority: 3 },
+    { runtimeId: "fallback-reviewer", providerId: "fallback", modelId: "fallback-model", capabilities: ["code"], priority: 4 },
+  ];
+  let primaryCalls = 0;
+  const primaryModel: AgentModel = {
+    complete: async () => {
+      primaryCalls += 1;
+      throw new Error(
+        "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key",
+      );
+    },
+  };
+  const fallbackReviewer = new ScriptedReviewer({ inspect: true });
+  const harness = createHarness({
+    candidates,
+    reviewerRuntimeIds: ["primary-reviewer", "fallback-reviewer"],
+    reviewer: fallbackReviewer,
+    modelsByRuntimeId: new Map<string, AgentModel>([
+      ["architect-runtime", fallbackReviewer],
+      ["author-runtime", fallbackReviewer],
+      ["primary-reviewer", primaryModel],
+      ["fallback-reviewer", fallbackReviewer],
+    ]),
+  });
+  try {
+    await harness.until(accepted("T1"));
+    const projection = harness.projection();
+    assert.equal(projection.status, "running");
+    assert.equal(primaryCalls, 1, "primary reviewer is cooled down after its usage-limit failure");
+    const review = projection.delivery!.reviews.T1!;
+    assert.equal(review.stage, "completed");
+    assert.equal(review.reviewerRuntimeId, "fallback-reviewer");
+    assert.equal(review.generation, 2);
+    assert.equal(projection.delivery!.reviewHistory.T1![0]!.reviewerRuntimeId, "primary-reviewer");
+    assert.equal(projection.delivery!.reviewHistory.T1![0]!.stage, "abandoned");
+  } finally {
+    harness.close();
+  }
+});
+
+test("failover: transient provider errors never ping-pong and reach the third reviewer candidate without pausing", async () => {
+  const candidates: AgentRuntimeCandidate[] = [
+    { runtimeId: "architect-runtime", providerId: "architect", modelId: "architect-model", capabilities: ["code"], priority: 1 },
+    { runtimeId: "author-runtime", providerId: "author", modelId: "author-model", capabilities: ["code"], priority: 2 },
+    { runtimeId: "first-reviewer", providerId: "chatgpt", modelId: "gpt-6.2-sol", capabilities: ["code"], priority: 3 },
+    { runtimeId: "second-reviewer", providerId: "copilot", modelId: "mai-code-2", capabilities: ["code"], priority: 4 },
+  ];
+  let firstCalls = 0;
+  let secondCalls = 0;
+  const transientModel = (onCall: () => void): AgentModel => ({
+    complete: async () => {
+      onCall();
+      throw new Error("fetch failed");
+    },
+  });
+  const thirdReviewer = new ScriptedReviewer({ inspect: true });
+  const harness = createHarness({
+    candidates,
+    reviewerRuntimeIds: ["first-reviewer", "second-reviewer", "architect-runtime"],
+    reviewer: thirdReviewer,
+    modelsByRuntimeId: new Map<string, AgentModel>([
+      ["architect-runtime", thirdReviewer],
+      ["author-runtime", thirdReviewer],
+      ["first-reviewer", transientModel(() => { firstCalls += 1; })],
+      ["second-reviewer", transientModel(() => { secondCalls += 1; })],
+    ]),
+  });
+  try {
+    await harness.until(accepted("T1"));
+    const projection = harness.projection();
+    assert.equal(projection.status, "running");
+    assert.equal(firstCalls, 1, "first reviewer is tried once without ping-ponging");
+    assert.equal(secondCalls, 1, "second reviewer is tried once without ping-ponging");
+    const review = projection.delivery!.reviews.T1!;
+    assert.equal(review.stage, "completed");
+    assert.equal(review.reviewerRuntimeId, "architect-runtime");
+    assert.equal(review.generation, 3);
+  } finally {
+    harness.close();
+  }
+});
+
 test("acceptance and phases: forged acceptance is refused, phase acceptance binds the plan revision, readiness stays honest", async () => {
   const harness = createHarness();
   try {
@@ -1430,6 +1517,15 @@ test("real counts: the report plan enables only real reporter flags and names un
     assert.match(plan("node -e 0").unsupported!, /not a test runner/);
     assert.equal(plan("mocha", { "mocha-junit-reporter": "1.0.0" }).runner, "mocha");
     assert.match(plan("go test ./...").unsupported!, /go test -json/);
+    const directTsx = planTestReport({
+      checkoutPath: root,
+      command: { label: "Runner V2 verification contract tests", executable: "npx", args: ["--no", "--", "tsx", "--test", "--test-concurrency=1", "runner-v2/test/a.test.ts"] },
+      reportName: "directtsx",
+    });
+    assert.equal(directTsx.runner, "tsx --test");
+    assert.equal(directTsx.format, "junit");
+    assert.equal(directTsx.reportPath, ".aiboard-report-directtsx.xml");
+    assert.match(directTsx.command!.environment!.NODE_OPTIONS!, /--test-reporter=junit/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

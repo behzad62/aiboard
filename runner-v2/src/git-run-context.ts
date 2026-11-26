@@ -10,8 +10,9 @@ import { assertCurrentConsumedExecutionGrantClaims, registerConsumedExecutionGra
   type ExecutionGrantAuthority, type ExecutionGrantBinding, type OpaqueExecutionGrant } from "./execution-grants.js";
 import type { GitCommandOptions } from "./git-command.js";
 import { createRuntimeGitCommandRunner, type GitCommandAuthorization, type GitCommandRunner } from "./git-runtime-runner.js";
-import type { OneShotCommandExecutor, OneShotCommandRequest, OneShotCommandResult } from "./one-shot-command-executor.js";
+import { propagatePreCapturedWorkingTree, type OneShotCommandExecutor, type OneShotCommandRequest, type OneShotCommandResult } from "./one-shot-command-executor.js";
 import { isTrustedRunnerHostAliasResolution } from "./runner-capabilities-config.js";
+import { suffixedVerificationWorkspaceId } from "./verification-workspace.js";
 
 export type GitLifecyclePurpose = "baseline" | "workspace" | "integration" | "verification" | "inspection" | "cleanup";
 
@@ -53,7 +54,7 @@ interface CallScope {
 // Closed trusted mechanics, not a generic pre-run process purpose. Model-facing
 // Git still uses its ToolBroker grant. Task9 owns additional indirect-execution
 // hardening; this boundary already denies network verbs for internal mechanics.
-const INSPECTION = new Set(["rev-parse", "symbolic-ref", "status", "show", "diff", "ls-files", "ls-tree", "log", "cat-file", "rev-list", "merge-base", "diff-tree", "for-each-ref"]);
+const INSPECTION = new Set(["rev-parse", "symbolic-ref", "status", "show", "diff", "ls-files", "ls-tree", "log", "cat-file", "rev-list", "merge-base", "diff-tree", "for-each-ref", "grep"]);
 const MECHANICAL = new Set([...INSPECTION, "branch", "init", "read-tree", "add", "write-tree", "commit-tree", "update-ref", "reset", "worktree", "checkout", "switch", "commit", "merge", "merge-tree", "cherry-pick", "clean", "apply", "mktree", "update-index"]);
 const PURPOSES = new Set<GitLifecyclePurpose>(["baseline", "workspace", "integration", "verification", "inspection", "cleanup"]);
 
@@ -177,7 +178,9 @@ export function createRunGitExecutionContext(input: RunGitExecutionContextOption
         ...(request.explicitEnvironment ? { explicitEnvironment: Object.freeze({ ...request.explicitEnvironment }) } : {}) });
       const authorization = await authorizeCall(ownedCallFor(context), fixed.workingDirectory);
       let failed = false; let primary: unknown; let result: OneShotCommandResult | undefined;
-      try { result = await input.execution.execute({ ...fixed, workingDirectory: authorization.workingDirectory!, context: authorization.context }); }
+      const executeRequest: OneShotCommandRequest = { ...fixed, workingDirectory: authorization.workingDirectory!, context: authorization.context };
+      propagatePreCapturedWorkingTree(request, executeRequest);
+      try { result = await input.execution.execute(executeRequest); }
       catch (error) { failed = true; primary = error; }
       try { await authorization.release(); }
       catch (error) { throw new AggregateError(failed ? [primary, error] : [error], "Call command authorization cleanup failed."); }
@@ -194,6 +197,9 @@ export function createRunGitExecutionContext(input: RunGitExecutionContextOption
         if (purpose === "inspection" && options.args[0] === "symbolic-ref" &&
             (options.args.includes("--delete") || options.args.includes("-d") || options.args.slice(1).filter((argument) => !argument.startsWith("-")).length !== 1))
           throw new Error("Git inspection cannot mutate a symbolic ref.");
+        if (purpose === "inspection" && options.args[0] === "grep" &&
+            options.args.some((argument) => argument === "-O" || argument === "--open-files-in-pager" || argument.startsWith("--open-files-in-pager=") || argument === "--ext-diff" || argument === "--no-index" || argument === "--textconv"))
+          throw new Error("Git inspection grep cannot invoke external pagers or out-of-tree scans.");
         const canonicalRoots = await Promise.all(roots.map(canonicalDeclaredRoot));
         const workingDirectory = await ownedDirectory(options.cwd, canonicalRoots);
         input.assertOpen();
@@ -246,16 +252,16 @@ export function gitWorkingRootsForRun(projectRoot: string, stateDirectory: strin
     join(resolve(stateDirectory), "verifier-workspaces", segment(12, "run")),
     // T6a: the deliverable-review and integrated-boundary checkouts
     // (VerificationWorkspaceManager suffixes "delivery-review"/"delivery-boundary").
-    join(resolve(stateDirectory), "verifier-workspaces", `${segment(12, "run")}-${suffixSegment("delivery-review")}`),
-    join(resolve(stateDirectory), "verifier-workspaces", `${segment(12, "run")}-${suffixSegment("delivery-boundary")}`),
-    join(resolve(stateDirectory), "verifier-workspaces", `${segment(12, "run")}-${suffixSegment("test-integrity-baseline")}`),
+    join(resolve(stateDirectory), "verifier-workspaces", suffixedVerificationWorkspaceId(runId, "delivery-review")),
+    join(resolve(stateDirectory), "verifier-workspaces", suffixedVerificationWorkspaceId(runId, "delivery-boundary")),
+    join(resolve(stateDirectory), "verifier-workspaces", suffixedVerificationWorkspaceId(runId, "test-integrity-baseline")),
     // The independent-verifier baseline expectations checkout and the
     // architect-commands checkout use the same suffixed layout; without
     // their exact roots every post-snapshot verifier run is refused.
-    join(resolve(stateDirectory), "verifier-workspaces", `${segment(12, "run")}-${suffixSegment("baseline")}`),
-    join(resolve(stateDirectory), "verifier-workspaces", `${segment(12, "run")}-${suffixSegment("architect-commands")}`),
+    join(resolve(stateDirectory), "verifier-workspaces", suffixedVerificationWorkspaceId(runId, "baseline")),
+    join(resolve(stateDirectory), "verifier-workspaces", suffixedVerificationWorkspaceId(runId, "architect-commands")),
     // The exact-revision checkout the final-verification profile is inspected on.
-    join(resolve(stateDirectory), "verifier-workspaces", `${segment(12, "run")}-${suffixSegment("fv-profile")}`),
+    join(resolve(stateDirectory), "verifier-workspaces", suffixedVerificationWorkspaceId(runId, "fv-profile")),
     join(resolve(stateDirectory), "git-baselines", segment(40, "run")),
   ]);
 }
@@ -266,12 +272,6 @@ export function deepestBuildWorkingDirectory(projectRoot: string, stateDirectory
   // A task workspace sits one safeName segment (at most 23 characters) under its run's workspaces root.
   const taskWorkspace = join(roots[1]!, "t".repeat(23));
   return [taskWorkspace, ...roots].reduce((longest, path) => path.length > longest.length ? path : longest);
-}
-
-/** Mirrors verification-workspace.ts safeName for a workspace suffix. */
-function suffixSegment(suffix: string): string {
-  const readable = suffix.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 12) || "run";
-  return `${readable}-${createHash("sha256").update(suffix).digest("hex").slice(0, 10)}`;
 }
 
 async function ownedDirectory(path: string, roots: readonly string[]): Promise<string> {

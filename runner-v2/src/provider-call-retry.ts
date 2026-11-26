@@ -5,6 +5,9 @@ import { ProviderTransportError } from "./account-runner-model.js";
 export const RUNNER_PROVIDER_RETRY_DELAYS_MS =
   [2_000, 5_000, 15_000, 30_000, 60_000] as const;
 
+const MAX_INLINE_RETRY_AFTER_MS =
+  RUNNER_PROVIDER_RETRY_DELAYS_MS[RUNNER_PROVIDER_RETRY_DELAYS_MS.length - 1];
+
 const RUNNER_PROVIDER_RETRY_JITTER_RATIO = 0.2;
 
 export type { RunnerProviderRetryEvent } from "./contracts.js";
@@ -89,7 +92,10 @@ export async function completeWithProviderRetry<T>(input: {
       return await input.complete();
     } catch (error) {
       lastError = error;
-      if (!isTypedProviderFailure(error) || !isRetryable(input.classify(error))) {
+      if (
+        !isTypedProviderFailure(error) ||
+        !isRetryableInline(error, input.classify(error))
+      ) {
         throw error;
       }
     }
@@ -126,6 +132,31 @@ function isRetryable(failure: ProviderFailure): boolean {
   return failure.kind === "rate_limit" ||
     failure.kind === "provider_unavailable" ||
     failure.kind === "transient";
+}
+
+function isRetryableInline(error: unknown, failure: ProviderFailure): boolean {
+  if (!isRetryable(failure)) return false;
+  // 4xx model/endpoint-unavailable errors (e.g. HTTP 400/404 "no model endpoints
+  // available") are classified as provider_unavailable so ProviderHealthRegistry cools
+  // down the provider and fails over to another runtime; retrying inline on the same
+  // endpoint would stall the Build instead of failing over immediately.
+  if (
+    error instanceof ProviderTransportError &&
+    error.status !== undefined &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  ) {
+    return false;
+  }
+  if (
+    failure.retryAfterMs !== undefined &&
+    failure.retryAfterMs > MAX_INLINE_RETRY_AFTER_MS
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function sanitizedRetryReason(failure: ProviderFailure): string {

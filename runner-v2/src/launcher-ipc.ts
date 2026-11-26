@@ -7,6 +7,12 @@ import { isLocalPairPeer, type LocalPairPeer } from "./local-pairing.js";
 import { LOCAL_MCP_DEPTH_LIMIT } from "./child-environment.js";
 import type { CommandApprovalRequest } from "./remote-approval.js";
 import type { RemoteEnableSettings, RemoteEvent, RemoteEventsPage } from "./remote-in-place.js";
+import type {
+  OwnerProcessRecoveryAcknowledgeItem,
+  OwnerProcessRecoveryAcknowledgeResult,
+  OwnerProcessRecoverySnapshot,
+  OwnerProcessRecoverySummary,
+} from "./owner-process-recovery-contracts.js";
 
 /** The inherited Node IPC pipe carries secrets; neither argv nor the environment carries them. */
 export interface LauncherHandshake {
@@ -23,8 +29,13 @@ export interface LauncherHandshake {
 }
 
 type RemoteAction = "remote_enable" | "remote_events" | "remote_disable";
-type ControlAction = "status" | "stop" | "pair" | "local_mcp" | "approval_next" | "approval_answer" | RemoteAction;
-const CONTROL_ACTIONS: readonly unknown[] = ["status", "stop", "pair", "local_mcp", "approval_next", "approval_answer", "remote_enable", "remote_events", "remote_disable"];
+type OwnerRecoveryAction = "owner_recovery_list" | "owner_recovery_inspect" | "owner_recovery_acknowledge";
+type ControlAction = "status" | "stop" | "pair" | "local_mcp" | "approval_next" | "approval_answer" | RemoteAction | OwnerRecoveryAction;
+const CONTROL_ACTIONS: readonly unknown[] = [
+  "status", "stop", "pair", "local_mcp", "approval_next", "approval_answer",
+  "remote_enable", "remote_events", "remote_disable",
+  "owner_recovery_list", "owner_recovery_inspect", "owner_recovery_acknowledge",
+];
 interface ControlRequest {
   action: ControlAction;
   nonce: string;
@@ -39,6 +50,10 @@ interface ControlRequest {
   relayUrl?: string;
   relayRootKeys?: string[];
   cursor?: number;
+  runId?: string;
+  recoveryItems?: OwnerProcessRecoveryAcknowledgeItem[];
+  recoveryReason?: string;
+  recoveryResume?: boolean;
   instance: LauncherInstance;
   mac: string;
 }
@@ -54,6 +69,9 @@ interface ControlResponse {
   remoteActive?: boolean;
   events?: RemoteEvent[];
   cursor?: number;
+  quarantinedBuilds?: readonly OwnerProcessRecoverySummary[];
+  ownerRecovery?: OwnerProcessRecoverySnapshot;
+  ownerRecoveryResult?: OwnerProcessRecoveryAcknowledgeResult;
   error?: string;
 }
 
@@ -65,7 +83,21 @@ export interface LauncherRemoteControl {
   disable: () => Promise<void>;
 }
 
-const MAX_MESSAGE_BYTES = 16_384;
+/** The Runner side of owner_recovery_list / owner_recovery_inspect / owner_recovery_acknowledge. */
+export interface LauncherOwnerRecoveryControl {
+  list: () => Promise<readonly OwnerProcessRecoverySummary[]>;
+  inspect: (runId: string) => Promise<OwnerProcessRecoverySnapshot>;
+  acknowledge: (
+    runId: string,
+    input: {
+      readonly items: readonly OwnerProcessRecoveryAcknowledgeItem[];
+      readonly reason?: string;
+      readonly resume?: boolean;
+    },
+  ) => Promise<OwnerProcessRecoveryAcknowledgeResult>;
+}
+
+const MAX_MESSAGE_BYTES = 65_536;
 const REQUEST_WINDOW_MS = 30_000;
 
 export async function receiveLauncherHandshake(): Promise<LauncherHandshake> {
@@ -120,6 +152,7 @@ export async function startLauncherControl(options: {
   nextApproval?: () => CommandApprovalRequest | undefined;
   answerApproval?: (jobId: string, nonce: string, approved: boolean) => boolean;
   remote?: LauncherRemoteControl;
+  ownerRecovery?: LauncherOwnerRecoveryControl;
 }): Promise<{ instance: LauncherInstance; close: () => Promise<void> }> {
   const usedNonces = new Map<string, number>();
   const sockets = new Set<Socket>();
@@ -186,10 +219,42 @@ export async function startLauncherControl(options: {
         socket.end(`${JSON.stringify(response)}\n`);
         return;
       }
+      if (value.action === "owner_recovery_list" || value.action === "owner_recovery_inspect" || value.action === "owner_recovery_acknowledge") {
+        const recovery = options.ownerRecovery;
+        if (!recovery) throw new Error("owner recovery unavailable");
+        socket.setTimeout(0);
+        let fields: Partial<ControlResponse> = {};
+        try {
+          if (value.action === "owner_recovery_list") {
+            fields = { quarantinedBuilds: await recovery.list() };
+          } else if (value.action === "owner_recovery_inspect") {
+            fields = { ownerRecovery: await recovery.inspect(value.runId!) };
+          } else {
+            fields = {
+              ownerRecoveryResult: await recovery.acknowledge(value.runId!, {
+                items: value.recoveryItems!,
+                ...(value.recoveryReason !== undefined ? { reason: value.recoveryReason } : {}),
+                ...(value.recoveryResume !== undefined ? { resume: value.recoveryResume } : {}),
+              }),
+            };
+          }
+        } catch (failure) {
+          fields = { error: (failure instanceof Error ? failure.message : String(failure)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 1_500) };
+        }
+        if (socket.destroyed) return;
+        const response: ControlResponse = { nonce: value.nonce, healthy: true, instance, mac: "", ...fields };
+        response.mac = sign(options.controlKey, responseBody(response));
+        socket.end(`${JSON.stringify(response)}\n`);
+        return;
+      }
       const healthy = value.action === "status" ? await runnerHealth(options.port, options.token, options.identity.projectPath) : true;
+      const quarantinedBuilds = value.action === "status" && options.ownerRecovery
+        ? await options.ownerRecovery.list().catch(() => [])
+        : undefined;
       const response: ControlResponse = { nonce: value.nonce, healthy, instance, mac: "",
         ...(value.action === "status" && options.remoteOnly ? { remoteOnly: true } : {}),
-        ...(value.action === "status" && options.remote ? { remoteActive: options.remote.active() } : {}) };
+        ...(value.action === "status" && options.remote ? { remoteActive: options.remote.active() } : {}),
+        ...(quarantinedBuilds && quarantinedBuilds.length > 0 ? { quarantinedBuilds } : {}) };
       response.mac = sign(options.controlKey, responseBody(response));
       if (value.action === "stop") socket.once("close", options.shutdown);
       socket.end(`${JSON.stringify(response)}\n`);
@@ -219,7 +284,7 @@ export async function startLauncherControl(options: {
   };
 }
 
-export async function requestLauncherControl(instance: LauncherInstance, key: Buffer, action: "status" | "stop" | "pair", pairDigest?: string, peers?: LocalPairPeer[]): Promise<{ healthy: boolean; remoteOnly?: true; remoteActive?: boolean }> {
+export async function requestLauncherControl(instance: LauncherInstance, key: Buffer, action: "status" | "stop" | "pair", pairDigest?: string, peers?: LocalPairPeer[]): Promise<{ healthy: boolean; remoteOnly?: true; remoteActive?: boolean; quarantinedBuilds?: readonly OwnerProcessRecoverySummary[] }> {
   if (action === "pair" ? !pairDigest || !/^[0-9a-f]{64}$/.test(pairDigest) : pairDigest !== undefined) {
     throw new Error("Invalid launcher control request.");
   }
@@ -237,8 +302,70 @@ export async function requestLauncherControl(instance: LauncherInstance, key: Bu
     if (!isControlResponse(value) || value.nonce !== request.nonce || !sameInstance(value.instance, instance) ||
         !validMac(key, responseBody(value), value.mac)) throw new Error("instance_unverified: The Runner did not prove its identity.");
     return { healthy: value.healthy, ...(value.remoteOnly ? { remoteOnly: true } : {}),
-      ...(value.remoteActive !== undefined ? { remoteActive: value.remoteActive } : {}) };
+      ...(value.remoteActive !== undefined ? { remoteActive: value.remoteActive } : {}),
+      ...(value.quarantinedBuilds ? { quarantinedBuilds: value.quarantinedBuilds } : {}) };
   } finally { socket.destroy(); }
+}
+
+export type LauncherOwnerRecoveryRequest =
+  | { readonly action: "owner_recovery_list" }
+  | { readonly action: "owner_recovery_inspect"; readonly runId: string }
+  | {
+      readonly action: "owner_recovery_acknowledge";
+      readonly runId: string;
+      readonly items: readonly OwnerProcessRecoveryAcknowledgeItem[];
+      readonly reason?: string;
+      readonly resume?: boolean;
+    };
+
+export async function requestLauncherOwnerRecovery(
+  instance: LauncherInstance,
+  key: Buffer,
+  recovery: LauncherOwnerRecoveryRequest,
+): Promise<{
+  readonly quarantinedBuilds?: readonly OwnerProcessRecoverySummary[];
+  readonly ownerRecovery?: OwnerProcessRecoverySnapshot;
+  readonly ownerRecoveryResult?: OwnerProcessRecoveryAcknowledgeResult;
+}> {
+  const request: ControlRequest = {
+    action: recovery.action,
+    nonce: randomBytes(32).toString("hex"),
+    sentAt: Date.now(),
+    instance,
+    mac: "",
+    ...(recovery.action !== "owner_recovery_list" ? { runId: recovery.runId } : {}),
+    ...(recovery.action === "owner_recovery_acknowledge"
+      ? {
+          recoveryItems: [...recovery.items],
+          ...(recovery.reason !== undefined ? { recoveryReason: recovery.reason } : {}),
+          ...(recovery.resume !== undefined ? { recoveryResume: recovery.resume } : {}),
+        }
+      : {}),
+  };
+  request.mac = sign(key, requestBody(request));
+  const socket = createConnection({ host: "127.0.0.1", port: instance.controlPort });
+  socket.on("error", () => socket.destroy());
+  socket.setTimeout(60_000, () => socket.destroy(new Error("launcher owner recovery timed out")));
+  try {
+    socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    const value: unknown = JSON.parse(await readLine(socket));
+    if (
+      !isControlResponse(value) ||
+      value.nonce !== request.nonce ||
+      !sameInstance(value.instance, instance) ||
+      !validMac(key, responseBody(value), value.mac)
+    ) {
+      throw new Error("instance_unverified: The Runner did not prove its identity.");
+    }
+    if (value.error !== undefined) throw new Error(value.error);
+    return {
+      ...(value.quarantinedBuilds !== undefined ? { quarantinedBuilds: value.quarantinedBuilds } : {}),
+      ...(value.ownerRecovery !== undefined ? { ownerRecovery: value.ownerRecovery } : {}),
+      ...(value.ownerRecoveryResult !== undefined ? { ownerRecoveryResult: value.ownerRecoveryResult } : {}),
+    };
+  } finally {
+    socket.destroy();
+  }
 }
 
 export type LauncherRemoteRequest =
@@ -388,6 +515,8 @@ function requestBody(request: ControlRequest): string {
   if (request.action === "approval_answer") fields.push(request.jobId, request.approvalNonce, request.approved);
   if (request.action === "remote_enable") fields.push(request.deviceDirectory, request.relayUrl ?? null, request.relayRootKeys);
   if (request.action === "remote_events") fields.push(request.cursor);
+  if (request.action === "owner_recovery_inspect") fields.push(request.runId);
+  if (request.action === "owner_recovery_acknowledge") fields.push(request.runId, request.recoveryItems, request.recoveryReason ?? null, request.recoveryResume ?? null);
   return JSON.stringify(fields);
 }
 function responseBody(response: ControlResponse): string {
@@ -397,6 +526,9 @@ function responseBody(response: ControlResponse): string {
   if (response.approval !== undefined || response.accepted !== undefined) fields.push(response.approval ?? null, response.accepted ?? null);
   if (response.remoteActive !== undefined) fields.push("remote-active", response.remoteActive);
   if (response.events !== undefined || response.cursor !== undefined) fields.push("remote-events", response.events ?? null, response.cursor ?? null);
+  if (response.quarantinedBuilds !== undefined) fields.push("quarantined-builds", response.quarantinedBuilds);
+  if (response.ownerRecovery !== undefined) fields.push("owner-recovery", response.ownerRecovery);
+  if (response.ownerRecoveryResult !== undefined) fields.push("owner-recovery-result", response.ownerRecoveryResult);
   if (response.error !== undefined) fields.push("error", response.error);
   return JSON.stringify(fields);
 }
@@ -434,7 +566,16 @@ function isControlRequest(value: unknown): value is ControlRequest {
         Array.isArray(value.relayRootKeys) && value.relayRootKeys.length <= 8 &&
         value.relayRootKeys.every((rootKey) => typeof rootKey === "string" && rootKey.length <= 1_024)
       : value.deviceDirectory === undefined && value.relayUrl === undefined && value.relayRootKeys === undefined) &&
-    (value.action === "remote_events" ? Number.isSafeInteger(value.cursor) && (value.cursor as number) >= 0 : value.cursor === undefined);
+    (value.action === "remote_events" ? Number.isSafeInteger(value.cursor) && (value.cursor as number) >= 0 : value.cursor === undefined) &&
+    (value.action === "owner_recovery_inspect" || value.action === "owner_recovery_acknowledge"
+      ? typeof value.runId === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(value.runId)
+      : value.runId === undefined) &&
+    (value.action === "owner_recovery_acknowledge"
+      ? Array.isArray(value.recoveryItems) && value.recoveryItems.length > 0 && value.recoveryItems.length <= 64 &&
+        value.recoveryItems.every((item) => isObject(item) && typeof item.processId === "string" && item.processId.length > 0 && item.processId.length <= 160 && typeof item.fingerprint === "string" && /^[0-9a-f]{64}$/.test(item.fingerprint)) &&
+        (value.recoveryReason === undefined || (typeof value.recoveryReason === "string" && value.recoveryReason.length <= 500)) &&
+        (value.recoveryResume === undefined || typeof value.recoveryResume === "boolean")
+      : value.recoveryItems === undefined && value.recoveryReason === undefined && value.recoveryResume === undefined);
 }
 function isControlResponse(value: unknown): value is ControlResponse {
   return isObject(value) && typeof value.nonce === "string" && typeof value.healthy === "boolean" && isObject(value.instance) && typeof value.mac === "string" &&

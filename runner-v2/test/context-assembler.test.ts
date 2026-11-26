@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   ContextAssembler,
   ProtectedContextOverflowError,
+  splitStaticInstructionSections,
 } from "../src/context-assembler.js";
 import {
   buildArchitectContext,
@@ -226,6 +227,25 @@ test("included sections surface sourceDigest and artifactHash provenance", () =>
   assert.equal(pack.sections[2]?.sourceDigest, "f".repeat(64));
   assert.equal(pack.sections[3]?.artifactHash, "e".repeat(64));
   assert.equal(pack.sections[3]?.sourceDigest, undefined);
+});
+
+test("splitStaticInstructionSections extracts INSTRUCTIONS blocks while keeping dynamic sections intact", () => {
+  const assembler = new ContextAssembler({ maxBytes: 8_192, maxEstimatedTokens: 2_048 });
+  const pack = assembler.assemble([
+    { id: "kernel-invariants", kind: "system", required: true, priority: 1000, content: "Use native tools." },
+    { id: "task-graph", kind: "task-graph", required: true, priority: 950, content: "{\"tasks\":[]}" },
+    { id: "instruction:AGENTS.md", kind: "instructions", required: false, priority: 900, content: "Repo rules\n## Subheading inside AGENTS" },
+    { id: "instruction:CLAUDE.md", kind: "instructions", required: false, priority: 900, content: "Claude rules" },
+    { id: "skill:playwright-cli", kind: "skill", required: false, priority: 800, content: "Browse with playwright-cli" },
+  ]);
+  const split = splitStaticInstructionSections(pack.text);
+  assert.match(split.staticInstructions, /## INSTRUCTIONS: instruction:AGENTS\.md/);
+  assert.match(split.staticInstructions, /## INSTRUCTIONS: instruction:CLAUDE\.md/);
+  assert.match(split.staticInstructions, /Subheading inside AGENTS/);
+  assert.doesNotMatch(split.dynamicText, /## INSTRUCTIONS:/);
+  assert.match(split.dynamicText, /## SYSTEM: kernel-invariants/);
+  assert.match(split.dynamicText, /## TASK-GRAPH: task-graph/);
+  assert.match(split.dynamicText, /## SKILL: skill:playwright-cli/);
 });
 
 test("Architect repair context shows each approach's failure-evidence ids", () => {

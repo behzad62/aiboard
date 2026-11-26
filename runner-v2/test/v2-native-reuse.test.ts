@@ -43,6 +43,8 @@ test("V2 native exact tuple reuses real Node test with durable no-launch restart
       finally {await binding.executionGrants.revoke(grant, "completed");}
     };
     await call("original");
+    // Cache miss reuses evidence-tools' just-captured working tree and short-circuits before settledTree.
+    assert.equal(captures.length, 0, "cache miss should not trigger redundant captureTree calls");
     const original = evidence.list({runId: "native-reuse"})[0]!;
     assert.equal(original.fact.kind, "command"); if (original.fact.kind !== "command") throw new Error("missing command");
     const fact = original.fact;
@@ -55,6 +57,8 @@ test("V2 native exact tuple reuses real Node test with durable no-launch restart
     const reportArtifact = await artifacts.put(reportBytes, "application/xml", "actual native Node test report");
     assert.deepEqual(await artifacts.get(reportArtifact.hash), reportBytes);
     await call("repeat");
+    // Cache hit MUST still capture a fresh post-lookup settledTree to prove the tree did not change.
+    assert.equal(captures.length, 1, "cache hit must still run fresh post-lookup settledTree verification");
     assert.deepEqual(readFileSync(reportPath), reportBytes, "reuse preserves original real test report bytes");
     const rows = evidence.list({runId: "native-reuse"}); const repeated = rows.find((row) => row.fact.kind === "command" && row.fact.label === "repeat")!;
     writeFileSync(join(tmpdir(), "p6-6", "codex-v2-writer-native-diagnostic.json"), JSON.stringify({captures, rows}, null, 2));

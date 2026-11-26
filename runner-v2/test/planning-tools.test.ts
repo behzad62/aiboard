@@ -813,6 +813,37 @@ test("T3a draft before the ledger is refused; ledger then draft then revise succ
     assert.deepEqual(diff.requirements.changed, []);
     const unknown = await invokePlanningTool(tools, "patch_planning_plan", { revisionId: "revision_4", removeTaskIds: ["NOPE"] }, runId);
     assert.equal(unknown.error?.code, "unknown_plan_ids");
+
+    // Patching an existing planning decision at a later timestamp must re-stamp decidedAt cleanly
+    // instead of inheriting the prior revision's decidedAt and failing timestamp_mismatch.
+    let now = "2026-09-24T00:01:00.000Z";
+    const tickingTools = createPlanningTools({ store, clock: () => now });
+    const addDecisions = await invokePlanningTool(tickingTools, "patch_planning_plan", {
+      revisionId: "revision_4",
+      upsertPlanningDecisions: [
+        { id: "PD-KEEP", description: "Unchanged decision." },
+        { id: "PD-EDIT", description: "Original decision wording." },
+      ],
+    }, runId);
+    assert.equal(addDecisions.isError, false, JSON.stringify(addDecisions.error));
+    const r4 = projectionOf(store, runId).planning!.plan!.revisionsById["revision_4"]!;
+    const keepInitialAt = r4.planningDecisions.find((d) => d.id === "PD-KEEP")!.decidedAt;
+    const editInitialAt = r4.planningDecisions.find((d) => d.id === "PD-EDIT")!.decidedAt;
+    assert.equal(keepInitialAt, "2026-09-24T00:01:00.000Z");
+    assert.equal(editInitialAt, "2026-09-24T00:01:00.000Z");
+
+    now = "2026-09-24T00:05:00.000Z";
+    const editDecision = await invokePlanningTool(tickingTools, "patch_planning_plan", {
+      revisionId: "revision_5",
+      upsertPlanningDecisions: [
+        { id: "PD-EDIT", description: "Updated decision wording." },
+      ],
+    }, runId);
+    assert.equal(editDecision.isError, false, JSON.stringify(editDecision.error));
+    const r5 = projectionOf(store, runId).planning!.plan!.revisionsById["revision_5"]!;
+    assert.equal(r5.planningDecisions.find((d) => d.id === "PD-KEEP")!.decidedAt, keepInitialAt);
+    assert.equal(r5.planningDecisions.find((d) => d.id === "PD-EDIT")!.decidedAt, "2026-09-24T00:05:00.000Z");
+    assert.equal(r5.planningDecisions.find((d) => d.id === "PD-EDIT")!.description, "Updated decision wording.");
   } finally {
     store.close();
   }
@@ -2525,6 +2556,134 @@ test("re-readiness refreshes an unstarted task's objective and criteria from the
   const contract = r2plan.revisionsById[r2plan.currentRevisionId]!.tasks.find((task) => task.id === "T1")!;
   assert.deepEqual(projection.tasks.T1!.acceptanceCriteria, contract.acceptance.criteria.map(({ id, text }) => ({ id, text })));
   assert.equal(projection.tasks.T1!.objective, contract.outcome.user);
+});
+
+test("re-readiness refreshes a waiting_guidance task's criteria and revise_task resyncs drifted criteria", async () => {
+  const fixture = scopedFixture("run_reready_guidance_sync", CLOCK);
+  const store = new MemorySchedulerStore();
+  const runId = "run_reready_guidance_sync";
+  seedNewPolicySource(store, runId, fixture.manifest, { priorManifest: fixture.priorManifest });
+  seedDocsV2(store, runId);
+  try {
+    const planningTools = createPlanningTools({ store, clock });
+    assert.equal((await invokePlanningTool(planningTools, "persist_planning_ledger", {
+      id: "ledger-1", requirements: fixture.requirements, phases: fixture.phases,
+    }, runId)).isError, false);
+    assert.equal((await invokePlanningTool(planningTools, "draft_planning_plan", {
+      revision: strippedSubmission(fixture, "revision_1"),
+    }, runId)).isError, false);
+    seedCoverageForStoredPlan(store, runId, fixture);
+    seedLegacyPlan(store, runId, [planTask("a"), planTask("b")]);
+
+    // Move T1 into waiting_guidance (stopped worker asking Architect to revise acceptance criteria).
+    store.append({
+      runId,
+      type: "task.transitioned",
+      occurredAt: CLOCK,
+      actor: { role: "runner", id: "test" },
+      idempotencyKey: "t1-assigned",
+      payload: { taskId: "T1", status: "assigned", patch: { attempt: 1, assignedWorkerId: "worker_1" } },
+    });
+    store.append({
+      runId,
+      type: "task.transitioned",
+      occurredAt: CLOCK,
+      actor: { role: "runner", id: "test" },
+      idempotencyKey: "t1-running",
+      payload: { taskId: "T1", status: "running" },
+    });
+    store.append({
+      runId,
+      type: "guidance.requested",
+      occurredAt: CLOCK,
+      actor: { role: "worker", id: "worker_1" },
+      idempotencyKey: "t1-guidance",
+      payload: { requestId: "req-1", taskId: "T1", question: "Premise does not reproduce", blocking: true, evidenceSequence: 0 },
+    });
+    assert.equal(projectionOf(store, runId).tasks.T1!.status, "waiting_guidance");
+
+    // Architect revises T1's acceptance criteria in revision_2 while T1 is waiting_guidance.
+    const r1plan = projectionOf(store, runId).planning!.plan!;
+    const next = reviseToNext(fixture.revision, "revision_2") as unknown as {
+      tasks: Array<{ id: string; acceptance: { criteria: Array<{ id: string; text: string }> } }>;
+    };
+    const t1 = next.tasks.find((task) => task.id === "T1")!;
+    t1.acceptance.criteria[0] = { ...t1.acceptance.criteria[0]!, text: `${t1.acceptance.criteria[0]!.text} (revised while waiting_guidance)` };
+    assert.equal((await invokePlanningTool(planningTools, "revise_planning_plan", {
+      revision: next, expectedRevisionId: r1plan.currentRevisionId, expectedDigest: r1plan.currentDigest,
+    }, runId)).isError, false);
+    const r2plan = projectionOf(store, runId).planning!.plan!;
+    seedCoverageStandIn(store, runId, fixture, {
+      ...fixture.coverageReview, id: "coverage_2",
+      planRevisionId: r2plan.currentRevisionId, planRevisionDigest: r2plan.currentDigest,
+    }, r2plan.revisionsById[r2plan.currentRevisionId]);
+
+    const afterReady = projectionOf(store, runId);
+    const contract = r2plan.revisionsById[r2plan.currentRevisionId]!.tasks.find((task) => task.id === "T1")!;
+    assert.deepEqual(
+      afterReady.tasks.T1!.acceptanceCriteria,
+      contract.acceptance.criteria.map(({ id, text }) => ({ id, text })),
+      "waiting_guidance task refreshes criteria when re-readiness rebinds its contractRef",
+    );
+
+    // Also verify revise_task automatically resyncs omitted acceptanceCriteria on a task that drifted
+    // while actively running during a mid-flight plan revision.
+    store.append({
+      runId,
+      type: "guidance.answered",
+      occurredAt: CLOCK,
+      actor: { role: "architect", id: "architect_1" },
+      idempotencyKey: "t1-guidance-answered",
+      payload: { requestId: "req-1", expectedVersion: 1, answer: "Proceed under revised contract." },
+    });
+    assert.equal(projectionOf(store, runId).tasks.T1!.status, "running");
+    const next3 = reviseToNext(r2plan.revisionsById[r2plan.currentRevisionId]!, "revision_3") as unknown as {
+      tasks: Array<{ id: string; acceptance: { criteria: Array<{ id: string; text: string }> } }>;
+    };
+    const t1Rev3 = next3.tasks.find((task) => task.id === "T1")!;
+    t1Rev3.acceptance.criteria[0] = { ...t1Rev3.acceptance.criteria[0]!, text: `${t1Rev3.acceptance.criteria[0]!.text} (rev-3 while running)` };
+    assert.equal((await invokePlanningTool(planningTools, "revise_planning_plan", {
+      revision: next3, expectedRevisionId: r2plan.currentRevisionId, expectedDigest: r2plan.currentDigest,
+    }, runId)).isError, false);
+    const r3plan = projectionOf(store, runId).planning!.plan!;
+    seedCoverageStandIn(store, runId, fixture, {
+      ...fixture.coverageReview, id: "coverage_3",
+      planRevisionId: r3plan.currentRevisionId, planRevisionDigest: r3plan.currentDigest,
+    }, r3plan.revisionsById[r3plan.currentRevisionId]);
+    const contract3 = r3plan.revisionsById[r3plan.currentRevisionId]!.tasks.find((task) => task.id === "T1")!;
+    // While running, T1 kept revision_2's criteria even though contractRef advanced to revision_3.
+    assert.notDeepEqual(
+      projectionOf(store, runId).tasks.T1!.acceptanceCriteria,
+      contract3.acceptance.criteria.map(({ id, text }) => ({ id, text })),
+    );
+    store.append({
+      runId,
+      type: "task.transitioned",
+      occurredAt: CLOCK,
+      actor: { role: "runner", id: "test" },
+      idempotencyKey: "t1-failed-drift",
+      payload: { taskId: "T1", status: "failed", patch: { failureReason: "scheduler_contract_mismatch" } },
+    });
+    const archRegistry = new ToolRegistry();
+    for (const tool of createArchitectTools({ store, clock, runPolicy: "finish", planningTools: {} })) {
+      archRegistry.register(tool);
+    }
+    const revised = await archRegistry.invoke({
+      type: "tool_call",
+      callId: "revise-sync-1",
+      name: "revise_task",
+      arguments: { taskId: "T1", revision: 2, objective: contract3.outcome.user },
+    }, { runId, sessionId: `architect:${runId}`, actor: { role: "architect", id: "architect_1" } });
+    assert.equal(revised.isError, false, JSON.stringify(revised.error));
+    const afterRevise = projectionOf(store, runId);
+    assert.deepEqual(
+      afterRevise.tasks.T1!.acceptanceCriteria,
+      contract3.acceptance.criteria.map(({ id, text }) => ({ id, text })),
+      "revise_task resyncs omitted drifted acceptanceCriteria back to the accepted plan contract",
+    );
+  } finally {
+    store.close();
+  }
 });
 
 test("T3a repair B2: re-readiness rebinds tasks so they dispatch again (probe B)", async () => {

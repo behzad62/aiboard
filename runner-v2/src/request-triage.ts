@@ -1240,6 +1240,15 @@ export class NativeAnswerReviewRuntime {
       return { status: "recorded", sessionId, messages: result.messages };
     }
     if (result.status === "suspended") {
+      if (result.reason === "provider_error") {
+        this.options.router.recordFailure(
+          candidate.runtimeId,
+          classifyProviderFailure({
+            ...(result.providerError as Record<string, never>),
+            message: result.error ?? "Answer reviewer provider failed.",
+          }),
+        );
+      }
       return {
         status: "not-recorded",
         result: { status: "suspended", reviewId: request.reviewId, reason: result.reason, runtimeId: candidate.runtimeId },
@@ -1424,6 +1433,7 @@ export class NativeAnswerReviewRuntime {
       ) {
         throw new Error("Answer review verdict pass ended without its durable record.");
       }
+      this.options.router.recordSuccess(candidate.runtimeId);
       this.options.sessions.complete(sessionId, this.clock());
       return {
         status: "reviewed",
@@ -1438,6 +1448,15 @@ export class NativeAnswerReviewRuntime {
       };
     }
     if (result.status === "suspended") {
+      if (result.reason === "provider_error") {
+        this.options.router.recordFailure(
+          candidate.runtimeId,
+          classifyProviderFailure({
+            ...(result.providerError as Record<string, never>),
+            message: result.error ?? "Answer reviewer provider failed.",
+          }),
+        );
+      }
       return { status: "suspended", reviewId: request.reviewId, reason: result.reason, runtimeId: candidate.runtimeId };
     }
     return await this.recordUnavailable(

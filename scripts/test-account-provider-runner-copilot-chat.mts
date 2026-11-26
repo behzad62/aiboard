@@ -124,6 +124,65 @@ const fakeBackend = http.createServer(async (req, res) => {
     req.socket.once("close", observeClose);
     return;
   }
+  if (body.model === "mai-code-2") {
+    if (req.url === "/chat/completions" || req.url === "/v1/chat/completions") {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "no model endpoints available given user constraints" } }));
+      return;
+    }
+    if (req.url === "/responses") {
+      if (body.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.output_item.done",
+            item: {
+              type: "function_call",
+              call_id: "call_mai_1",
+              name: "fs_read",
+              arguments: JSON.stringify({ path: "README.md" }),
+            },
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.completed",
+            response: { status: "completed", usage: { input_tokens: 42, output_tokens: 11 } },
+          })}\n\n`
+        );
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ output_text: "mai-responses-ok", usage: { input_tokens: 10, output_tokens: 5 } }));
+      return;
+    }
+  }
+  if (body.model === "claude-sonnet-4.5" && body.stream && Array.isArray(body.tools) && body.tools.length > 0) {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_chat_1",
+                  type: "function",
+                  function: { name: "fs_read", arguments: "{\"path\":\"a.ts\"}" },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      })}\n\n`
+    );
+    res.write("data: [DONE]\n\n");
+    res.end();
+    return;
+  }
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
 });
@@ -539,6 +598,101 @@ try {
     "disconnecting the runner client closes the Copilot chat-completions fallback request",
     chatClosed
   );
+
+  // Responses-only Copilot models (e.g. mai-code-2) fail over from /chat/completions to /responses
+  // with native functionTools, stream SSE tool_call events, and remember /responses for later turns.
+  const startCount = capturedRequests.length;
+  const maiFirst = await fetch(`${baseUrl}/providers/github-copilot/chat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      runtimeMode: "build",
+      model: "mai-code-2",
+      reasoningEffort: "xhigh",
+      stream: true,
+      functionTools: [
+        {
+          name: "fs_read",
+          description: "Read a file.",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          strict: false,
+        },
+      ],
+      messages: [
+        { role: "system", content: "You are a reviewer." },
+        { role: "user", content: "Inspect README.md" },
+      ],
+    }),
+  });
+  const maiFirstText = await maiFirst.text();
+  const maiFirstEvents = maiFirstText
+    .split(/\r?\n\r?\n/)
+    .map((block) => block.split(/\r?\n/).find((line) => line.startsWith("data:"))?.slice(5).trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line!));
+  const maiFirstRequests = capturedRequests.slice(startCount);
+  check("mai-code-2 Build stream falls back to /responses with HTTP 200", maiFirst.ok && (maiFirst.headers.get("content-type") ?? "").includes("text/event-stream"), { status: maiFirst.status, body: maiFirstText });
+  check("mai-code-2 tried /chat/completions then fell back to /responses", maiFirstRequests.length === 2 && maiFirstRequests[0]?.url === "/chat/completions" && maiFirstRequests[1]?.url === "/responses", maiFirstRequests.map((item) => item.url));
+  check("mai-code-2 /responses request carries native function tools and reasoning effort", Array.isArray(maiFirstRequests[1]?.body.tools) && (maiFirstRequests[1]?.body.tools as unknown[]).length === 1 && JSON.stringify(maiFirstRequests[1]?.body.reasoning) === JSON.stringify({ effort: "xhigh" }), maiFirstRequests[1]?.body);
+  check("mai-code-2 SSE stream emits native tool_call event", maiFirstEvents.some((event) => event.type === "tool_call" && event.toolCall?.id === "call_mai_1" && event.toolCall?.name === "fs_read"), maiFirstEvents);
+
+  const secondStart = capturedRequests.length;
+  const maiSecond = await fetch(`${baseUrl}/providers/github-copilot/chat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      runtimeMode: "build",
+      model: "mai-code-2",
+      stream: true,
+      functionTools: [
+        {
+          name: "fs_read",
+          description: "Read a file.",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          strict: false,
+        },
+      ],
+      messages: [
+        { role: "user", content: "Inspect README.md" },
+        { role: "assistant", content: `TOOL_CALL ${JSON.stringify({ id: "call_mai_1", name: "fs_read", arguments: { path: "README.md" } })}` },
+        { role: "user", content: `TOOL_RESULT\n${JSON.stringify({ callId: "call_mai_1", toolName: "fs_read", content: [{ type: "text", text: "ok" }] })}` },
+      ],
+    }),
+  });
+  await maiSecond.text();
+  const maiSecondRequests = capturedRequests.slice(secondStart);
+  check("mai-code-2 remembers /responses on subsequent turns without re-hitting /chat/completions", maiSecond.ok && maiSecondRequests.length === 1 && maiSecondRequests[0]?.url === "/responses", maiSecondRequests.map((item) => item.url));
+  check("mai-code-2 /responses history converts TOOL_CALL and TOOL_RESULT to native items", Array.isArray(maiSecondRequests[0]?.body.input) && (maiSecondRequests[0]?.body.input as Array<{ type?: string }>).some((item) => item.type === "function_call") && (maiSecondRequests[0]?.body.input as Array<{ type?: string }>).some((item) => item.type === "function_call_output"), maiSecondRequests[0]?.body.input);
+
+  // Chat-completions Copilot models also stream native tools and convert TOOL_CALL / TOOL_RESULT history.
+  const chatToolStart = capturedRequests.length;
+  const chatToolResp = await fetch(`${baseUrl}/providers/github-copilot/chat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      runtimeMode: "build",
+      model: "claude-sonnet-4.5",
+      stream: true,
+      functionTools: [
+        {
+          name: "fs_read",
+          description: "Read a file.",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          strict: false,
+        },
+      ],
+      messages: [
+        { role: "user", content: "Read a.ts" },
+        { role: "assistant", content: `TOOL_CALL ${JSON.stringify({ id: "call_prev_1", name: "fs_read", arguments: { path: "prev.ts" } })}` },
+        { role: "user", content: `TOOL_RESULT\n${JSON.stringify({ callId: "call_prev_1", toolName: "fs_read", content: [{ type: "text", text: "prev" }] })}` },
+      ],
+    }),
+  });
+  const chatToolText = await chatToolResp.text();
+  const chatToolReq = capturedRequests[chatToolStart];
+  const chatMsgs = (chatToolReq?.body.messages ?? []) as Array<{ role?: string; tool_calls?: unknown[]; tool_call_id?: string }>;
+  check("Copilot chat-completions Build stream passes native tools and converts tool history", chatToolResp.ok && chatToolReq?.url === "/chat/completions" && Array.isArray(chatToolReq?.body.tools) && chatMsgs.some((m) => m.role === "assistant" && Array.isArray(m.tool_calls)) && chatMsgs.some((m) => m.role === "tool" && m.tool_call_id === "call_prev_1"), chatToolReq?.body);
+  check("Copilot chat-completions Build stream emits SSE tool_call event", chatToolText.includes("\"type\":\"tool_call\"") && chatToolText.includes("call_chat_1"), chatToolText);
 
   await checkRunnerSdkCancellation();
 } catch (err) {

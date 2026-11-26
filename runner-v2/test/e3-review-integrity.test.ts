@@ -105,3 +105,39 @@ test("E3 real Git signals use the immutable candidate rather than dirty owner/in
     for (const path of ["jest.config.mjs", "pytest.ini", "test/value.test.mjs"]) assert.equal(reviewRunnerSignals([{ path, added: true }], new Map()).testOnlyDiff, true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("E3 captureReviewSignals prefilters with git grep so unrelated source files are never read with git show", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-e3-grep-")); const project = join(root, "project");
+  mkdirSync(join(project, "src", "feature"), { recursive: true });
+  const git = (args: string[]) => runGit({ cwd: project, args });
+  try {
+    await git(["init"]);
+    for (let i = 0; i < 12; i += 1) {
+      writeFileSync(join(project, `src/unrelated-${i}.ts`), `export const u${i} = ${i};\n`);
+    }
+    writeFileSync(join(project, "src/main.ts"), "export const main = 1;\n");
+    await git(["add", "-A"]); await git(["commit", "-m", "baseline"]);
+    const baseline = (await git(["rev-parse", "HEAD"])).stdout.trim();
+
+    writeFileSync(join(project, "src/added-mod.ts"), "export const added = 1;\n");
+    writeFileSync(join(project, "src/feature/index.ts"), "export const feat = 2;\n");
+    writeFileSync(join(project, "src/feature/consumer.ts"), 'import { feat } from ".";\nexport const usedFeat = feat;\n');
+    writeFileSync(join(project, "src/main.ts"), 'import { added } from "./added-mod.js";\nexport const main = added;\n');
+    await git(["add", "-A"]); await git(["commit", "-m", "wire added and index"]);
+    const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
+
+    const showCalls: string[] = [];
+    const countingGit: typeof runGit = async (input) => {
+      if (input.args[0] === "show") showCalls.push(input.args[1] ?? "");
+      return await runGit(input);
+    };
+    const record = await captureReviewSignals({
+      git: countingGit, workspacePath: project, runId: "e3-grep", taskId: "T2", baselineRevision: baseline, taskRevision: head,
+    });
+    assert.deepEqual(record.signals.unreferencedSourceFiles, ["src/feature/consumer.ts"]);
+    assert.ok(
+      showCalls.every((spec) => !spec.includes("unrelated-")),
+      `expected git grep prefilter to skip unrelated files, saw: ${showCalls.join(", ")}`
+    );
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

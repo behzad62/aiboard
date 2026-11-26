@@ -45,6 +45,15 @@ const DEFAULT_COOLDOWN_MS: Partial<Record<ProviderFailureKind, number>> = {
   transient: 30 * 1_000,
 };
 
+// Progressive backoff for repeated provider_unavailable failures that did not carry an explicit
+// Retry-After or permanent-model-refusal duration: recover quickly (5 min) from transient routing
+// or capacity blips, while stepping back to 15 min / 30 min if the outage persists.
+const PROVIDER_UNAVAILABLE_BACKOFF_MS = [
+  5 * 60 * 1_000,
+  15 * 60 * 1_000,
+  30 * 60 * 1_000,
+] as const;
+
 export function classifyProviderFailure(error: unknown): ProviderFailure {
   const details = normalizeError(error);
   const code = details.code?.toLowerCase() ?? "";
@@ -56,7 +65,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     kind = "authentication";
   } else if (
     /usage[_ -]?limit|insufficient[_ -]?quota|quota[_ -]?exceeded/.test(code) ||
-    /usage limit(?: has been)? (?:reached|exceeded)|quota (?:has been )?(?:reached|exceeded)/i.test(
+    /usage limit(?: has been)? (?:reached|exceeded)|quota (?:has been )?(?:reached|exceeded)|(?:reached|exceeded|hit)\b[^.\n]{0,80}\b(?:usage|quota)\s+limit/i.test(
       message
     ) ||
     /no credits remaining|insufficient (?:credits|balance|funds)|credit balance is too low/i.test(message) ||
@@ -70,6 +79,20 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     kind = "rate_limit";
   } else if (details.status !== undefined && details.status >= 500) {
     kind = "provider_unavailable";
+  } else if (
+    details.status !== undefined &&
+    details.status >= 400 &&
+    (
+      /model[_ -]?not[_ -]?found|model[_ -]?unavailable|unsupported[_ -]?model/i.test(code) ||
+      /no model endpoints available|no endpoints found|model (?:is )?(?:not available|not supported|not found|unavailable)|does not exist or you do not have access/i.test(
+        message
+      )
+    )
+  ) {
+    // Provider-side model/endpoint unavailability (e.g. GitHub Copilot / OpenRouter returning 400/404
+    // "no model endpoints available given user constraints"): cool down this provider and fail over
+    // to another configured runtime instead of killing the worker attempt with invalid_request.
+    kind = "provider_unavailable";
   } else if (details.status !== undefined && details.status >= 400) {
     kind = "invalid_request";
   } else {
@@ -79,12 +102,31 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
   // re-tried the empty key and suspended the review again (tunnel run).
   const monthlyLimit = kind === "usage_limit" && details.retryAfterMs === undefined &&
     /monthly limit|requires more credits|can only afford \d+/i.test(message);
+  // Distinguish permanent/config-level model refusals (model not found / unsupported / no access ->
+  // 1 hour cooldown) from transient routing/capacity blips like "no model endpoints available"
+  // (falls through to provider_unavailable's 5m -> 15m -> 30m backoff so healthy models return fast).
+  const permanentModelUnavailable =
+    kind === "provider_unavailable" &&
+    details.retryAfterMs === undefined &&
+    details.status !== undefined &&
+    details.status >= 400 &&
+    details.status < 500 &&
+    (
+      /model[_ -]?not[_ -]?found|unsupported[_ -]?model/i.test(code) ||
+      /model (?:is )?(?:not supported|not found)|does not exist or you do not have access/i.test(
+        message
+      )
+    );
   return {
     kind,
     message,
     ...(details.retryAfterMs !== undefined
       ? { retryAfterMs: details.retryAfterMs }
-      : monthlyLimit ? { retryAfterMs: 24 * 60 * 60 * 1_000 } : {}),
+      : monthlyLimit
+        ? { retryAfterMs: 24 * 60 * 60 * 1_000 }
+        : permanentModelUnavailable
+          ? { retryAfterMs: 60 * 60 * 1_000 }
+          : {}),
   };
 }
 
@@ -128,8 +170,14 @@ export class ProviderHealthRegistry {
       failure.kind !== "cancelled" &&
       (failure.kind !== "transient" ||
         consecutiveFailures >= this.transientFailureThreshold);
+    const defaultCooldownMs =
+      failure.kind === "provider_unavailable"
+        ? PROVIDER_UNAVAILABLE_BACKOFF_MS[
+            Math.min(consecutiveFailures - 1, PROVIDER_UNAVAILABLE_BACKOFF_MS.length - 1)
+          ]
+        : DEFAULT_COOLDOWN_MS[failure.kind] ?? 0;
     const cooldownMs = confirmed
-      ? failure.retryAfterMs ?? DEFAULT_COOLDOWN_MS[failure.kind] ?? 0
+      ? failure.retryAfterMs ?? defaultCooldownMs
       : 0;
     const state: ProviderHealthState = {
       providerId,

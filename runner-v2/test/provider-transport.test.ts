@@ -1251,6 +1251,30 @@ test("native Build factory instantiates every provider-neutral transport", () =>
   }) instanceof GoogleModel);
 });
 
+test("AccountRunnerModel dynamically resolves a refreshed Account Runner baseUrl and token", async () => {
+  let active = { baseUrl: "http://127.0.0.1:41001", runnerToken: "token-old" };
+  const calls: Array<{ url: string; token: string | null }> = [];
+  const model = new AccountRunnerModel({
+    baseUrl: active.baseUrl,
+    runnerPath: "chatgpt",
+    runnerToken: active.runnerToken,
+    modelId: "gpt-6.2-sol",
+    resolveConnection: () => active,
+    fetch: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      calls.push({ url: String(input), token: headers.get("x-runner-token") });
+      return Response.json({ content: "ok" });
+    },
+  });
+  await model.complete({ sessionId: "s1", messages: [], tools: [] });
+  active = { baseUrl: "http://127.0.0.1:52289", runnerToken: "token-new" };
+  await model.complete({ sessionId: "s2", messages: [], tools: [] });
+  assert.deepEqual(calls, [
+    { url: "http://127.0.0.1:41001/providers/chatgpt/chat", token: "token-old" },
+    { url: "http://127.0.0.1:52289/providers/chatgpt/chat", token: "token-new" },
+  ]);
+});
+
 test("factory-created direct transports preserve canonical reasoning effort in provider-native bodies", async () => {
   const originalFetch = globalThis.fetch;
   const captured: Array<{ url: string; body: Record<string, unknown> }> = [];

@@ -525,23 +525,12 @@ export class WorkspaceManager {
           if (await pathExists(resolve(workspace.path, metadata))) throw new Error("Guarded submission requires a settled Git operation.");
         }
       }
-      const status = await this.git(workspace.path, [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-      ]);
-      if (status.stdout.length === 0) {
-        const head = await this.head(workspace.path);
-        await inspectCandidate?.(head);
-        if (inspectCandidate) await this.assertGuardedParent(workspace, head);
-        if (head === workspace.baselineRevision) {
-          throw new NoTaskChangesError(workspace.taskId);
-        }
-        return await this.taskCommit(workspace, head);
-      }
-      const subject = summary.trim();
-      if (!subject) throw new Error("Task commit summary is required.");
+      // Rebuild the worktree index from HEAD under the Runner's isolated Git policy before
+      // checking for changes. Checking `git status` first can miss CRLF files whose `.git/index`
+      // or HEAD blob was created under ambient `core.autocrlf=true` on Windows, causing
+      // `submit_task` to return HEAD while `captureWorkingTreeIdentity` hashes the raw disk bytes
+      // into a different tree (falsely marking fresh evidence stale).
+      await this.git(workspace.path, ["read-tree", "HEAD"]);
       await this.git(workspace.path, ["add", "-A"]);
       const staged = await this.git(
         workspace.path,
@@ -560,6 +549,8 @@ export class WorkspaceManager {
       if (staged.exitCode !== 1) {
         throw new Error(`Could not inspect staged task changes: ${staged.stderr}`);
       }
+      const subject = summary.trim();
+      if (!subject) throw new Error("Task commit summary is required.");
       if (inspectCandidate) {
         // The guard and commit consume the same immutable tree, even if the
         // index changes while the asynchronous inspection is in progress.

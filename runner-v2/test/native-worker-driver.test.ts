@@ -852,6 +852,23 @@ test("worker skill routing prefers required capability skills over generic descr
     1
   );
   assert.equal(broadCapability[0]?.name, "testing");
+  const noisySkills = rankSkillsForTask(
+    [
+      skill("project:agentmemory-config", "agentmemory-config", "agentmemory configuration, environment variables, ports, and feature flags", "project"),
+      skill("project:agentmemory-agents", "agentmemory-agents", "How agentmemory wires into host coding agents via connect", "project"),
+      skill("project:agentmemory-mcp-tools", "agentmemory-mcp-tools", "Map of every agentmemory MCP tool and its parameters", "project"),
+      skill("project:commit-context", "commit-context", "Trace a file or line back to the agent session that produced its commit", "project"),
+      skill("built-in:playwright-cli", "playwright-cli", "Browse web pages with playwright-cli", "built-in"),
+    ],
+    "Implement Simple Build config, MCP tools, CLI workers, and commit fold-back using playwright-cli",
+    [],
+    5
+  );
+  assert.deepEqual(
+    noisySkills.map((item) => item.name),
+    ["playwright-cli"],
+    "generic words like config/tools/agents/commit must not pull unrelated compound skills into prompts"
+  );
 });
 
 test("every worker attempt records one context manifest bound to task, attempt, and revision", async (t) => {
@@ -1312,4 +1329,122 @@ test("CW7: a CLI out of usage with no healthy worker left pauses all_worker_runt
   // The health change is durable, as an API worker's is.
   const changes = fixture.scheduler.readRun("run_1").filter((event) => event.type === "provider.health_changed");
   assert.deepEqual(changes.map((event) => (event.payload.state as { providerId: string }).providerId), ["claude-code"]);
+});
+
+test("buildWorkerPriorReviewFeedback surfaces Architect rejection findings, open repairs, and prior commit on attempt 2+", async () => {
+  const { buildWorkerPriorReviewFeedback } = await import("../src/worker-runtime.js");
+  const { buildWorkerContext } = await import("../src/agent-prompts.js");
+  const priorCommit = "51f4eff1e9a8a41a4617ecd965240eaf35de944b";
+  const baseline = "50a9c2c1f81f7e5ae4b1b1db37c30afbaf67e203";
+  const projection = {
+    tasks: {
+      "T-SB1": {
+        id: "T-SB1",
+        objective: "Build solo surfaces",
+        dependencies: [],
+        status: "running",
+        requiredCapabilities: [],
+        attempt: 2,
+        workspaceBaselineRevision: baseline,
+      },
+    },
+    reviews: {
+      "T-SB1": {
+        taskId: "T-SB1",
+        attempt: 1,
+        status: "rejected",
+        summary: "Rejected for repair: C2 and C3 gaps remain.",
+        evidenceArtifactHashes: [],
+        criterionVerdicts: [
+          { criterionId: "C1", verdict: "satisfied", rationale: "OK", evidenceIds: [] },
+          { criterionId: "C2", verdict: "unsatisfied", rationale: "git.status used test-only fixtureGitContext", evidenceIds: [] },
+          { criterionId: "C3", verdict: "unsatisfied", rationale: "process.read_output still mentions process.run", evidenceIds: [] },
+        ],
+      },
+    },
+    reviewHistory: {
+      "T-SB1": [
+        {
+          taskId: "T-SB1",
+          attempt: 1,
+          status: "rejected",
+          summary: "Rejected for repair: C2 and C3 gaps remain.",
+          evidenceArtifactHashes: [],
+          criterionVerdicts: [
+            { criterionId: "C1", verdict: "satisfied", rationale: "OK", evidenceIds: [] },
+            { criterionId: "C2", verdict: "unsatisfied", rationale: "git.status used test-only fixtureGitContext", evidenceIds: [] },
+            { criterionId: "C3", verdict: "unsatisfied", rationale: "process.read_output still mentions process.run", evidenceIds: [] },
+          ],
+        },
+      ],
+    },
+    delivery: {
+      reviews: {
+        "T-SB1": {
+          submissionAttempt: 1,
+          runnerScope: { taskRevision: priorCommit },
+        },
+      },
+      reviewHistory: {},
+    },
+    repairIssues: {
+      "repair:c2": {
+        issueId: "repair:c2",
+        rootCause: "delivery-review:T-SB1:C2",
+        limit: 3,
+        used: 1,
+        hypotheses: ["rework delivery-review:T-SB1:C2: use production RunGitExecutionContext"],
+        outcomes: [],
+        approaches: [
+          {
+            approachId: "sb1-a6-restore-tree",
+            repeat: false,
+            failed: false,
+            dispatched: true,
+            hypothesis: "Restore tree 14d47344 and run the production RunGitExecutionContext test.",
+            diagnosticSet: [],
+            evidenceIds: [],
+            failureEvidenceIds: [],
+          },
+        ],
+      },
+      "repair:other": {
+        issueId: "repair:other",
+        rootCause: "delivery-review:T-SB2:C1",
+        limit: 3,
+        used: 1,
+        hypotheses: ["unrelated task"],
+        outcomes: [],
+        approaches: [],
+      },
+    },
+  } as unknown as import("../src/scheduler-store.js").SchedulerProjection;
+
+  assert.equal(buildWorkerPriorReviewFeedback(projection, "T-SB1", 1, baseline), undefined);
+  const feedback = buildWorkerPriorReviewFeedback(projection, "T-SB1", 2, baseline);
+  assert.ok(feedback);
+  assert.equal(feedback.previousAttempt, 1);
+  assert.equal(feedback.previousCommitHash, priorCommit);
+  assert.deepEqual(feedback.unsatisfiedCriteria.map((c) => c.criterionId), ["C2", "C3"]);
+  assert.deepEqual(feedback.openRepairs.map((r) => r.rootCause), ["delivery-review:T-SB1:C2"]);
+
+  const pack = buildWorkerContext({
+    limits: { maxBytes: 128_000, maxEstimatedTokens: 32_000 },
+    task: projection.tasks["T-SB1"]!,
+    priorReviewFeedback: feedback,
+    guidance: [],
+    instructions: [],
+    skills: [],
+    memories: [],
+    repositorySnapshot: "HEAD " + baseline,
+    evidence: [],
+    recentHistory: [],
+  });
+  assert.match(pack.text, /## REVIEW-FEEDBACK: prior-review-feedback/);
+  assert.match(pack.text, new RegExp(priorCommit));
+  assert.match(pack.text, /Rejected for repair: C2 and C3 gaps remain/);
+  assert.match(pack.text, /fixtureGitContext/);
+  assert.match(pack.text, /delivery-review:T-SB1:C2/);
+  assert.match(pack.text, /Architect repair approach \(sb1-a6-restore-tree\): Restore tree 14d47344/);
+  assert.doesNotMatch(pack.text, /delivery-review:T-SB2:C1/);
 });

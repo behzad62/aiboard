@@ -15,7 +15,7 @@ import type { ArtifactStore } from "./artifact-store.js";
 import { ManagedProcessError, type ManagedOutputEvidence, type ManagedProcessSnapshot } from "./managed-process-contracts.js";
 import type { ManagedProcessIdentity, ManagedProcessRunRuntime, ManagedProcessTarget } from "./managed-process-transport.js";
 import type { ProcessHostSemanticFact } from "./process-host-semantic-probes.js";
-import { assertWindowsBatchLaunchAvailable } from "./windows-process-backend.js";
+import { assertWindowsBatchArgumentsSafe, assertWindowsBatchLaunchAvailable } from "./windows-process-backend.js";
 import type { OperationAuthorizationAssertion, SessionInteractionAuthorization, SessionOperationAuthorization } from "./session-authority.js";
 import { AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS } from "./cleanup-timeouts.js";
 import type { StreamingSessionRecord } from "./streaming-session-store.js";
@@ -184,8 +184,10 @@ export function createExecutionHostManagedRuntime(options: Readonly<{
           // CW5a: the backends refuse a .cmd or .bat on this fact too, but only after the streaming runtime has durably
           // begun the launch, whose cleanup then cannot be proven. Only a full process_group launch selects the
           // unconfined provider, whose prepareExecution hands the backend this exact path; refuse that path first.
-          if (executable && requiredLifecycleScope === "process_group" && options.windowsBatchArgv !== undefined)
+          if (executable && requiredLifecycleScope === "process_group" && options.windowsBatchArgv !== undefined) {
             assertWindowsBatchLaunchAvailable(executable.path, options.windowsBatchArgv);
+            assertWindowsBatchArgumentsSafe(executable.path, request.args);
+          }
           const id = request.identity.processId;
           return await run.openStreaming({ sessionId: sessionId(id), launchId: launchId(id),
             grant: request.context.executionGrant!, binding: bindingFor(request.context, options.permissionProfile), signal,

@@ -14,6 +14,7 @@ import type { RunGitExecutionContext } from "./git-run-context.js";
 import type { GitRunner } from "./git-repository.js";
 import { isBenchmarkCommandAllowed } from "./benchmark-command-policy.js";
 import {
+  bindPreCapturedWorkingTree,
   outputFor,
   type OneShotCommandExecutor,
 } from "./one-shot-command-executor.js";
@@ -199,8 +200,10 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
         // every package-level test run had an unknown tree and its claims could not be verified (tunnel run).
         const treeRoot = await containedDirectory(context.workspacePath, ".");
         const startedAt = clock();
-        const commandTree = await options.git?.workingTreeForCall?.(context, treeRoot) ?? unknownWorkingTree();
-        const revision = options.git ? await gitRevision(cwd, options.git.forCall(context).run) : undefined;
+        const [commandTree, revision] = await Promise.all([
+          options.git?.workingTreeForCall?.(context, treeRoot) ?? Promise.resolve(unknownWorkingTree()),
+          options.git ? gitRevision(cwd, options.git.forCall(context).run) : Promise.resolve(undefined),
+        ]);
         if (!options.execution || !context.callId) {
           return failure(
             "process_runtime_unavailable",
@@ -226,6 +229,7 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
             ...(context.signal ? { signal: context.signal } : {}),
           },
         };
+        bindPreCapturedWorkingTree(commandRequest, treeRoot, commandTree);
         const validationStart = clock();
         const execution = options.git
           ? await options.git.executeForCall(context, commandRequest)
@@ -362,7 +366,7 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       inputSchema: {
         type: "object",
         properties: {
-          taskId: { type: "string", minLength: 1 },
+          taskId: { type: "string", minLength: 1, description: "Task ID whose evidence to inspect; defaults to the current task. Pass the producing task's ID explicitly to inspect evidence from an earlier or dependency task in this run." },
           evidenceId: { type: "string", minLength: 1, description: "Optional singular evidence ID to read exactly; scoped to this run and the requested task." },
         },
         additionalProperties: false,
@@ -410,13 +414,20 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
           isError: false,
         };
       }
-      const found = options.store.getByIds({ runId: context.runId, taskId, ids: [input.evidenceId] });
-      let record = found.find((candidate) => candidate.id === input.evidenceId && candidate.runId === context.runId && candidate.taskId === taskId);
-      // Models abbreviate the 64-hex IDs (evidence_06af1e76) and then retry the same miss; a unique
-      // prefix resolves, and a miss names the IDs that exist (tunnel run coverage review).
-      const listed = record ? [] : options.store.list({ runId: context.runId, taskId });
-      if (!record && input.evidenceId.length >= "evidence_".length + 8) {
-        const matches = listed.filter((candidate) => candidate.id.startsWith(input.evidenceId!));
+      const rawEvidenceId = input.evidenceId.trim();
+      const prefixCandidate = rawEvidenceId.length >= "evidence_".length + 8 && rawEvidenceId.startsWith("evidence_")
+        ? rawEvidenceId
+        : /^[a-f0-9]{8,64}$/i.test(rawEvidenceId)
+          ? `evidence_${rawEvidenceId.toLowerCase()}`
+          : undefined;
+      const found = options.store.getByIds({ runId: context.runId, taskId, ids: [rawEvidenceId] });
+      let record = found.find((candidate) => candidate.id === rawEvidenceId && candidate.runId === context.runId && candidate.taskId === taskId);
+      // Models abbreviate the 64-hex IDs (evidence_06af1e76 or 06af1e76) and then retry the same miss;
+      // a unique prefix resolves across up to 1000 task records (default list() stops at the oldest 100),
+      // and a miss names the latest IDs that exist instead of dumping dozens of stale ones.
+      const listed = record ? [] : options.store.list({ runId: context.runId, taskId, limit: 1_000 });
+      if (!record && prefixCandidate) {
+        const matches = listed.filter((candidate) => candidate.id.startsWith(prefixCandidate));
         if (matches.length === 1) record = matches[0];
       }
       // A reviewer's own commands are recorded under delivery:<task>; its verdict pass asked for them
@@ -424,15 +435,37 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       // The pair works both ways: a review defaults to delivery:<task>, and its verdict pass asked for
       // the worker's own evidence without naming the task and got evidence_not_found twice (tunnel run).
       const pairedScope = taskId.startsWith("delivery:") ? taskId.slice("delivery:".length) : `delivery:${taskId}`;
+      let pairedListed: ReturnType<typeof options.store.list> = [];
       if (!record && pairedScope) {
-        record = options.store.getByIds({ runId: context.runId, taskId: pairedScope, ids: [input.evidenceId] })
-          .find((candidate) => candidate.id === input.evidenceId && candidate.runId === context.runId && candidate.taskId === pairedScope);
+        record = options.store.getByIds({ runId: context.runId, taskId: pairedScope, ids: [rawEvidenceId] })
+          .find((candidate) => candidate.id === rawEvidenceId && candidate.runId === context.runId && candidate.taskId === pairedScope);
+        if (!record) {
+          pairedListed = options.store.list({ runId: context.runId, taskId: pairedScope, limit: 1_000 });
+          if (prefixCandidate) {
+            const pairedMatches = pairedListed.filter((candidate) => candidate.id.startsWith(prefixCandidate));
+            if (pairedMatches.length === 1) record = pairedMatches[0];
+          }
+        }
       }
       if (!record) {
+        const formatIds = (scope: string, records: typeof listed) => {
+          const shown = records.slice(-8);
+          const omitted = records.length - shown.length;
+          return `Latest evidence IDs for task ${scope}: ${shown.map((candidate) => candidate.id).join(", ")}${omitted > 0 ? ` (${omitted} earlier omitted)` : ""}.`;
+        };
+        const details: string[] = [];
+        if (/^[a-f0-9]{64}$/i.test(rawEvidenceId)) {
+          details.push("If that 64-hex string is an artifact hash, read it with artifact.read instead.");
+        }
+        if (listed.length) details.push(formatIds(taskId, listed));
+        if (pairedListed.length) details.push(formatIds(pairedScope, pairedListed));
+        if (input.taskId === undefined) {
+          details.push("Pass taskId explicitly to inspect evidence recorded under another task in this run.");
+        }
         return failure(
           "evidence_not_found",
-          `No evidence with that ID exists for this run and task. ${listed.length
-            ? `Evidence IDs for task ${taskId}: ${listed.slice(0, 20).map((candidate) => candidate.id).join(", ")}${listed.length > 20 ? ` (+${listed.length - 20} more)` : ""}.`
+          `No evidence with that ID exists for this run and task. ${details.length
+            ? details.join(" ")
             : `Task ${taskId} has no recorded evidence.`}`,
         );
       }

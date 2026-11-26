@@ -4,7 +4,12 @@ import { randomUUID, createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { computeAffectedTests, isRunnableTestFile } from "./affected-tests.js";
+import {
+  collectJsTsStaticImportClosure,
+  computeAffectedTests,
+  isRunnableTestFile,
+  JS_TS_SOURCE_EXTENSIONS,
+} from "./affected-tests.js";
 import type { ArtifactStore } from "./artifact-store.js";
 import type { ChangeSet } from "./change-set.js";
 import { cloneValidationScope, validationScopesEqual } from "./validation-scope.js";
@@ -327,23 +332,25 @@ export function planTestReport(input: {
       command: { ...input.command, executable: language.command.executable, args: [...language.command.args] },
     };
   }
-  // IV-3: configured tiers may name an exact absolute node executable. Use
-  // the same canonical direct-node recognition as FinalVerificationRuntime.
-  if (isDirectNodeTestCommand(input.command)) {
+  // IV-3 / VF4: configured tiers and aiboard-validation.json v2 checks may name an exact
+  // `node --test` or `tsx --test` / `npx [--no --] tsx --test` command. Both run Node's
+  // built-in test runner and forward NODE_OPTIONS to write the same JUnit XML report.
+  if (isDirectNodeTestCommand(input.command) || isDirectTsxTestCommand(input.command)) {
+    const runnerLabel = isDirectTsxTestCommand(input.command) ? "tsx --test" : "node --test";
     const junit = ".aiboard-report-" + input.reportName + ".xml";
     if (input.command.args.some((token) => token.startsWith("--test-reporter"))) {
-      return { runner: "node --test", unsupported: "the test command sets its own --test-reporter, which would replace the runner JUnit reporter." };
+      return { runner: runnerLabel, unsupported: "the test command sets its own --test-reporter, which would replace the runner JUnit reporter." };
     }
     const explicitNodeOptions = input.command.environment?.NODE_OPTIONS;
     const ambient = (explicitNodeOptions ?? input.ambientNodeOptions ?? "").trim();
     if (/(^|\s)--test-reporter/.test(ambient)) {
-      return { runner: "node --test", unsupported: "the command environment NODE_OPTIONS sets its own --test-reporter, which would replace the runner JUnit reporter." };
+      return { runner: runnerLabel, unsupported: "the command environment NODE_OPTIONS sets its own --test-reporter, which would replace the runner JUnit reporter." };
     }
     const destination = resolve(input.checkoutPath, junit).replaceAll("\\", "/");
     const reporterFlags = "--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=\"" + destination + "\"";
     const filterPattern = /(^|\s)--test-(name-pattern|skip-pattern|only)\b/;
     return {
-      runner: "node --test",
+      runner: runnerLabel,
       format: "junit",
       reportPath: junit,
       filtered: input.command.args.some((token) => filterPattern.test(token)) || filterPattern.test(ambient),
@@ -987,7 +994,7 @@ export async function runDeliveryCategory(input: {
   // No tier override and no selected narrowing.
   const explicitFull = input.category === "tests" && input.forceFullSuite === true;
   const tierOverride = !explicitFull && input.category === "tests" && input.tierCommands?.length ? projectTierCommandsToRuntimeCommands(input.tierCommands) : undefined;
-  const commands = tierOverride ?? input.profile.commands[input.category];
+  const { declaredProjectChecks, commands } = selectDeliveryCategoryCommands(input.profile, input.category, tierOverride);
   const first = commands?.at(-1);
   if (!commands || !first) {
     return { command: "", args: [], evidenceIds: [], exitCode: null, ran: false, executedScope: "full_test_script", reason: `No project ${input.category} command was detected.` };
@@ -1006,13 +1013,34 @@ export async function runDeliveryCategory(input: {
     ...(input.activity ? { activity: input.activity } : {}),
     ...(input.toolLookup ? { toolLookup: input.toolLookup } : {}),
   });
-  const profile: FinalVerificationExecutionProfile = { ...input.profile, commands: { ...input.profile.commands } };
+  const profile: FinalVerificationExecutionProfile = {
+    ...input.profile,
+    commands: { ...input.profile.commands },
+    detectedSignals: input.profile.detectedSignals.filter(
+      (signal) => signal.category !== "runtime_smoke" && signal.category !== "browser"
+    ),
+  };
   delete profile.runtimeSmoke;
   delete profile.browser;
   delete profile.portLease;
   if (tierOverride) {
     profile.commands.tests = [...tierOverride];
+    if (!profile.detectedSignals.some((signal) => signal.category === "tests")) {
+      profile.detectedSignals = [
+        ...profile.detectedSignals,
+        { category: "tests", source: "aiboard-validation.json", detail: tierOverride.map((command) => command.label).join("; ") },
+      ];
+    }
     delete profile.reports;
+  } else if (declaredProjectChecks) {
+    profile.commands[input.category] = [...declaredProjectChecks];
+    if (!profile.detectedSignals.some((signal) => signal.category === input.category)) {
+      profile.detectedSignals = [
+        ...profile.detectedSignals,
+        { category: input.category, source: "aiboard-validation.json", detail: declaredProjectChecks.map((command) => command.label).join("; ") },
+      ];
+    }
+    if (input.category === "tests") delete profile.reports;
   }
   // Real counts: make the tests command write a report to a fresh path this
   // run owns. The same command goes into the profile copy, so the runtime's
@@ -1134,7 +1162,7 @@ export async function runDeliveryCategory(input: {
   const stderr = lastFact?.stderrArtifactHash
     ? (await input.artifacts.get(lastFact.stderrArtifactHash)).toString("utf8")
     : "";
-  const report = profile.inventoryIncomplete === true && input.category === "tests"
+  const report = profile.inventoryIncomplete === true && !profile.projectChecks?.length && input.category === "tests"
     ? { status: "unknown" as const, runner: reportPlan?.runner ?? "none", reason: "Repository file inventory was incomplete; marker absence proves nothing." }
     : reportPlan ? await readRunReport(reportPlan, input.manager.path, input.artifacts, stderr, reportSetBefore) : undefined;
   return {
@@ -1148,6 +1176,74 @@ export async function runDeliveryCategory(input: {
     ...(run.check.issues.length > 0 ? { reason: run.check.issues.join(" ") } : {}),
     ...(report ? { report } : {}),
   };
+}
+
+function isDirectTsxTestCommand(command: Pick<FinalVerificationCommand, "executable" | "args">): boolean {
+  const executable = (command.executable.split("/").at(-1)?.split("\\").at(-1) ?? command.executable).toLowerCase();
+  if (/^tsx(?:\.(?:exe|cmd))?$/.test(executable)) {
+    return command.args.includes("--test");
+  }
+  if (/^npx(?:\.(?:exe|cmd))?$/.test(executable)) {
+    let index = 0;
+    while (index < command.args.length) {
+      const token = command.args[index]!;
+      if (token === "--no" || token === "-y" || token === "--yes" || token === "--") {
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    const runner = (command.args[index] ?? "").split("/").at(-1)?.split("\\").at(-1)?.toLowerCase() ?? "";
+    return /^tsx(?:\.(?:exe|cmd))?$/.test(runner) && command.args.slice(index + 1).includes("--test");
+  }
+  return false;
+}
+
+export function selectDeliveryCategoryCommands(
+  profile: FinalVerificationExecutionProfile,
+  category: "tests" | "build",
+  tierOverride?: FinalVerificationCommand[],
+): {
+  declaredProjectChecks?: FinalVerificationCommand[];
+  commands?: FinalVerificationCommand[];
+} {
+  // VF3: when aiboard-validation.json (v2 checks) declares checks for this category,
+  // declared checks take precedence over auto-detected package.json scripts; detection
+  // is the fallback only when the project declares none for that category.
+  const declaredProjectChecks = !tierOverride
+    ? projectCheckCommandsForCategory(profile, category)
+    : undefined;
+  return {
+    ...(declaredProjectChecks ? { declaredProjectChecks } : {}),
+    commands: tierOverride ?? declaredProjectChecks ?? profile.commands[category],
+  };
+}
+
+export function projectCheckCommandsForCategory(
+  profile: FinalVerificationExecutionProfile,
+  category: "tests" | "build",
+): FinalVerificationCommand[] | undefined {
+  if (!profile.projectChecks?.length) return undefined;
+  const commands: FinalVerificationCommand[] = [];
+  for (const check of profile.projectChecks) {
+    if (check.kind !== category || !check.run) continue;
+    commands.push({
+      label: check.label,
+      executable: check.run.executable,
+      args: [...check.run.args],
+      ...(check.run.timeoutMs !== undefined ? { timeoutMs: check.run.timeoutMs } : {}),
+      ...(check.environment ? { environment: { ...check.environment } } : {}),
+    });
+  }
+  if (commands.length === 0) return undefined;
+  if (category === "tests") {
+    // Keep directly reportable test commands (node --test / tsx --test) last so
+    // runDeliveryCategory collects a machine-readable JUnit report from commands.at(-1).
+    const reportable = commands.filter((command) => isDirectNodeTestCommand(command) || isDirectTsxTestCommand(command));
+    const other = commands.filter((command) => !isDirectNodeTestCommand(command) && !isDirectTsxTestCommand(command));
+    return [...other, ...reportable];
+  }
+  return commands;
 }
 
 function deliveryCheckPlan(category: "tests" | "build"): FinalVerificationPlan {
@@ -1225,7 +1321,7 @@ export function createDeliveryDepthRunner(options: DeliveryExecutionOptions): De
         manager,
         runId: input.runId,
         evidenceTaskId: `delivery:${input.taskId}`,
-        generationId: `${input.reviewId}:tests`,
+        generationId: `${input.reviewId}:${input.sessionId}:tests:${randomUUID()}`,
         selection: { rung: selection.rung, widened: selection.widened, tests: selection.tests },
         forceFullSuite: mandates.forceFullSuite,
         git: options.git,
@@ -1254,12 +1350,242 @@ export function createDeliveryDepthRunner(options: DeliveryExecutionOptions): De
       const probe = await runDeliveryProbe({
         ...input,
         options,
+        inventory,
         testCommand: tests.command ? { command: tests.command, args: tests.args } : undefined,
         clock,
       });
       return { affectedTests, probe };
     },
   };
+}
+
+const NPX_BOOLEAN_FLAGS = new Set([
+  "--no", "-y", "--yes", "-q", "--quiet", "--no-install", "--offline",
+  "--prefer-offline", "--prefer-online", "--ignore-existing",
+]);
+
+const NODE_TEST_BOOLEAN_FLAGS = new Set([
+  "--test", "--test-only", "--test-force-exit", "--experimental-test-coverage",
+  "--experimental-test-module-mocks", "--experimental-strip-types",
+  "--no-warnings", "--enable-source-maps",
+]);
+
+const NODE_TEST_VALUE_FLAGS = new Set([
+  "--test-concurrency", "--test-timeout", "--test-shard",
+  "--test-name-pattern", "--test-skip-pattern",
+  "--test-reporter", "--test-reporter-destination",
+  "--test-isolation", "--test-rerun-failures",
+]);
+
+function executableStem(executable: string): string {
+  const base = (executable.split("/").at(-1)?.split("\\").at(-1) ?? executable).toLowerCase();
+  return base.endsWith(".exe") || base.endsWith(".cmd") || base.endsWith(".bat")
+    ? base.slice(0, base.lastIndexOf("."))
+    : base;
+}
+
+function isPackageManagerCliEntry(entry: unknown): boolean {
+  if (typeof entry !== "string") return false;
+  const base = (entry.split("/").at(-1)?.split("\\").at(-1) ?? entry).toLowerCase();
+  return base === "npm-cli.js" ||
+    base === "pnpm" || base === "pnpm.js" || base === "pnpm.cjs" ||
+    base === "yarn" || base === "yarn.js" || base === "yarn.cjs";
+}
+
+function parseSafeNodeTestArgs(args: readonly string[], requireTestFlag: boolean): string[] | undefined {
+  let sawTestFlag = !requireTestFlag;
+  let afterDoubleDash = false;
+  const positionals: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    if (afterDoubleDash) {
+      positionals.push(token);
+      continue;
+    }
+    if (token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const eq = token.indexOf("=");
+      if (eq > 0) {
+        const flag = token.slice(0, eq);
+        if (!NODE_TEST_VALUE_FLAGS.has(flag)) return undefined;
+        continue;
+      }
+      if (NODE_TEST_BOOLEAN_FLAGS.has(token)) {
+        if (token === "--test") sawTestFlag = true;
+        continue;
+      }
+      if (NODE_TEST_VALUE_FLAGS.has(token)) {
+        if (index + 1 >= args.length) return undefined;
+        index += 1;
+        continue;
+      }
+      // Unknown or module-preloading flag (e.g. --import, -r, --loader, -e): fail closed.
+      return undefined;
+    }
+    positionals.push(token);
+  }
+  return sawTestFlag ? positionals : undefined;
+}
+
+function unwrapNpxJsTsTestArgs(args: readonly string[]): readonly string[] | undefined {
+  let index = 0;
+  while (index < args.length) {
+    const token = args[index]!;
+    if (token === "--") {
+      index += 1;
+      break;
+    }
+    if (NPX_BOOLEAN_FLAGS.has(token)) {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) return undefined;
+    break;
+  }
+  const runner = args[index];
+  if (!runner) return undefined;
+  const runnerStem = executableStem(runner);
+  if (runnerStem !== "tsx" && runnerStem !== "node") return undefined;
+  return args.slice(index + 1);
+}
+
+function isBareNodeOrTsxTestScript(script: string): boolean {
+  const trimmed = script.trim();
+  if (!trimmed || /[$`\\#!()<>^%']/.test(trimmed)) return false;
+  const split = splitAndChain(trimmed);
+  if ("separator" in split || split.segments.length !== 1) return false;
+  const tokens = split.segments[0]!.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return false;
+  const stem = executableStem(tokens[0]!);
+  const runnerArgs = stem === "npx"
+    ? unwrapNpxJsTsTestArgs(tokens.slice(1))
+    : (stem === "node" || stem === "tsx")
+      ? tokens.slice(1)
+      : undefined;
+  if (!runnerArgs) return false;
+  const positionals = parseSafeNodeTestArgs(runnerArgs, true);
+  return positionals !== undefined && positionals.length === 0;
+}
+
+function validatePinnedWorkspaceTestFiles(
+  positionals: readonly string[],
+  allFilesSet: ReadonlySet<string>,
+): readonly string[] | undefined {
+  if (positionals.length === 0) return undefined;
+  const pinned: string[] = [];
+  for (const raw of positionals) {
+    if (!raw.trim() || raw.includes("\0") || raw.startsWith("-")) return undefined;
+    if (/[*?[\]{}!]/.test(raw)) return undefined;
+    if (/^([A-Za-z]:)?[\\/]/.test(raw)) return undefined;
+    const normalized = raw.replaceAll("\\", "/").replace(/^\.\//, "");
+    if (normalized.split("/").includes("..")) return undefined;
+    const dot = normalized.lastIndexOf(".");
+    const ext = dot > 0 ? normalized.slice(dot).toLowerCase() : "";
+    if (!JS_TS_SOURCE_EXTENSIONS.has(ext)) return undefined;
+    if (!allFilesSet.has(normalized)) return undefined;
+    pinned.push(normalized);
+  }
+  return [...new Set(pinned)];
+}
+
+/**
+ * Extract explicit pinned JS/TS test file paths when `testCommand` invokes a
+ * direct `node --test`, `tsx --test`, `npx ... tsx --test`, or a bare
+ * `npm/pnpm/yarn run test -- <files>` command with explicit workspace file args.
+ * Returns `undefined` (fail closed) for bare whole-suite invocations, globs,
+ * directories, preload flags, unknown runners, or files outside the inventory.
+ */
+export function extractPinnedJsTsTestFiles(
+  testCommand: { readonly command: string; readonly args: readonly string[] },
+  inventory: { readonly allFiles: readonly string[]; readonly fileContents: ReadonlyMap<string, string> },
+): readonly string[] | undefined {
+  const allFilesSet = new Set(inventory.allFiles.map((path) => path.replaceAll("\\", "/")));
+  const stem = executableStem(testCommand.command);
+
+  const isNodePm = stem === "node" && isPackageManagerCliEntry(testCommand.args[0]);
+  const isDirectPm = stem === "npm" || stem === "pnpm" || stem === "yarn";
+  if (isNodePm || isDirectPm) {
+    const runIndex = isNodePm ? 1 : 0;
+    if (testCommand.args[runIndex] !== "run" || testCommand.args[runIndex + 1] !== "test") {
+      return undefined;
+    }
+    const rawPkg = inventory.fileContents.get("package.json");
+    if (!rawPkg) return undefined;
+    let script = "";
+    try {
+      const parsed = JSON.parse(rawPkg) as { scripts?: Record<string, unknown> };
+      script = typeof parsed.scripts?.test === "string" ? parsed.scripts.test : "";
+    } catch {
+      return undefined;
+    }
+    if (!isBareNodeOrTsxTestScript(script)) return undefined;
+    let forwarded = testCommand.args.slice(runIndex + 2);
+    if (forwarded[0] === "--") forwarded = forwarded.slice(1);
+    if (forwarded.length === 0) return undefined;
+    const positionals = parseSafeNodeTestArgs(forwarded, false);
+    if (!positionals) return undefined;
+    return validatePinnedWorkspaceTestFiles(positionals, allFilesSet);
+  }
+
+  if (stem === "node" || stem === "tsx") {
+    const positionals = parseSafeNodeTestArgs(testCommand.args, true);
+    if (!positionals) return undefined;
+    return validatePinnedWorkspaceTestFiles(positionals, allFilesSet);
+  }
+
+  if (stem === "npx") {
+    const runnerArgs = unwrapNpxJsTsTestArgs(testCommand.args);
+    if (!runnerArgs) return undefined;
+    const positionals = parseSafeNodeTestArgs(runnerArgs, true);
+    if (!positionals) return undefined;
+    return validatePinnedWorkspaceTestFiles(positionals, allFilesSet);
+  }
+
+  return undefined;
+}
+
+function filterReachableProbeFiles(input: {
+  readonly files: readonly MutableFile[];
+  readonly testCommand: { readonly command: string; readonly args: readonly string[] };
+  readonly inventory: { readonly allFiles: readonly string[]; readonly fileContents: ReadonlyMap<string, string> };
+  readonly workspacePath: string;
+  readonly fileSystem: MutationFileSystem;
+}): { readonly files: MutableFile[]; readonly excludedFiles: string[] } {
+  const pinnedTestFiles = extractPinnedJsTsTestFiles(input.testCommand, input.inventory);
+  if (!pinnedTestFiles) {
+    return { files: [...input.files], excludedFiles: [] };
+  }
+  const closure = collectJsTsStaticImportClosure({
+    entryFiles: pinnedTestFiles,
+    allFiles: input.inventory.allFiles,
+    fileContents: input.inventory.fileContents,
+    readFile: (relativePath) => {
+      const absolute = join(input.workspacePath, relativePath);
+      if (!existsSync(absolute)) return undefined;
+      try {
+        return input.fileSystem.readFile(absolute);
+      } catch {
+        return undefined;
+      }
+    },
+  });
+  if (!closure.complete) {
+    return { files: [...input.files], excludedFiles: [] };
+  }
+  const reachable: MutableFile[] = [];
+  const excludedFiles: string[] = [];
+  for (const file of input.files) {
+    const normalized = file.path.replaceAll("\\", "/").replace(/^\.\//, "");
+    if (closure.files.has(normalized)) {
+      reachable.push(file);
+    } else {
+      excludedFiles.push(normalized);
+    }
+  }
+  return { files: reachable, excludedFiles };
 }
 
 async function runDeliveryProbe(input: {
@@ -1273,6 +1599,7 @@ async function runDeliveryProbe(input: {
   diffText: string;
   signal?: AbortSignal;
   options: DeliveryExecutionOptions;
+  inventory: { readonly allFiles: readonly string[]; readonly fileContents: ReadonlyMap<string, string> };
   testCommand?: { command: string; args: string[] };
   clock: () => string;
 }): Promise<DeliveryProbeRecord> {
@@ -1289,10 +1616,34 @@ async function runDeliveryProbe(input: {
     if (!existsSync(absolute)) continue;
     files.push({ path, content: fileSystem.readFile(absolute), changedLineNumbers: lines });
   }
+  const filtered = files.length > 0
+    ? filterReachableProbeFiles({
+        files,
+        testCommand: input.testCommand,
+        inventory: input.inventory,
+        workspacePath: input.workspacePath,
+        fileSystem,
+      })
+    : { files, excludedFiles: [] };
+  if (files.length > 0 && filtered.files.length === 0) {
+    return {
+      rung: "not_available",
+      mutantsGenerated: 0,
+      mutantsExecuted: 0,
+      mutantsCaught: 0,
+      survivors: [],
+      partial: false,
+      evidenceIds: [],
+      notes: [
+        "Declared/selected test command pins explicit test files that do not import the changed source files; break-it probe skipped to avoid vacuous survivors.",
+      ],
+    };
+  }
   const evidenceIds: string[] = [];
+  const probeAttemptId = randomUUID();
   let ordinal = 0;
   const result = await runBreakItProbe({
-    files,
+    files: filtered.files,
     affectedTestCommand: input.testCommand,
     maxMutants: 6,
     maxMs: 5 * 60_000,
@@ -1302,7 +1653,7 @@ async function runDeliveryProbe(input: {
       now: () => Date.now(),
       run: async (command) => {
         ordinal += 1;
-        const callId = `probe-${ordinal}`;
+        const callId = `probe-${probeAttemptId}-${ordinal}`;
         const workingTreeIdentity = await workingTreeForRunner(input.options.git, command.cwd);
         const startedAt = input.clock();
         const executed = await input.options.execution.execute({
@@ -1314,7 +1665,7 @@ async function runDeliveryProbe(input: {
           explicitEnvironment: { NODE_TEST_CONTEXT: undefined },
           context: {
             runId: input.runId,
-            sessionId: `${input.sessionId}:probe`,
+            sessionId: `${input.sessionId}:probe:${probeAttemptId}`,
             actor: { role: "verifier", id: input.reviewerRuntimeId },
             taskId: `delivery:${input.taskId}`,
             callId,
@@ -1354,7 +1705,7 @@ async function runDeliveryProbe(input: {
           actor: { role: "verifier", id: input.reviewerRuntimeId },
           fact,
           createdAt: fact.finishedAt,
-          idempotencyKey: `delivery-probe:${input.reviewId}:${ordinal}`,
+          idempotencyKey: `delivery-probe:${input.reviewId}:${input.sessionId}:${probeAttemptId}:${ordinal}`,
         });
         evidenceIds.push(record.id);
         return {
@@ -1366,6 +1717,12 @@ async function runDeliveryProbe(input: {
       },
     },
   });
+  const notes = [...result.notes];
+  if (filtered.excludedFiles.length > 0) {
+    notes.push(
+      `Excluded ${filtered.excludedFiles.length} changed file(s) not imported by the pinned test files (${filtered.excludedFiles.join(", ")}).`,
+    );
+  }
   return {
     rung: result.rung,
     mutantsGenerated: result.mutantsGenerated,
@@ -1374,7 +1731,7 @@ async function runDeliveryProbe(input: {
     survivors: result.survivors.map((mutant) => `${mutant.id} ${mutant.file}:${mutant.lineNumber}: ${mutant.original} -> ${mutant.mutated}`),
     partial: result.partial,
     evidenceIds,
-    notes: [...result.notes],
+    notes,
   };
 }
 
@@ -1411,8 +1768,11 @@ export function createDeliveryBoundaryDriver(options: {
         const initial = await options.testIntegrity!.baselineWorkspace.create(revision);
         try {
           const profile = await inspectFinalVerificationExecutionProfile({ repositoryRoot: initial.path, targetRevision: revision, execute: options.git });
-          if (profile.inventoryIncomplete) throw new Error("Trusted initial test inventory is incomplete; refusing an unconfigured-suite claim.");
-          const pin = await inspectTestIntegrityPin({ git: options.git, repositoryRoot: initial.path, revision, commands: profile.commands.tests ?? [] });
+          const configuredTestCommands = projectCheckCommandsForCategory(profile, "tests") ?? profile.commands.tests ?? [];
+          if (profile.inventoryIncomplete && configuredTestCommands.length === 0) {
+            throw new Error("Trusted initial test inventory is incomplete; refusing an unconfigured-suite claim.");
+          }
+          const pin = await inspectTestIntegrityPin({ git: options.git, repositoryRoot: initial.path, revision, commands: configuredTestCommands });
           if (!pin.commands.length && pin.script === undefined && pin.hasTestSignals === false) {
             const workingTreeIdentity = await workingTreeForRunner(options.git, initial.path);
             const startedAt = new Date().toISOString(); const args = ["ls-tree", "-r", "-z", revision];
@@ -1486,7 +1846,7 @@ export function createDeliveryBoundaryDriver(options: {
           const ready = readyPlanIdentity(trustedProjection);
           const review = trustedProjection.delivery?.reviews[input.taskId];
           if (!baseline || !ready || !review) throw new Error("Test-integrity boundary lacks its trusted identity records.");
-          const candidatePin = await inspectTestIntegrityPin({ git: options.git, repositoryRoot: workspace.path, revision: input.integrationRevision, commands: profile.commands.tests ?? [] });
+          const candidatePin = await inspectTestIntegrityPin({ git: options.git, repositoryRoot: workspace.path, revision: input.integrationRevision, commands: projectCheckCommandsForCategory(profile, "tests") ?? profile.commands.tests ?? [] });
           testIntegrity = { version: 1, taskId: input.taskId, integrationRevision: input.integrationRevision,
             planRevisionId: ready.revisionId, planDigest: ready.digest, baselineRevision: baseline.pin.revision,
             baselinePinDigest: baseline.pinDigest, candidatePinDigest: testIntegrityPinDigest(candidatePin),

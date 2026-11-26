@@ -322,6 +322,86 @@ test("cleanup removes only the owned verification worktree and preserves integra
   }
 });
 
+test("lockfile-keyed dependency cache links node_modules across disposable workspaces and survives cleanup", async () => {
+  const fixture = await createFixture("dep-cache");
+  try {
+    writeFileSync(join(fixture.project, ".gitignore"), "node_modules/\n");
+    writeFileSync(join(fixture.project, "package.json"), JSON.stringify({ name: "app", dependencies: { dep: "1.0.0" } }));
+    writeFileSync(join(fixture.project, "package-lock.json"), JSON.stringify({ name: "app", lockfileVersion: 3 }));
+    await runGit({ cwd: fixture.project, args: ["add", ".gitignore", "package.json", "package-lock.json"] });
+    await runGit({ cwd: fixture.project, args: ["commit", "-m", "Add lockfile"] });
+    const rev = await gitText(fixture.project, ["rev-parse", "HEAD"]);
+
+    const first = new VerificationWorkspaceManager({
+      repositoryRoot: fixture.project,
+      stateDirectory: fixture.state,
+      runId: fixture.runId,
+      kind: "independent-verifier",
+      workspaceSuffix: "delivery-boundary",
+      targetRevision: rev,
+    });
+    const second = new VerificationWorkspaceManager({
+      repositoryRoot: fixture.project,
+      stateDirectory: fixture.state,
+      runId: fixture.runId,
+      kind: "independent-verifier",
+      workspaceSuffix: "architect-commands",
+      targetRevision: rev,
+    });
+    try {
+      const ws1 = await first.create();
+      const miss = await first.tryLinkCachedDependencies({ manager: "npm", lockfile: "package-lock.json" });
+      assert.equal(miss.linked, false);
+      assert.ok(miss.key && /^[a-f0-9]{64}$/.test(miss.key));
+
+      // Simulate npm ci populating node_modules, then capture into state/dep-cache.
+      mkdirSync(join(ws1.path, "node_modules", "dep"), { recursive: true });
+      writeFileSync(join(ws1.path, "node_modules", "dep", "index.js"), "module.exports = 42;\n");
+      await first.captureDependenciesToCache(miss.key);
+
+      // Re-checking in the same workspace hits cache immediately.
+      const sameHit = await first.tryLinkCachedDependencies({ manager: "npm", lockfile: "package-lock.json" });
+      assert.equal(sameHit.linked, true);
+      assert.equal(readFileSync(join(ws1.path, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 42;\n");
+
+      // Second independent workspace links the cached node_modules without reinstalling.
+      const ws2 = await second.create();
+      assert.equal(await second.tryLinkAnyCachedDependencies(), true);
+      assert.equal(readFileSync(join(ws2.path, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 42;\n");
+      assert.equal(await gitText(ws2.path, ["status", "--porcelain"]), "");
+
+      // Cleaning up both workspaces unlinks the junctions while preserving the cached node_modules.
+      await first.cleanup();
+      await second.cleanup();
+      assert.equal(existsSync(join(fixture.state, "dep-cache", miss.key, "node_modules", "dep", "index.js")), true);
+
+      // Workspaces/file: dependencies safely skip cross-workspace caching.
+      writeFileSync(join(fixture.project, "package.json"), JSON.stringify({ name: "mono", workspaces: ["packages/*"] }));
+      await runGit({ cwd: fixture.project, args: ["add", "package.json"] });
+      await runGit({ cwd: fixture.project, args: ["commit", "-m", "Add workspaces"] });
+      const monoRev = await gitText(fixture.project, ["rev-parse", "HEAD"]);
+      const mono = new VerificationWorkspaceManager({
+        repositoryRoot: fixture.project,
+        stateDirectory: fixture.state,
+        runId: fixture.runId,
+        kind: "independent-verifier",
+        workspaceSuffix: "delivery-review",
+        targetRevision: monoRev,
+      });
+      await mono.create();
+      const skipped = await mono.tryLinkCachedDependencies({ manager: "npm", lockfile: "package-lock.json" });
+      assert.equal(skipped.linked, false);
+      assert.equal(skipped.key, undefined);
+      await mono.cleanup();
+    } finally {
+      await first.cleanup().catch(() => undefined);
+      await second.cleanup().catch(() => undefined);
+    }
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
 interface Fixture {
   root: string;
   project: string;

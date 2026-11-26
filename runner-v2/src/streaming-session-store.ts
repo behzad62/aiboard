@@ -1640,6 +1640,34 @@ export function validateFinalizedEvidenceObservation(
     ...(final.lossy ? { lossReason: "bounded_output_loss" as const } : {}) };
 }
 
+/** Shared preflight and transactional guard for observing read-only backend quiescence after an unknown outcome. */
+export function validateVerifiedQuiescenceObservation(
+  current: Readonly<StreamingSessionRecord>,
+  input: Record<string, unknown>,
+): void {
+  assertExactKeys(input, new Set(["type", "sessionId", "ownerId", "fencingToken", "expectedRevision", "effectId", "resourceIdentity", "at", "deadlineAt"]), "verified quiescence observation");
+  const at = assertTimestamp(input.at, "at");
+  if (input.type !== "observe_verified_quiescence" || input.sessionId !== current.sessionId ||
+      input.ownerId !== current.ownerId || input.fencingToken !== current.fencingToken || input.expectedRevision !== current.revision ||
+      at >= Date.parse(current.leaseExpiresAt) || at >= assertTimestamp(input.deadlineAt, "deadlineAt")) {
+    throw new StreamingSessionStoreError("invalid_effect", "Verified quiescence observation authority is stale.");
+  }
+  const cleanup = current.effects.find((effect) => effect.kind === "cleanup");
+  const facts = cleanup?.progress?.resources;
+  const fact = facts?.[0];
+  if (current.state !== "cleanup_blocked" || current.cleanupOwner !== "session_authority" ||
+      cleanup?.status !== "blocked" || cleanup.effectId !== input.effectId ||
+      !fact || fact.resource !== "workload_quiescence" || fact.identity !== input.resourceIdentity ||
+      fact.ownerId !== current.ownerId || fact.fencingToken !== current.fencingToken ||
+      fact.status !== "blocked" || fact.blocker?.code !== "workload_outcome_unknown" || fact.attempt || fact.attempts < 1 ||
+      facts!.slice(1).some((candidate) => candidate.status !== "pending")) {
+    throw new StreamingSessionStoreError("invalid_effect", "Verified quiescence observation requires an exact workload_outcome_unknown blocker.");
+  }
+  if (at < Date.parse(cleanup.createdAt) || (cleanup.blockedAt && at < Date.parse(cleanup.blockedAt))) {
+    throw new StreamingSessionStoreError("invalid_effect", "Verified quiescence observation predates its blocker.");
+  }
+}
+
 /** Both backends apply this exact reducer under their authenticated writer. */
 function applyStreamingSessionCommand(
   current: Readonly<StreamingSessionRecord>,
@@ -1661,6 +1689,7 @@ function applyStreamingSessionCommand(
     "expire_cleanup_resource",
     "settle_cleanup_resource",
     "observe_finalized_evidence",
+    "observe_verified_quiescence",
     "retry_cleanup_resource",
     "takeover",
     "acknowledge_cleanup",
@@ -1920,6 +1949,19 @@ function applyStreamingSessionCommand(
         ...effect, status: "pending", blockedAt: undefined,
         progress: { resources: effect.progress!.resources.map((fact) => fact.resource === "evidence" ? {
           ...fact, status: "verified", blocker: undefined, verifiedAt: at, evidence,
+        } : fact) },
+      } : effect),
+    });
+  }
+  if (input.type === "observe_verified_quiescence") {
+    validateVerifiedQuiescenceObservation(current, input);
+    return parseStreamingSessionRecord({
+      ...current, schemaVersion: STREAMING_SESSION_RECORD_VERSION, revision: nextRevision,
+      state: "cleanup_pending", history: [...current.history, { state: "cleanup_pending", at }],
+      effects: currentEffects.map((effect) => effect.effectId === currentCleanup!.effectId ? {
+        ...effect, status: "pending", blockedAt: undefined,
+        progress: { resources: effect.progress!.resources.map((fact) => fact.resource === "workload_quiescence" ? {
+          ...fact, status: "verified", blocker: undefined, verifiedAt: at,
         } : fact) },
       } : effect),
     });

@@ -347,7 +347,7 @@ export function parseProcessObservation(value: unknown): ProcessObservation {
     state: "exited",
     ...(o.exitCode === undefined
       ? {}
-      : { exitCode: integer(o.exitCode, -2147483648, 2147483647) }),
+      : { exitCode: integer(o.exitCode, -2147483648, 4294967295) }),
     ...optionalText(o, "signal"),
   });
 }
@@ -389,7 +389,7 @@ export function parseProcessReconciliation(
       state: "exited",
       ...(o.exitCode === undefined
         ? {}
-        : { exitCode: integer(o.exitCode, -2147483648, 2147483647) }),
+        : { exitCode: integer(o.exitCode, -2147483648, 4294967295) }),
       ...optionalText(o, "signal"),
     });
   }

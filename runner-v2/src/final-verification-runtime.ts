@@ -1357,6 +1357,17 @@ export class FinalVerificationRuntime {
     const command = provisioning.command;
     validateCommand(command, "build", 0, 600_000);
     const startState = await repositoryState(workspace.path, this.git);
+    if (startState.revision !== workspace.targetRevision) {
+      return "Dependency provisioning crossed the exact integration revision boundary.";
+    }
+    const cached = await this.workspaceManager.tryLinkCachedDependencies?.(provisioning);
+    if (cached?.linked) {
+      const endState = await repositoryState(workspace.path, this.git);
+      if (endState.revision !== workspace.targetRevision) {
+        return "Dependency provisioning crossed the exact integration revision boundary.";
+      }
+      return undefined;
+    }
     const execution = await executeCommand(
       command,
       workspace.path,
@@ -1382,6 +1393,9 @@ export class FinalVerificationRuntime {
     if (execution.signal) return `Dependency provisioning ended by ${execution.signal}.`;
     if (execution.exitCode !== 0) {
       return `Dependency provisioning exited with non-zero code ${String(execution.exitCode)}.`;
+    }
+    if (cached?.key) {
+      await this.workspaceManager.captureDependenciesToCache?.(cached.key).catch(() => undefined);
     }
     return undefined;
   }

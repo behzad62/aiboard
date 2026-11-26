@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { recoverRevokedOwnedFenceLock, withOwnedFenceLock } from "./owned-fence-lock.mjs";
+import { isPidAliveFailClosed } from "./owner-process-recovery-contracts.js";
 import { replaceFileWhenFree } from "./windows-file-replace.js";
 import { assertUsableWorkingDirectory, windowsNativeFilePath } from "./windows-path-limits.mjs";
 
@@ -152,6 +153,41 @@ export interface WindowsJobProcessHost {
    * Returns the supervisor PIDs still alive at the deadline.
    */
   awaitSupervisorsExited?(timeoutMs: number): Promise<readonly number[]>;
+  /**
+   * Read-only owner-recovery inspection for a single Job record whose supervisor
+   * died abruptly without recording `ownershipReleased: true`. Never mutates state.
+   */
+  inspectDeadSupervisorRecord?(processId: string, owner: WindowsJobOwnershipKey): Promise<WindowsJobDeadSupervisorInspection | undefined>;
+  /**
+   * Audited owner-initiated dead-supervisor recovery. Refuses fail-closed if the
+   * supervisor HTTP endpoint responds or if either supervisorPid or childPid is
+   * still alive on this machine. Leaves `supervisor.jsonl` untouched and records
+   * an explicit `ownerRecovery` audit block on the durable HostRecord so the
+   * normal fenced streaming/managed release pipeline can settle cleanly.
+   */
+  acknowledgeDeadSupervisor?(
+    processId: string,
+    owner: WindowsJobOwnershipKey,
+    expectedStartedAt: string,
+    input: { readonly reason: string; readonly acknowledgedAt?: string },
+  ): Promise<WindowsJobProcessSnapshot>;
+}
+export interface WindowsJobDeadSupervisorInspection {
+  readonly processId: string;
+  readonly pid: number;
+  readonly supervisorPid: number;
+  readonly supervisorAlive: boolean;
+  readonly childAlive: boolean;
+  readonly startedAt: string;
+  readonly backendOwnershipReleasedAt?: string;
+  readonly memberEvidence?: WindowsJobMemberEvidence;
+}
+export interface OwnerDeadSupervisorRecoveryRecord {
+  readonly kind: "owner_acknowledged_dead_supervisor";
+  readonly acknowledgedAt: string;
+  readonly reason: string;
+  readonly supervisorPid: number;
+  readonly childPid: number;
 }
 /** A Job process a run's owner recorded as released: the identity its backend binding names. */
 export interface WindowsJobReleasedRecord { readonly processId: string; readonly sessionId: string; readonly startedAt: string }
@@ -216,6 +252,8 @@ export interface WindowsJobProcessHostOptions {
   readonly injectedRefusedStopUnproven?: true;
   /** Test seam: ends every start wait, as its ceiling would, once aborted (a test aborts it when the supervisor listens). */
   readonly startWaitSignal?: AbortSignal;
+  /** Test seam: custom OS PID liveness probe for owner dead-supervisor recovery tests. */
+  readonly pidAliveProbe?: (pid: number) => boolean;
 }
 
 /**
@@ -279,6 +317,8 @@ interface HostRecord extends WindowsJobOwnershipKey {
   retentionRemovingAt?: string;
   /** R2: kept once seen and never cleared; see WindowsJobProcessSnapshot.memberEvidence. */
   memberEvidence?: WindowsJobMemberEvidence;
+  /** Audited owner-initiated dead-supervisor recovery; never written automatically. */
+  ownerRecovery?: OwnerDeadSupervisorRecoveryRecord;
 }
 interface SupervisorStatus {
   protocol: typeof PROTOCOL; processId: string; supervisorPid: number; childPid: number; port: number;
@@ -796,6 +836,7 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
   private readonly supervisorScriptPath: string;
   private readonly activeJobProbe?: WindowsJobProcessHostOptions["activeJobProbe"];
   private readonly beforeFenceEffect?: WindowsJobProcessHostOptions["beforeFenceEffect"];
+  private readonly pidAliveProbe: (pid: number) => boolean;
   private readonly records = new Map<string, HostRecord>();
   private readonly effectTails = new Map<string, Promise<void>>();
   private readonly launchers = new Set<ChildProcess>();
@@ -841,6 +882,7 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
     this.supervisorScriptPath = options.supervisorScriptPath ?? join(dirname(fileURLToPath(import.meta.url)), "managed-process-supervisor.mjs");
     this.activeJobProbe = options.activeJobProbe;
     this.beforeFenceEffect = options.beforeFenceEffect;
+    this.pidAliveProbe = options.pidAliveProbe ?? isPidAliveFailClosed;
     this.spareOptions = options.spare ?? {};
     this.recordScanLimit = options.maxRecordScan ?? DEFAULT_RECORD_SCAN_LIMIT;
     if (!Number.isSafeInteger(this.recordScanLimit) || this.recordScanLimit < 1) throw new Error("Windows Job record scan limit must be positive.");
@@ -1522,8 +1564,11 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       this.retiredSpareRuns.delete(closedRun.runId);
       const seen = new Set<string>();
       // First every named record is proven and marked, deleting those whose supervisor is already gone; then the ones
-      // still held wait together under one deadline for the pass, never one ceiling each.
+      // still held wait together under one deadline for the pass, never one ceiling each. Yield to the event loop after
+      // each record on disk (or a small batch of already-absent ones) so background retention never starves timers,
+      // child-process exit notifications or control requests in the microtask queue.
       let waiting: WindowsJobReleasedRecord[] = [];
+      let sinceYield = 0;
       for (const entry of closedRun.released) {
         if (seen.has(entry.processId)) continue;
         seen.add(entry.processId);
@@ -1531,16 +1576,27 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
         if (outcome === "deleted") deleted += 1;
         else if (outcome === "kept") kept += 1;
         else if (outcome === "supervisor_alive") waiting.push(entry);
+        sinceYield += outcome === "absent" ? 1 : 64;
+        if (sinceYield >= 64) {
+          sinceYield = 0;
+          await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+        }
       }
       const deadline = Date.now() + this.retentionSupervisorExitMs;
       while (waiting.length > 0 && Date.now() < deadline) {
         await new Promise((resolveWait) => setTimeout(resolveWait, RETENTION_SUPERVISOR_POLL_MS));
         const still: WindowsJobReleasedRecord[] = [];
+        let pollSinceYield = 0;
         for (const entry of waiting) {
           const outcome = await this.retireReleasedRecord(entry, closedRun.runId);
           if (outcome === "deleted") deleted += 1;
           else if (outcome === "kept") kept += 1;
           else if (outcome === "supervisor_alive") still.push(entry);
+          pollSinceYield += outcome === "absent" ? 1 : 64;
+          if (pollSinceYield >= 64) {
+            pollSinceYield = 0;
+            await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+          }
         }
         waiting = still;
       }
@@ -1613,7 +1669,7 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       if (current.retentionRemovingAt === undefined) throw new WindowsJobHostError("process_control_unavailable", `Windows Job record ${named.processId} lost its retention mark.`);
       return;
     }
-    const status = readSupervisorStatus(current.supervisor.statusPath);
+    const status = this.ownerRecoveredStatus(current) ?? readSupervisorStatus(current.supervisor.statusPath);
     if (!status) throw new WindowsJobHostError("process_control_unavailable", `Windows Job record ${named.processId} has no durable supervisor status.`);
     this.assertStatusIdentity(current, status);
     assertNoMemberEvidence(current, status);
@@ -1976,12 +2032,195 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
     this.assertStatusIdentity(current, status);
   }
 
+  async inspectDeadSupervisorRecord(
+    processId: string,
+    owner: WindowsJobOwnershipKey,
+  ): Promise<WindowsJobDeadSupervisorInspection | undefined> {
+    let record: HostRecord;
+    try {
+      record = this.ownedRecord(processId, owner);
+    } catch {
+      return undefined;
+    }
+    const durable = readSupervisorStatusQuiet(record.supervisor.statusPath);
+    if (!durable) return undefined;
+    const effectivePort = record.supervisor.port > 0
+      ? record.supervisor.port
+      : (durable.port > 0 ? durable.port : 0);
+    let supervisorResponsive = false;
+    if (effectivePort > 0) {
+      try {
+        await supervisorRequest<SupervisorStatus>(
+          { ...record.supervisor, port: effectivePort },
+          "/status",
+          "GET",
+          undefined,
+          Math.min(1_000, this.controlDeadlineMs),
+        );
+        supervisorResponsive = true;
+      } catch {
+        supervisorResponsive = false;
+      }
+    }
+    const supervisorAlive = supervisorResponsive || this.pidAliveProbe(record.supervisor.supervisorPid);
+    const durableChildPid = durable && Number.isSafeInteger(durable.childPid) && durable.childPid > 0 ? durable.childPid : 0;
+    const effectivePid = record.pid > 0 ? record.pid : durableChildPid;
+    // Fail-closed: check both HostRecord.pid and durable supervisor.jsonl childPid;
+    // if neither recorded a child PID while durable status is missing or non-stopped, treat child as unverified/alive.
+    const childAlive =
+      (record.pid > 0 && this.pidAliveProbe(record.pid)) ||
+      (durableChildPid > 0 && this.pidAliveProbe(durableChildPid)) ||
+      (effectivePid === 0 && (!durable || durable.status !== "stopped"));
+    const memberEvidence = record.memberEvidence ?? durable?.memberEvidence;
+    return Object.freeze({
+      processId: record.processId,
+      pid: effectivePid,
+      supervisorPid: record.supervisor.supervisorPid,
+      supervisorAlive,
+      childAlive,
+      startedAt: record.startedAt,
+      ...(record.backendOwnershipReleasedAt ? { backendOwnershipReleasedAt: record.backendOwnershipReleasedAt } : {}),
+      ...(memberEvidence ? { memberEvidence } : {}),
+    });
+  }
+
+  async acknowledgeDeadSupervisor(
+    processId: string,
+    owner: WindowsJobOwnershipKey,
+    expectedStartedAt: string,
+    input: { readonly reason: string; readonly acknowledgedAt?: string },
+  ): Promise<WindowsJobProcessSnapshot> {
+    const reason = input.reason.trim();
+    if (!reason) throw new WindowsJobHostError("process_control_unavailable", "Owner dead-supervisor recovery requires a non-empty reason.");
+    const record = this.ownedRecord(processId, owner);
+    if (record.startedAt !== expectedStartedAt) {
+      throw new WindowsJobHostError("process_identity_mismatch", `Windows Job process ${processId} identity mismatch.`);
+    }
+    if (record.backendOwnershipReleasedAt || this.ownerRecoveredStatus(record)) {
+      return this.snapshot(record);
+    }
+    return await this.withFenceEffect(record, record.currentFence, "reconcile", async (current) => {
+      if (current.startedAt !== expectedStartedAt) {
+        throw new WindowsJobHostError("process_identity_mismatch", `Windows Job process ${processId} identity mismatch.`);
+      }
+      if (current.backendOwnershipReleasedAt || this.ownerRecoveredStatus(current)) {
+        return this.snapshot(current);
+      }
+      this.assertSupervisor(current.supervisor);
+      const durable = readSupervisorStatus(current.supervisor.statusPath);
+      if (!durable) {
+        throw new WindowsJobHostError("process_control_unavailable", `Windows Job process ${processId} has no readable durable supervisor status.`);
+      }
+      this.assertStatusIdentity(current, durable);
+      assertNoMemberEvidence(current, durable);
+      const effectivePort = current.supervisor.port > 0
+        ? current.supervisor.port
+        : (durable.port > 0 ? durable.port : 0);
+      if (effectivePort > 0) {
+        let responsive = false;
+        try {
+          await supervisorRequest<SupervisorStatus>(
+            { ...current.supervisor, port: effectivePort },
+            "/status",
+            "GET",
+            undefined,
+            Math.min(1_000, this.controlDeadlineMs),
+          );
+          responsive = true;
+        } catch {
+          responsive = false;
+        }
+        if (responsive) {
+          throw new WindowsJobHostError("process_still_alive", `Windows Job supervisor PID ${current.supervisor.supervisorPid} is still responding; stop it normally instead of using dead-supervisor recovery.`);
+        }
+      }
+      if (this.pidAliveProbe(current.supervisor.supervisorPid)) {
+        throw new WindowsJobHostError("process_still_alive", `Windows Job supervisor PID ${current.supervisor.supervisorPid} is still alive on this machine.`);
+      }
+      const durableChildPid = Number.isSafeInteger(durable.childPid) && durable.childPid > 0 ? durable.childPid : 0;
+      const effectiveChildPid = current.pid > 0 ? current.pid : durableChildPid;
+      if (current.pid > 0 && this.pidAliveProbe(current.pid)) {
+        throw new WindowsJobHostError("process_still_alive", `Process PID ${current.pid} is still alive on this machine; stop it before confirming recovery.`);
+      }
+      if (durableChildPid > 0 && this.pidAliveProbe(durableChildPid)) {
+        throw new WindowsJobHostError("process_still_alive", `Process PID ${durableChildPid} is still alive on this machine; stop it before confirming recovery.`);
+      }
+      if (effectiveChildPid === 0 && durable.status !== "stopped") {
+        throw new WindowsJobHostError("process_control_unavailable", `Windows Job process ${processId} never recorded a child PID while in ${durable.status} state; cannot verify it is dead.`);
+      }
+      this.assertOutputFiles(current);
+      const acknowledgedAt = input.acknowledgedAt ?? this.clock();
+      const candidate: HostRecord = {
+        ...current,
+        pid: effectiveChildPid,
+        supervisor: effectivePort > 0 ? { ...current.supervisor, port: effectivePort } : current.supervisor,
+        status: "stopped",
+        exitCode: null,
+        signal: null,
+        updatedAt: acknowledgedAt,
+        outputFrames: {},
+        ...(current.interactive
+          ? { outputOffsets: { stdout: statSync(current.stdoutPath).size, stderr: statSync(current.stderrPath).size } }
+          : {}),
+        ownerRecovery: {
+          kind: "owner_acknowledged_dead_supervisor",
+          acknowledgedAt,
+          reason,
+          supervisorPid: current.supervisor.supervisorPid,
+          childPid: effectiveChildPid,
+        },
+      };
+      await this.persist(candidate);
+      this.records.set(processId, candidate);
+      return this.snapshot(candidate);
+    });
+  }
+
+  private ownerRecoveredStatus(record: HostRecord): SupervisorStatus | undefined {
+    const recovery = record.ownerRecovery;
+    if (!recovery || recovery.kind !== "owner_acknowledged_dead_supervisor") return undefined;
+    if (
+      typeof recovery.acknowledgedAt !== "string" ||
+      typeof recovery.reason !== "string" ||
+      !recovery.reason.trim() ||
+      recovery.supervisorPid !== record.supervisor.supervisorPid ||
+      recovery.childPid !== record.pid
+    ) {
+      throw new WindowsJobHostError("process_control_unavailable", `Invalid owner recovery audit record for ${record.processId}.`);
+    }
+    // Always re-check durable supervisor.jsonl for R2 packaged-descendant memberEvidence (fail-closed).
+    const durable = readSupervisorStatusQuiet(record.supervisor.statusPath);
+    const memberEvidence = record.memberEvidence ?? durable?.memberEvidence;
+    if (memberEvidence) {
+      throw new WindowsJobHostError("process_stop_unproven_packaged_descendant", memberEvidenceDetail(memberEvidence));
+    }
+    return {
+      protocol: PROTOCOL,
+      processId: record.processId,
+      supervisorPid: record.supervisor.supervisorPid,
+      childPid: record.pid,
+      port: record.supervisor.port,
+      status: "stopped",
+      exitCode: null,
+      signal: null,
+      error: `owner_acknowledged_dead_supervisor: ${recovery.reason}`,
+      ownershipReleased: true,
+      jobEmptyProof: false,
+      terminationRequested: true,
+      updatedAt: recovery.acknowledgedAt,
+      retainedOutputChunks: 0,
+      retainedOutputBytes: 0,
+      outputDiscarded: true,
+    };
+  }
+
   private async authenticatedStatus(record: HostRecord, persistRecord = true): Promise<SupervisorStatus> {
     this.assertSupervisor(record.supervisor);
-    let status = readSupervisorStatus(record.supervisor.statusPath);
+    const ownerRecovered = this.ownerRecoveredStatus(record);
+    let status = ownerRecovered ?? readSupervisorStatus(record.supervisor.statusPath);
     if (!status) throw new WindowsJobHostError("process_control_unavailable", `Process ${record.processId} has no durable supervisor status.`);
     this.assertStatusIdentity(record, status);
-    if (!status.ownershipReleased && record.supervisor.port > 0) {
+    if (!ownerRecovered && !status.ownershipReleased && record.supervisor.port > 0) {
       try {
         status = await supervisorRequest<SupervisorStatus>(record.supervisor, "/status", "GET", undefined, this.controlDeadlineMs + 250);
       } catch (error) {
@@ -2250,7 +2489,7 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
           current.supervisor.token !== record.supervisor.token || resolve(current.supervisor.statusPath) !== resolve(record.supervisor.statusPath))
         throw new WindowsJobHostError("process_identity_mismatch", `Windows Job process ${record.processId} released identity mismatch.`);
       this.assertCurrentFence(current, fence);
-      const status = readSupervisorStatus(current.supervisor.statusPath);
+      const status = this.ownerRecoveredStatus(current) ?? readSupervisorStatus(current.supervisor.statusPath);
       if (!status) throw new WindowsJobHostError("process_control_unavailable", `Windows Job process ${record.processId} released status is unavailable.`);
       this.assertStatusIdentity(current, status);
       if (current.status !== "stopped" || status.status !== "stopped" || !status.ownershipReleased)

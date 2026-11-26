@@ -444,6 +444,18 @@ export interface DurableProcessStore {
    * effect. A row that fails integrity or JSON parsing stays listed, so the full read reports it.
    */
   listUnsettledRowIds?(): string[];
+  /**
+   * Teardown scans: every unsettled or corrupt row id alongside verified cleaned backend bindings,
+   * avoiding full-store re-deserialization of already-verified settled rows on close.
+   */
+  listUnsettledAndCleanedBindings?(): {
+    readonly unsettledIds: string[];
+    readonly cleanedEntries: readonly {
+      readonly invocationId: string;
+      readonly revision: number;
+      readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+    }[];
+  };
   close(): void;
 }
 
@@ -454,9 +466,35 @@ export interface DurableProcessStore {
  */
 export const SETTLED_SUBPROCESS_STATES: ReadonlySet<DurableSubprocessState> = new Set(["reused", "cleaned", "launch_not_proven"]);
 
-function isSettledRecord(record: { readonly state?: unknown; readonly pendingEffects?: unknown }): boolean {
-  return SETTLED_SUBPROCESS_STATES.has(record.state as DurableSubprocessState) &&
-    Array.isArray(record.pendingEffects) && record.pendingEffects.length === 0;
+type StrictSettledInfo =
+  | { readonly settled: true; readonly cleanedBinding?: NonNullable<DurableSubprocessRecord["backendBinding"]> }
+  | { readonly settled: false };
+
+function extractStrictSettled(record: {
+  readonly state?: unknown;
+  readonly pendingEffect?: unknown;
+  readonly pendingEffects?: unknown;
+  readonly backendBinding?: unknown;
+  readonly cleanup?: unknown;
+}): StrictSettledInfo {
+  if (!SETTLED_SUBPROCESS_STATES.has(record.state as DurableSubprocessState)) return { settled: false };
+  if (record.pendingEffect !== undefined) return { settled: false };
+  if (!Array.isArray(record.pendingEffects) || record.pendingEffects.length > 0) return { settled: false };
+  const cleanup = record.cleanup && typeof record.cleanup === "object"
+    ? (record.cleanup as { readonly state?: unknown })
+    : undefined;
+  const noLaunch =
+    record.backendBinding === undefined &&
+    (record.state === "reused" || record.state === "launch_not_proven") &&
+    cleanup?.state === "not_required";
+  if (noLaunch) return { settled: true };
+  const isCleaned = record.state === "cleaned" && cleanup?.state === "verified_empty";
+  if (!isCleaned || record.backendBinding === undefined) return { settled: false };
+  try {
+    return { settled: true, cleanedBinding: parseBinding(record.backendBinding) };
+  } catch {
+    return { settled: false };
+  }
 }
 export interface DurableProcessStoreKernel {
   readonly store: DurableProcessStore;
@@ -503,6 +541,14 @@ abstract class AuthorityStore implements DurableProcessStore {
   abstract listRowIds(): string[];
   abstract listRowRevisions(): Array<{ invocationId: string; revision: number }>;
   abstract listUnsettledRowIds(): string[];
+  abstract listUnsettledAndCleanedBindings(): {
+    readonly unsettledIds: string[];
+    readonly cleanedEntries: readonly {
+      readonly invocationId: string;
+      readonly revision: number;
+      readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+    }[];
+  };
   abstract close(): void;
 }
 
@@ -550,7 +596,29 @@ class InMemoryDurableProcessStore extends AuthorityStore {
       .map((record) => ({ invocationId: record.invocationId, revision: record.revision }));
   }
   listUnsettledRowIds(): string[] {
-    return this.listRowIds().filter((id) => !isSettledRecord(this.records.get(id)!));
+    return this.listRowIds().filter((id) => !extractStrictSettled(this.records.get(id)!).settled);
+  }
+  listUnsettledAndCleanedBindings() {
+    const unsettledIds: string[] = [];
+    const cleanedEntries: Array<{
+      readonly invocationId: string;
+      readonly revision: number;
+      readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+    }> = [];
+    for (const id of this.listRowIds()) {
+      const record = this.records.get(id)!;
+      const settled = extractStrictSettled(record);
+      if (!settled.settled) {
+        unsettledIds.push(id);
+      } else if (settled.cleanedBinding) {
+        cleanedEntries.push({
+          invocationId: record.invocationId,
+          revision: record.revision,
+          binding: structuredClone(settled.cleanedBinding),
+        });
+      }
+    }
+    return { unsettledIds, cleanedEntries };
   }
   close(): void {}
 }
@@ -561,10 +629,30 @@ interface ProcessRow {
   record_json: string;
   integrity?: string | null;
 }
+interface ProcessMetaRow {
+  invocation_id: string;
+  revision: number;
+  integrity?: string | null;
+}
+interface VerifiedSettledEntry {
+  readonly revision: number;
+  readonly integrity: string;
+  readonly cleanedBinding?: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+}
 class SqliteDurableProcessStore extends AuthorityStore {
   readonly coordinationId: string;
   private readonly database: DatabaseSync;
   private readonly readOnly: boolean;
+  /**
+   * Per-open-instance cache of HMAC-verified terminal settled rows keyed by invocation_id.
+   * Always starts empty on store open so startup scans verify full HMAC integrity from SQLite;
+   * subsequent scans check SQLite PRAGMA data_version (invalidating the cache on any external
+   * connection commit, including in-place record_json tampering) and read only the covering
+   * metadata index (invocation_id, revision, integrity), re-verifying any new, unsettled, or
+   * modified row from record_json.
+   */
+  private readonly verifiedSettled = new Map<string, VerifiedSettledEntry>();
+  private verifiedDataVersion: number | undefined;
   constructor(
     path: string,
     key: Uint8Array,
@@ -609,6 +697,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
             );
         }
         this.database.exec("COMMIT");
+        if (claim.won) this.verifiedSettled.delete(claim.record.invocationId);
         return claim;
       }
       const json = JSON.stringify(parsed);
@@ -623,6 +712,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
           this.sign(parsed.invocationId, parsed.revision, json),
         );
       this.database.exec("COMMIT");
+      this.verifiedSettled.delete(parsed.invocationId);
       return Object.freeze({ record: cloneRecord(parsed), won: true });
     } catch (error) {
       this.database.exec("ROLLBACK");
@@ -640,6 +730,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
         throw new Error(`Unknown process invocation ${command.invocationId}.`);
       const next = applyCommand(current, command);
       const json = JSON.stringify(next);
+      const integrity = this.sign(next.invocationId, next.revision, json);
       const result = this.database
         .prepare(
           "UPDATE durable_processes SET revision = ?, record_json = ?, integrity = ? WHERE invocation_id = ? AND revision = ?",
@@ -647,7 +738,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
         .run(
           next.revision,
           json,
-          this.sign(next.invocationId, next.revision, json),
+          integrity,
           next.invocationId,
           current.revision,
         );
@@ -656,6 +747,16 @@ class SqliteDurableProcessStore extends AuthorityStore {
           `Process revision conflict for ${command.invocationId}.`,
         );
       this.database.exec("COMMIT");
+      const settled = extractStrictSettled(next);
+      if (settled.settled) {
+        this.verifiedSettled.set(next.invocationId, {
+          revision: next.revision,
+          integrity,
+          ...(settled.cleanedBinding ? { cleanedBinding: structuredClone(settled.cleanedBinding) } : {}),
+        });
+      } else {
+        this.verifiedSettled.delete(next.invocationId);
+      }
       return cloneRecord(next);
     } catch (error) {
       this.database.exec("ROLLBACK");
@@ -702,22 +803,126 @@ class SqliteDurableProcessStore extends AuthorityStore {
     ).map((row) => ({ invocationId: row.invocation_id, revision: Number(row.revision) }));
   }
   listUnsettledRowIds(): string[] {
-    const ids: string[] = [];
-    // Iterate: materializing every row held the whole store in memory (1.6 GB for the tunnel run).
-    const rows = this.database
-      .prepare("SELECT * FROM durable_processes ORDER BY invocation_id")
-      .iterate() as Iterable<ProcessRow>;
-    for (const row of rows) {
-      let settled = false;
+    return this.scanSettledState(false).unsettledIds;
+  }
+  listUnsettledAndCleanedBindings() {
+    return this.scanSettledState(true);
+  }
+  private scanSettledState(collectCleanedBindings: boolean): {
+    readonly unsettledIds: string[];
+    readonly cleanedEntries: readonly {
+      readonly invocationId: string;
+      readonly revision: number;
+      readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+    }[];
+  } {
+    const unsettledIds: string[] = [];
+    const cleanedEntries: Array<{
+      readonly invocationId: string;
+      readonly revision: number;
+      readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+    }> = [];
+    const verifyRow = (row: ProcessRow): void => {
+      let settled: StrictSettledInfo = { settled: false };
       try {
-        settled = safeEqual(this.sign(row.invocation_id, row.revision, row.record_json), row.integrity) &&
-          isSettledRecord(JSON.parse(row.record_json) as Record<string, unknown>);
+        if (typeof row.integrity === "string" && safeEqual(this.sign(row.invocation_id, row.revision, row.record_json), row.integrity)) {
+          const parsed = JSON.parse(row.record_json) as Record<string, unknown>;
+          if (parsed.invocationId === row.invocation_id && parsed.revision === row.revision) {
+            settled = extractStrictSettled(parsed);
+          }
+        }
       } catch {}
-      if (!settled) ids.push(row.invocation_id);
+      if (settled.settled && typeof row.integrity === "string") {
+        this.verifiedSettled.set(row.invocation_id, {
+          revision: row.revision,
+          integrity: row.integrity,
+          ...(settled.cleanedBinding ? { cleanedBinding: structuredClone(settled.cleanedBinding) } : {}),
+        });
+        if (collectCleanedBindings && settled.cleanedBinding) {
+          cleanedEntries.push({
+            invocationId: row.invocation_id,
+            revision: row.revision,
+            binding: structuredClone(settled.cleanedBinding),
+          });
+        }
+      } else {
+        this.verifiedSettled.delete(row.invocation_id);
+        unsettledIds.push(row.invocation_id);
+      }
+    };
+    this.database.exec("BEGIN DEFERRED");
+    try {
+      // Acquire a consistent MVCC read snapshot before reading PRAGMA data_version so the version
+      // check and row scan observe the exact same snapshot. Any commit by another SQLite connection
+      // (including in-place record_json tampering) increments data_version and forces a full re-scan.
+      this.database.prepare("SELECT 1 FROM durable_processes LIMIT 1").get();
+      const versionRow = this.database.prepare("PRAGMA data_version").get() as { readonly data_version?: number } | undefined;
+      const currentDataVersion = Number(versionRow?.data_version ?? -1);
+      const externalChange = this.verifiedDataVersion === undefined || currentDataVersion !== this.verifiedDataVersion;
+      if (externalChange) {
+        this.verifiedSettled.clear();
+      }
+      // Cold startup scan or external-write invalidation: stream all rows once to verify full HMAC
+      // integrity without holding the whole table in memory (1.6 GB for large runs) and seed cache.
+      if (externalChange || this.verifiedSettled.size === 0) {
+        const rows = this.database
+          .prepare("SELECT * FROM durable_processes ORDER BY invocation_id")
+          .iterate() as Iterable<ProcessRow>;
+        for (const row of rows) verifyRow(row);
+        this.verifiedDataVersion = currentDataVersion;
+        this.database.exec("COMMIT");
+        return { unsettledIds, cleanedEntries };
+      }
+      // Warm single-connection scan: read only the covering metadata index (invocation_id, revision,
+      // integrity) and re-read + HMAC-verify record_json only for new, unsettled, or changed rows.
+      const metaRows = this.database
+        .prepare("SELECT invocation_id, revision, integrity FROM durable_processes ORDER BY invocation_id")
+        .iterate() as Iterable<ProcessMetaRow>;
+      let readRecordStmt: ReturnType<DatabaseSync["prepare"]> | undefined;
+      let seenCount = 0;
+      for (const meta of metaRows) {
+        seenCount += 1;
+        const cached = this.verifiedSettled.get(meta.invocation_id);
+        if (cached && cached.revision === meta.revision && cached.integrity === meta.integrity) {
+          if (collectCleanedBindings && cached.cleanedBinding) {
+            cleanedEntries.push({
+              invocationId: meta.invocation_id,
+              revision: meta.revision,
+              binding: structuredClone(cached.cleanedBinding),
+            });
+          }
+          continue;
+        }
+        readRecordStmt ??= this.database.prepare(
+          "SELECT invocation_id, revision, record_json, integrity FROM durable_processes WHERE invocation_id = ?",
+        );
+        const full = readRecordStmt.get(meta.invocation_id) as ProcessRow | undefined;
+        if (!full) {
+          this.verifiedSettled.delete(meta.invocation_id);
+          continue;
+        }
+        verifyRow(full);
+      }
+      // Prune any cache entry whose row disappeared from SQLite (rare, e.g. manual cleanup).
+      if (this.verifiedSettled.size > seenCount) {
+        const present = new Set(this.listRowIds());
+        for (const id of [...this.verifiedSettled.keys()]) {
+          if (!present.has(id)) this.verifiedSettled.delete(id);
+        }
+      }
+      this.verifiedDataVersion = currentDataVersion;
+      this.database.exec("COMMIT");
+      return { unsettledIds, cleanedEntries };
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {}
+      throw error;
     }
-    return ids;
   }
   close(): void {
+    this.verifiedSettled.clear();
+    this.verifiedDataVersion = undefined;
     this.database.close();
   }
   private assertWritable(): void {
@@ -751,6 +956,9 @@ class SqliteDurableProcessStore extends AuthorityStore {
           this.database.exec(
             "ALTER TABLE durable_processes ADD COLUMN integrity TEXT",
           );
+        this.database.exec(
+          "CREATE INDEX IF NOT EXISTS durable_processes_meta_idx ON durable_processes (invocation_id, revision, integrity)",
+        );
         this.database.exec("COMMIT");
         return;
       } catch (error) {
@@ -773,6 +981,7 @@ function kernelFor(store: AuthorityStore): DurableProcessStoreKernel {
     listRowIds: store.listRowIds.bind(store),
     listRowRevisions: store.listRowRevisions.bind(store),
     listUnsettledRowIds: store.listUnsettledRowIds.bind(store),
+    listUnsettledAndCleanedBindings: store.listUnsettledAndCleanedBindings.bind(store),
     close: store.close.bind(store),
   });
   const kernel = { store: publicStore };
@@ -1855,7 +2064,7 @@ function reduceMutation(
           data.exitCode,
           "reconciliation exitCode",
           -2147483648,
-          2147483647,
+          4294967295,
         );
       if (data.signal !== undefined)
         text(data.signal, "reconciliation signal");
@@ -2555,7 +2764,7 @@ function parseObservation(value: unknown): DurableChildObservation {
             o.exitCode,
             "exitCode",
             -2147483648,
-            2147483647,
+            4294967295,
           ),
         }),
     ...optionalText(o, "signal"),
@@ -2679,7 +2888,7 @@ function parseResult(value: unknown): DurableSubprocessResult {
             o.exitCode,
             "exitCode",
             -2147483648,
-            2147483647,
+            4294967295,
           ),
         }),
     ...optionalText(o, "signal"),

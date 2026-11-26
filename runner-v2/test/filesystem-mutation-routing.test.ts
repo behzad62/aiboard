@@ -22,7 +22,7 @@ const privateOwners = new Set([
   // with an empty work/ folder, writes the fixed result.schema.json beside work/, and removes that one Test folder after
   // a verified stop (kept after an unverified one). Every name is Runner-built; none is model- or caller-selected.
   "cli-worker-detection.ts",
-  "artifact-store.ts", "bounded-output-spool.ts", "browser-tools.ts", "cli.ts", "command-evidence-identity.ts", // private GIT_INDEX_FILE snapshots under attested run root outside cwd; separate index per capture, cleans only created tmp. CW6 (filesystem-owner-review-2026-11-18-cw6.md): the same private index for restoring a worktree to a captured tree after a CLI re-run; the worktree itself is written only by Git.
+  "artifact-store.ts", "bounded-output-spool.ts", "browser-tools.ts", "cli.ts", "command-evidence-identity.ts", // private GIT_INDEX_FILE snapshots + clean HEAD-tree stat-cache index under attested run root outside cwd; separate temp index per capture, never reads/writes owner index. CW6 (filesystem-owner-review-2026-11-18-cw6.md): the same private index for restoring a worktree to a captured tree after a CLI re-run; the worktree itself is written only by Git.
   "durable-process-store.ts",
   // Reviewed again 2026-11-17 (docs/runner-v2/filesystem-owner-review-2026-11-17-cw1.md): besides its envelope it now
   // replaces the fixed sibling cli-worker-configs.json (plain JSON, no secret) through the same exclusive 0600
@@ -43,6 +43,10 @@ const privateOwners = new Set([
   "runner-capability-contract.ts", "runner-internal-execution-context.ts", "runner-internal-process-kernel.ts",
   "sqlite-agent-session-store.ts", "sqlite-budget-ledger.ts", "sqlite-build-spec-store.ts", "sqlite-context-manifest-store.ts", "sqlite-event-store.ts",
   "sqlite-evidence-store.ts", "sqlite-project-memory.ts", "sqlite-scheduler-store.ts", "sqlite-tool-ledger.ts",
+  // Reviewed again 2026-11-24 (docs/runner-v2/filesystem-owner-review-2026-11-24-dep-cache.md):
+  // besides its verification/verifier worktree checkouts and metadata under state, verification-workspace.ts
+  // now caches lockfile-keyed dependency trees at <state>/dep-cache/<sha256>/node_modules (rename + junction/symlink
+  // into its own disposable checkout, and unlink of that link on cleanup). Never touches the user project tree.
   "streaming-session-store.ts", "verification-workspace.ts", "windows-process-semantic-probes.ts", "workspace-manager.ts",
   // Reviewed again 2026-11-18 (docs/runner-v2/filesystem-owner-review-2026-11-18-job-record-retention.md): besides its
   // records, folders and fence locks under the Job host's state directory, it now deletes a released record, its
@@ -96,6 +100,13 @@ const privateOwners = new Set([
   // to an exclusive (wx) temporary and renamed into place; each sweep's report is appended to the fixed sweeps.jsonl in
   // that folder. Every name is Runner-built; it never writes the project tree and is never a tool target.
   "process-escape-marks.ts",
+  // Reviewed 2026-11-25 (docs/runner-v2/filesystem-owner-review-2026-11-25-workspace-storage.md): the per-user workspace
+  // store under <userDataRoot>/workspace-store (or <stateDirectory>/workspace-store fallback, only when verified outside
+  // the user project via prepareUserDirectory / assertExternalState; disabled when nested). Holds chats, benchmark history,
+  // model stats, provider artifacts, and an exclusive .workspace-store.lock. Every write uses an exclusive (wx, 0600)
+  // temporary + rename with canonical realpath confinement, symlink refusal, closed-allowlist discussion file names, and
+  // validated single-segment IDs (rejecting Windows reserved names, wildcards, trailing dots, and oversized encoded names).
+  "workspace-storage-store.ts",
 ]);
 // Read-handle-only owners: exact reviewed mutation-capable import per module.
 // Async open owners keep ["open"]; the sync report reader keeps ["openSync"].

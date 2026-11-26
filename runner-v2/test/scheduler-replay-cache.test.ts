@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { rebuildSchedulerProjection, type NewSchedulerEvent } from "../src/scheduler-store.js";
+import {
+  rebuildSchedulerProjection,
+  reduceSchedulerEvent,
+  reduceSchedulerEventForReplay,
+  type NewSchedulerEvent,
+  type SchedulerProjection,
+} from "../src/scheduler-store.js";
 import { SqliteSchedulerStore } from "../src/sqlite-scheduler-store.js";
 
 const plan = (runId: string): NewSchedulerEvent => ({
@@ -80,6 +86,51 @@ test("rebuildSchedulerProjection returns an independent copy for identical event
     const first = rebuildSchedulerProjection(store.readRun("run_1"));
     first.tasks.task_1!.status = "failed";
     assert.equal(rebuildSchedulerProjection(store.readRun("run_1")).tasks.task_1?.status, "planned");
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reduceSchedulerEventForReplay matches reduceSchedulerEvent byte-for-byte without mutating prior state", () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-replay-cow-"));
+  const store = new SqliteSchedulerStore(join(root, "scheduler.sqlite"));
+  try {
+    store.append(plan("run_cow"));
+    store.append(transition("run_cow", "assign:1", { taskId: "task_1", status: "assigned", patch: { assignedWorkerId: "worker_1", attempt: 1 } }));
+    store.append(transition("run_cow", "run:1", { taskId: "task_1", status: "running", patch: {} }));
+    store.append({
+      runId: "run_cow",
+      type: "provider.health_changed",
+      occurredAt: "2026-10-19T00:00:03.000Z",
+      actor: { role: "runner", id: "runtime-router" },
+      idempotencyKey: "health:1",
+      payload: { state: { providerId: "anthropic", status: "healthy", consecutiveFailures: 0, updatedAt: 1_000 } },
+    });
+    store.append(transition("run_cow", "fail:1", { taskId: "task_1", status: "failed", patch: { failureReason: "timeout" } }));
+    store.append({
+      runId: "run_cow",
+      type: "task.revised",
+      occurredAt: "2026-10-19T00:00:05.000Z",
+      actor: { role: "architect", id: "architect_1" },
+      idempotencyKey: "revise:1",
+      payload: { taskId: "task_1", revision: 2, patch: { objective: "Implement feature with retry" } },
+    });
+    const events = store.readRun("run_cow");
+    let full: SchedulerProjection | undefined;
+    let cow: SchedulerProjection | undefined;
+    for (const event of events) {
+      const priorSnapshot = cow ? structuredClone(cow) : undefined;
+      full = reduceSchedulerEvent(full, event);
+      const nextCow = reduceSchedulerEventForReplay(cow, event);
+      if (priorSnapshot) {
+        assert.deepEqual(cow, priorSnapshot, `copy-on-write replay must not mutate prior state on ${event.type}`);
+      }
+      assert.deepEqual(nextCow, full, `copy-on-write replay must match full reducer on ${event.type}`);
+      cow = nextCow;
+    }
+    assert.deepEqual(rebuildSchedulerProjection(events), full);
+    assert.deepEqual(store.readProjection("run_cow"), full);
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });

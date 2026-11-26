@@ -1952,7 +1952,12 @@ export class NativeCoverageReviewRuntime {
             : "Recovered coverage session identity does not match the request.",
         );
       }
-      if (recovered.checkpoint) messages = [...recovered.checkpoint.messages];
+      if (recovered.checkpoint) {
+        messages = [...recovered.checkpoint.messages];
+        if (messages[0]?.id === systemMessage.id && messages[0].content !== systemMessage.content) {
+          messages[0] = systemMessage;
+        }
+      }
       if (!messages.some((message) => message.id === contextMessage.id)) {
         messages.push(contextMessage);
       }
@@ -1983,7 +1988,7 @@ export class NativeCoverageReviewRuntime {
         clock: this.clock,
       }),
     });
-    const result = await runAgentLoop({
+    const loopOptions: Parameters<typeof runAgentLoop>[0] = {
       model: this.budgetedModel(model, candidate, request.runId, sessionId),
       registry: this.budgetedTools(broker, request.runId),
       context: {
@@ -2013,7 +2018,8 @@ export class NativeCoverageReviewRuntime {
       onCheckpoint: async (checkpoint) => {
         await this.options.sessions.checkpoint(sessionId, checkpoint, this.clock());
       },
-    });
+    };
+    let result = await runAgentLoop(loopOptions);
     if (result.status === "verifier_expectations_recorded") {
       const recorded = this.options.authority.recordedObligations(request.runId, request.reviewId);
       if (!recorded || result.reviewId !== request.reviewId) {
@@ -2060,6 +2066,8 @@ export class NativeCoverageReviewRuntime {
     // B3: a re-review checks the immediate prior's every finding plus every
     // cumulative open blocking finding from older reviews.
     const requiredPriorFindings = isReReview ? this.requiredPriorFindingsForVerdict(request) : [];
+    const priorSuspendedAttempts = this.options.authority.suspendedAttempts(request.runId, request.reviewId)?.attempts ?? 0;
+    const useDiffPack = isReReview && request.priorPlanRevision !== undefined && priorSuspendedAttempts === 0;
     let pack: ReturnType<typeof buildCoverageVerdictContext>;
     try {
       pack = buildCoverageVerdictContext({
@@ -2072,8 +2080,8 @@ export class NativeCoverageReviewRuntime {
         ...(request.guidance.length > 0
           ? { guidance: request.guidance.map((item) => ({ ...item })) }
           : {}),
-        planRevisionJson: isReReview && request.priorPlanRevision
-          ? compactJson(planRevisionDiff(request.priorPlanRevision, request.planRevision))
+        planRevisionJson: useDiffPack
+          ? compactJson(planRevisionDiff(request.priorPlanRevision!, request.planRevision))
           : compactJson(request.planRevision),
         ledgerJson: compactJson(request.ledger),
         ...(isReReview
@@ -2149,7 +2157,12 @@ export class NativeCoverageReviewRuntime {
             : "Recovered coverage session identity does not match the request.",
         );
       }
-      if (recovered.checkpoint) messages = [...recovered.checkpoint.messages];
+      if (recovered.checkpoint) {
+        messages = [...recovered.checkpoint.messages];
+        if (messages[0]?.id === systemMessage.id && messages[0].content !== systemMessage.content) {
+          messages[0] = systemMessage;
+        }
+      }
       if (!messages.some((message) => message.id === contextMessage.id)) {
         messages.push(contextMessage);
       }
@@ -2227,7 +2240,7 @@ export class NativeCoverageReviewRuntime {
         clock: this.clock,
       }),
     });
-    const result = await runAgentLoop({
+    const loopOptions: Parameters<typeof runAgentLoop>[0] = {
       model: this.budgetedModel(model, candidate, request.runId, sessionId),
       registry: this.budgetedTools(broker, request.runId),
       context: {
@@ -2257,7 +2270,24 @@ export class NativeCoverageReviewRuntime {
       onCheckpoint: async (checkpoint) => {
         await this.options.sessions.checkpoint(sessionId, checkpoint, this.clock());
       },
-    });
+    };
+    let result = await runAgentLoop(loopOptions);
+    // Match native-deliverable-review: if the model ended with prose instead of calling
+    // submit_coverage_verdict, nudge it up to twice in-session before suspending.
+    for (let continuation = 0; continuation < 2 && result.status === "suspended" && result.reason === "model_ended_without_lifecycle"; continuation += 1) {
+      result = await runAgentLoop({
+        ...loopOptions,
+        initialMessages: [
+          ...result.messages,
+          {
+            id: `coverage-verdict-continue-${continuation + 1}`,
+            role: "user",
+            content:
+              "You ended your turn without calling submit_coverage_verdict. You must finish by calling submit_coverage_verdict exactly once. If you believe any obligation or relocated acceptance criterion has a concrete gap, record it as a finding inside submit_coverage_verdict rather than replying in plain text.",
+          },
+        ],
+      });
+    }
     if (result.status === "verifier_verdict_submitted") {
       const durable = this.options.authority.currentReview(request.runId);
       if (

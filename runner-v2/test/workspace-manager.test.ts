@@ -829,3 +829,56 @@ test("CW5 projectFolderState reads past Git's 4 MiB default and takes no optiona
     cli.cleanup();
   }
 });
+
+test("commitWorkspace matches captureWorkingTreeIdentity even when a worker staged CRLF files with core.autocrlf=true", async () => {
+  const { captureWorkingTreeIdentity } = await import("../src/command-evidence-identity.js");
+  const cli = await cliWorktree("autocrlf-index-parity");
+  try {
+    const newFile = join(cli.workspace.path, "crlf-helper.ts");
+    writeFileSync(newFile, "export const a = 1;\r\nexport const b = 2;\r\n");
+    // Simulate a worker shell git command (e.g. git checkout <rev> -- <path> or git add) running under
+    // Windows system core.autocrlf=true, which stores an LF blob in .git/index while keeping CRLF on disk.
+    await cli.cliGit("-c", "core.autocrlf=true", "add", "crlf-helper.ts");
+    const evidenceIdentity = await captureWorkingTreeIdentity(
+      cli.workspace.path,
+      join(cli.root, "evidence-index"),
+      policyGit,
+    );
+    assert.equal(evidenceIdentity.status, "known");
+
+    const committed = await cli.manager.commitWorkspace(cli.workspace, "Commit CRLF helper");
+    const committedTree = (await policyGit({ cwd: cli.workspace.path, args: ["rev-parse", `${committed.revision}^{tree}`] })).stdout.trim();
+    assert.equal(
+      committedTree,
+      evidenceIdentity.treeId,
+      "committed task tree must match captureWorkingTreeIdentity so fresh evidence is never marked stale",
+    );
+
+    // Also cover the case where a worker already committed a CRLF file via shell git under
+    // core.autocrlf=true (leaving `git status --porcelain` clean once outside the racy-git window,
+    // even though HEAD holds an LF blob while disk holds CRLF): commitWorkspace must still
+    // reconcile the tree to match captureWorkingTreeIdentity rather than early-returning HEAD.
+    const secondFile = join(cli.workspace.path, "crlf-shell-committed.ts");
+    writeFileSync(secondFile, "export const c = 3;\r\nexport const d = 4;\r\n");
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(secondFile, past, past);
+    await cli.cliGit("-c", "core.autocrlf=true", "add", "crlf-shell-committed.ts");
+    await cli.cliGit("-c", "core.autocrlf=true", "commit", "-m", "Shell commit under autocrlf=true");
+    assert.equal(await gitText(cli.workspace.path, ["status", "--porcelain=v1"]), "");
+    const secondEvidenceIdentity = await captureWorkingTreeIdentity(
+      cli.workspace.path,
+      join(cli.root, "evidence-index-2"),
+      policyGit,
+    );
+    assert.equal(secondEvidenceIdentity.status, "known");
+    const secondCommitted = await cli.manager.commitWorkspace(cli.workspace, "Reconcile shell-committed CRLF file");
+    const secondCommittedTree = (await policyGit({ cwd: cli.workspace.path, args: ["rev-parse", `${secondCommitted.revision}^{tree}`] })).stdout.trim();
+    assert.equal(
+      secondCommittedTree,
+      secondEvidenceIdentity.treeId,
+      "commitWorkspace must reconcile a clean-looking worktree whose HEAD blob came from core.autocrlf=true",
+    );
+  } finally {
+    cli.cleanup();
+  }
+});

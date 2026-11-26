@@ -316,3 +316,55 @@ test("a provider request with no response times out as a retryable transient fai
   const cancelError = await cancelled;
   assert.equal(cancelError instanceof ProviderTransportError, false, "a caller cancel stays a cancellation");
 });
+
+test("4xx model/endpoint-unavailable and long Retry-After fail fast for router failover instead of sleeping inline", async () => {
+  const endpointUnavailable = new ProviderTransportError(
+    "HTTP 400: no model endpoints available given user constraints",
+    400
+  );
+  const classifiedEndpoint = classifyProviderFailure(endpointUnavailable);
+  assert.equal(classifiedEndpoint.kind, "provider_unavailable");
+  assert.equal(classifiedEndpoint.retryAfterMs, undefined);
+
+  let endpointCalls = 0;
+  let endpointSleeps = 0;
+  await assert.rejects(
+    completeWithProviderRetry({
+      complete: async () => {
+        endpointCalls += 1;
+        throw endpointUnavailable;
+      },
+      classify: classifyProviderFailure,
+      sleep: async () => {
+        endpointSleeps += 1;
+      },
+    }),
+    endpointUnavailable
+  );
+  assert.equal(endpointCalls, 1, "4xx model-unavailable must not retry inline");
+  assert.equal(endpointSleeps, 0, "4xx model-unavailable must not sleep inline");
+
+  const longRateLimit = new ProviderTransportError(
+    "Too many requests; retry in 1 hour",
+    429,
+    "rate_limit",
+    60 * 60 * 1_000
+  );
+  let rateLimitCalls = 0;
+  let rateLimitSleeps = 0;
+  await assert.rejects(
+    completeWithProviderRetry({
+      complete: async () => {
+        rateLimitCalls += 1;
+        throw longRateLimit;
+      },
+      classify: classifyProviderFailure,
+      sleep: async () => {
+        rateLimitSleeps += 1;
+      },
+    }),
+    longRateLimit
+  );
+  assert.equal(rateLimitCalls, 1, "long Retry-After must fail fast for router cooldown/failover");
+  assert.equal(rateLimitSleeps, 0, "long Retry-After must not sleep inline for an hour");
+});

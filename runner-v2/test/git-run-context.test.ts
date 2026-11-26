@@ -287,3 +287,19 @@ test("CW6: each lifecycle runner carries the working-tree restore bound to its o
   assert.ok(f.claims.length > 0 && f.claims.every((claim) => claim.actor.id === "git:verification"));
   await assert.rejects(restoreWorkingTreeForRunner(async () => ({ exitCode: 0, stdout: "", stderr: "" }), f.project, tree), /restore is unavailable/);
 }));
+
+test("inspection lifecycle allows read-only git grep and refuses pager or out-of-tree grep flags", async (t) => use(t, async (f) => {
+  await f.git.lifecycle("inspection").run({ cwd: f.project, args: ["grep", "-l", "-F", "-z", "-e", "needle", "HEAD", "--"] });
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.claims[0]!.actor.id, "git:inspection");
+  for (const args of [
+    ["grep", "-O", "needle"],
+    ["grep", "--open-files-in-pager=sh", "needle"],
+    ["grep", "--no-index", "needle"],
+    ["grep", "--ext-diff", "needle"],
+    ["grep", "--textconv", "needle"],
+  ]) {
+    await assert.rejects(f.git.lifecycle("inspection").run({ cwd: f.project, args }), /pager|out-of-tree/i);
+  }
+  assert.equal(f.requests.length, 1);
+}));

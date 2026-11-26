@@ -4683,6 +4683,21 @@ export class BuildRuntime {
     const sequenceBefore = this.store.readRun(this.runId).at(-1)?.sequence ?? 0;
     const providerRetryDeadlineMs = this.providerRetryDeadlineMs?.();
     const tools = new ToolRegistry();
+    // Once a non-plan_only run has entered execution (a plan revision has been ready or tasks exist),
+    // keep the Architect lifecycle tool list stable across mode transitions (guidance_required,
+    // mid-execution plan_required / patch_planning_plan, review_required, delivery_boundary_failed,
+    // verifier_repair_plan_required, final_verification_*, user_guidance_required). Anthropic caches
+    // `tools -> system -> messages`, so adding or removing any tool between turns invalidates 100%
+    // of the prompt cache. Each tool still enforces its exact state preconditions inside execute().
+    const hasReachedExecution =
+      projection.planRevision > 0 ||
+      Object.keys(projection.tasks).length > 0 ||
+      readyPlanIdentity(projection) !== undefined;
+    const stableExecutionTools =
+      this.runPolicy !== "plan_only" &&
+      !isAnsweredRun(projection) &&
+      reason.type !== "context_recording_decision_required" &&
+      hasReachedExecution;
     const created = this.bindProjectDocCommit(createArchitectTools({
       store: this.store,
       clock: this.clock,
@@ -4697,19 +4712,19 @@ export class BuildRuntime {
           ? readyPlanIdentity(projection) !== undefined || isAnsweredRun(projection)
           : projection.planRevision > 0),
       finalVerificationPlanAvailable:
-        reason.type === "final_verification_plan_required",
+        stableExecutionTools || reason.type === "final_verification_plan_required",
       finalVerificationReviewAvailable:
-        reason.type === "final_verification_review_required",
+        stableExecutionTools || reason.type === "final_verification_review_required",
       finalVerificationRepairPlanAvailable:
-        reason.type === "final_verification_repair_plan_required",
+        stableExecutionTools || reason.type === "final_verification_repair_plan_required",
       verifierRepairPlanAvailable:
-        reason.type === "verifier_repair_plan_required",
+        stableExecutionTools || reason.type === "verifier_repair_plan_required",
       // T6b repair: the approach/blocker tools are non-terminal, so every
       // non-answer turn carries them; dispatch still needs a live decision.
       repairApproachAvailable: this.repairApproachAvailable,
       repairProjectId: this.projectId ?? this.runId,
       deliveryBoundaryResolutionAvailable:
-        reason.type === "delivery_boundary_failed",
+        stableExecutionTools || reason.type === "delivery_boundary_failed",
       planCritiqueResolutionAvailable:
         projection.planCritique?.current?.status === "submitted",
       architectAction: {
@@ -4733,17 +4748,23 @@ export class BuildRuntime {
             triageTools: true,
           }
         : {}),
-      // T3a repair (B1b): in planning state the legacy plan/task tools are
-      // not offered. False for legacy runs and once a plan is ready.
-      ...(isPlanningState(projection) ? { planningState: true as const } : {}),
+      // T3a repair (B1b): during initial planning (before any plan has been ready)
+      // the legacy plan/task tools are not offered. Once execution has started,
+      // keep the tool surface stable across mid-execution plan revisions; each
+      // legacy tool still refuses via newPolicyPlanNotReady while unready.
+      ...(isPlanningState(projection) && !stableExecutionTools
+        ? { planningState: true as const }
+        : {}),
       // T9 (EP39): on the answer path no mutation lifecycle tool is offered.
       ...(isAnsweredRun(projection) ? { answerPath: true as const } : {}),
       // T9 repair cycle 1 (B3): a new-policy triage/answer/planning turn with
       // guidance pending also offers the acknowledgement, so the gate's
-      // refusal is actionable in the same turn. Legacy turns are untouched.
-      ...(reason.type === "plan_required" &&
-        projection.planningPolicyVersion === 1 &&
-        firstPendingUserGuidance(projection)
+      // refusal is actionable in the same turn. During execution, keep it
+      // registered for cache stability (execute() enforces pending guidance).
+      ...(stableExecutionTools ||
+        (reason.type === "plan_required" &&
+          projection.planningPolicyVersion === 1 &&
+          firstPendingUserGuidance(projection))
         ? { acknowledgeGuidanceAvailable: true as const }
         : {}),
       ...(this.finalVerificationProfileFor

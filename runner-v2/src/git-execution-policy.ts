@@ -33,7 +33,7 @@ const SAFE_CONFIG = [
 const WINDOWS_SAFE_CONFIG = ["core.longpaths=true"] as const;
 const ALLOWED_COMMANDS = new Set([
   "rev-parse", "symbolic-ref", "status", "show", "diff", "ls-files", "ls-tree", "log", "cat-file",
-  "rev-list", "merge-base", "diff-tree", "for-each-ref", "branch", "init", "hash-object", "add",
+  "rev-list", "merge-base", "diff-tree", "for-each-ref", "grep", "branch", "init", "hash-object", "add",
   "write-tree", "commit-tree", "update-ref", "reset", "worktree", "checkout", "switch", "commit",
   "merge", "merge-tree", "cherry-pick", "clean", "apply", "mktree", "update-index", "read-tree",
   "remote", "push",
@@ -126,6 +126,16 @@ function validateArguments(args: readonly string[]): void {
   }
   if (command === "add" && args.slice(1).some((arg) => ["-p", "--patch", "-i", "--interactive", "-e", "--edit"].includes(arg))) {
     throw policyError("Interactive Git add modes are not permitted.");
+  }
+  if (command === "grep" && args.slice(1).some((arg) =>
+    arg === "-O" ||
+    arg === "--open-files-in-pager" ||
+    arg.startsWith("--open-files-in-pager=") ||
+    arg === "--ext-diff" ||
+    arg === "--no-index" ||
+    arg === "--textconv"
+  )) {
+    throw policyError("Git grep may not invoke external pagers, textconv, or out-of-tree scans.");
   }
 }
 

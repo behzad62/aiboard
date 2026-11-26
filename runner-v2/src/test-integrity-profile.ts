@@ -22,6 +22,54 @@ function configurationPath(path: string): boolean {
     /^\.(?:mocha|nyc|tap|ava|c8|test).*rc/.test(name) || name === "aiboard-validation.json";
 }
 
+function isTestSourcePath(path: string): boolean {
+  const name = path.split("/").at(-1)!.toLowerCase();
+  return /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)/i.test(path) ||
+    /(?:^|[._-])(?:test|spec)(?:[._-]|$)/.test(name);
+}
+
+function invokedPackageScriptNames(
+  commands: TestIntegrityPin["commands"],
+  scripts: Readonly<Record<string, unknown>>,
+): Set<string> {
+  const active = new Set<string>();
+  const addWithLifecycle = (name: string) => {
+    if (!name || active.has(name)) return;
+    if (typeof scripts[name] === "string") active.add(name);
+    if (typeof scripts[`pre${name}`] === "string") active.add(`pre${name}`);
+    if (typeof scripts[`post${name}`] === "string") active.add(`post${name}`);
+  };
+  addWithLifecycle("test");
+  for (const command of commands) {
+    const exe = (command.executable.split("/").at(-1)?.split("\\").at(-1) ?? command.executable).toLowerCase();
+    const args = command.args;
+    if (/^(?:npm|pnpm|bun)(?:\.(?:exe|cmd))?$/.test(exe)) {
+      if (args[0] === "test") addWithLifecycle("test");
+      else if (args[0] === "run" && typeof args[1] === "string") addWithLifecycle(args[1]);
+    } else if (/^yarn(?:\.(?:exe|cmd))?$/.test(exe)) {
+      if (args[0] === "run" && typeof args[1] === "string") addWithLifecycle(args[1]);
+      else if (typeof args[0] === "string" && !args[0].startsWith("-")) addWithLifecycle(args[0]);
+    }
+  }
+  // Follow nested `npm run <script>` / `pnpm run <script>` / `yarn <script>` invocations inside active test scripts.
+  const queue = [...active];
+  for (let index = 0; index < queue.length; index += 1) {
+    const body = scripts[queue[index]!];
+    if (typeof body !== "string") continue;
+    for (const match of body.matchAll(/(?:^|[;&|]\s*|\s)(?:npm|pnpm|bun)\s+run\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/g)) {
+      const target = match[1] ?? match[2] ?? match[3]!;
+      const before = active.size;
+      addWithLifecycle(target);
+      if (active.size > before) {
+        for (const candidate of [target, `pre${target}`, `post${target}`]) {
+          if (active.has(candidate) && !queue.includes(candidate)) queue.push(candidate);
+        }
+      }
+    }
+  }
+  return active;
+}
+
 /** Inspect immutable Git blobs; the candidate working directory cannot supply its baseline pin. */
 export async function inspectTestIntegrityPin(input: {
   git: GitRunner;
@@ -51,19 +99,32 @@ export async function inspectTestIntegrityPin(input: {
     if (recorded && typeof recorded === "object" && !Array.isArray(recorded)) scripts = recorded as Record<string, unknown>;
     script = typeof scripts.test === "string" ? scripts.test : undefined;
   }
-  // Explicit selectors and script helpers participate regardless of filename convention.
+  // Explicit selectors and script helpers for the active test scripts (not unrelated app/dev/benchmark scripts)
+  // participate regardless of filename convention.
+  const activeScripts = invokedPackageScriptNames(input.commands, scripts);
   const customConfigs = new Set<string>();
-  for (const command of Object.values(scripts)) if (typeof command === "string") {
-    for (const match of command.matchAll(/(?:--(?:config|config-file|workspace|project|require|import|loader|experimental-loader|setupFiles)|(?<!\S)-[cr])(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/g)) {
+  const selectorPattern = /(?:--(?:config|config-file|workspace|project|require|import|loader|experimental-loader|setupFiles)|(?<!\S)-[cr])(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/g;
+  for (const name of activeScripts) {
+    const command = scripts[name];
+    if (typeof command !== "string") continue;
+    for (const match of command.matchAll(selectorPattern)) {
       customConfigs.add((match[1] ?? match[2] ?? match[3]!).replaceAll("\\", "/").replace(/^\.\//, ""));
     }
   }
-  // Fingerprint executed script helpers, not test/source files selected by the runner.
-  for (const [name, command] of Object.entries(scripts)) if (typeof command === "string") {
+  for (const command of input.commands) {
+    for (const match of command.args.join(" ").matchAll(selectorPattern)) {
+      customConfigs.add((match[1] ?? match[2] ?? match[3]!).replaceAll("\\", "/").replace(/^\.\//, ""));
+    }
+  }
+  // Fingerprint executed script helpers (e.g. pretest prepare.mjs), not test/source files selected by the runner.
+  for (const name of activeScripts) {
+    const command = scripts[name];
+    if (typeof command !== "string") continue;
     for (const segment of command.split("&&")) {
-      if (name === "test" && /(?:^|\s)(?:--test|pytest|vitest|mocha|jest|dotnet\s+test)(?:\s|$)/.test(segment)) continue;
+      if (/(?:^|\s)(?:--test|pytest|vitest|mocha|jest|dotnet\s+test)(?:\s|$)/.test(segment)) continue;
       for (const token of segment.matchAll(/(?:^|\s)(?:"([^"]+)"|'([^']+)'|([^\s]+))/g)) {
         const path = (token[1] ?? token[2] ?? token[3]!).replaceAll("\\", "/").replace(/^\.\//, "");
+        if (!configurationPath(path) && isTestSourcePath(path)) continue;
         if (entries.some((entry) => entry.path === path)) customConfigs.add(path);
       }
     }

@@ -1497,14 +1497,44 @@ export function finalReadyCoverageIssues(
 export function assertContractTaskRevisionAllowed(input: {
   readonly taskId: string;
   readonly patch: { readonly dependencies?: readonly string[]; readonly acceptanceCriteria?: unknown; readonly requiredCapabilities?: readonly string[] };
-  readonly contract?: { readonly dependencies: readonly string[] };
+  readonly contract?: {
+    readonly dependencies: readonly string[];
+    readonly acceptance?: { readonly criteria: readonly { readonly id: string; readonly text: string }[] };
+  };
 }): void {
   if (!input.contract) return;
   if (input.patch.dependencies !== undefined && JSON.stringify(input.patch.dependencies) !== JSON.stringify(input.contract.dependencies)) {
     throw new Error(`Task ${input.taskId} contract dependencies change only through a new ready plan revision.${CONTRACT_CHANGE_GUIDANCE}`);
   }
-  if (input.patch.acceptanceCriteria !== undefined || input.patch.requiredCapabilities !== undefined) {
+  if (input.patch.requiredCapabilities !== undefined) {
     throw new Error(`Task ${input.taskId} contract fields change only through a new ready plan revision.${CONTRACT_CHANGE_GUIDANCE}`);
+  }
+  if (input.patch.acceptanceCriteria !== undefined) {
+    const normalize = (values: unknown) =>
+      Array.isArray(values)
+        ? values
+            .filter(
+              (entry): entry is { id: string; text: string } =>
+                typeof entry === "object" &&
+                entry !== null &&
+                typeof (entry as { id?: unknown }).id === "string" &&
+                typeof (entry as { text?: unknown }).text === "string",
+            )
+            .map(({ id, text }) => `${id}\0${text}`)
+            .sort()
+        : null;
+    const next = normalize(input.patch.acceptanceCriteria);
+    const expected = input.contract.acceptance ? normalize(input.contract.acceptance.criteria) : null;
+    const matchesContract =
+      next !== null &&
+      expected !== null &&
+      Array.isArray(input.patch.acceptanceCriteria) &&
+      next.length === input.patch.acceptanceCriteria.length &&
+      next.length === expected.length &&
+      next.every((entry, index) => entry === expected[index]);
+    if (!matchesContract) {
+      throw new Error(`Task ${input.taskId} contract fields change only through a new ready plan revision.${CONTRACT_CHANGE_GUIDANCE}`);
+    }
   }
 }
 

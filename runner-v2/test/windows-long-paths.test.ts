@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import type { ToolExecutionContext, ToolResult } from "../src/agent-contracts.js";
 import { ControlServer } from "../src/control-server.js";
 import { assertGitForUnfinishedRuns, checkGit, createBoundedGitCommandExecutor, gitUnavailableNotice } from "../src/git-preflight.js";
-import { deepestBuildWorkingDirectory } from "../src/git-run-context.js";
+import { deepestBuildWorkingDirectory, gitWorkingRootsForRun } from "../src/git-run-context.js";
 import { projectDataDirectory, remoteDeviceDirectory, type StateLocationOptions } from "../src/launcher-instance.js";
 import { withOwnedFenceLockSync } from "../src/owned-fence-lock.mjs";
 import { remotePayloadDigest, type RemoteRequest } from "../src/remote-admission-store.js";
@@ -425,11 +425,22 @@ test("Build is refused with the reason when its workspaces could not run a proce
   assert.ok(problem?.includes(deepest) && problem.includes(`${deepest.length} characters`));
   assert.match(problem ?? "", /--state-dir.*Chat and Remote still work/s);
   assert.equal(buildWorkspacePathProblem(deepestBuildWorkingDirectory("C:\\project", "C:\\aiboard-state")), undefined);
-  // The default layout: a 108-character LOCALAPPDATA is the longest whose Build workspaces all still fit.
+  // The default layout: with compact suffixed verifier-workspace leaves (`v-<12-hex>`),
+  // task workspaces (`workspaces/<run>/<task>`) are now the deepest Build path, so a
+  // 117-character LOCALAPPDATA is the longest whose Build workspaces all still fit.
   const location = (length: number): StateLocationOptions => ({ platform: "win32", home: "C:\\h", environment: { LOCALAPPDATA: `C:\\${"l".repeat(length - 3)}` } });
   const defaultDeepest = (length: number) => deepestBuildWorkingDirectory("C:\\project", projectDataDirectory("c:\\project", location(length)));
-  assert.equal(defaultDeepest(108).length, 258);
-  assert.equal(defaultDeepest(109).length, 259);
+  assert.equal(defaultDeepest(117).length, 258);
+  assert.equal(defaultDeepest(118).length, 259);
+  // A typical Windows LOCALAPPDATA (e.g. C:\Users\alice\AppData\Local) keeps suffixed verifier
+  // checkouts compact enough for deep build outputs (e.g. Next.js Turbopack `.next` chunks).
+  const typicalState = projectDataDirectory("C:\\project", { platform: "win32", home: "C:\\Users\\alice", environment: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" } });
+  const typicalBoundary = gitWorkingRootsForRun("C:\\project", typicalState, "native-39b8c502-f8ce-4dca-b86b-8fd35e34072b")
+    .filter((root) => root.includes("verifier-workspaces\\v-"));
+  assert.equal(typicalBoundary.length, 6);
+  for (const root of typicalBoundary) {
+    assert.ok(root.length <= 155, `Expected compact verifier checkout root (<=155 chars), got ${root.length}: ${root}`);
+  }
 
   const root = await mkdtemp(join(tmpdir(), "aiboard-long-control-"));
   const supervisor = new RunSupervisor(new SqliteEventStore(":memory:"));

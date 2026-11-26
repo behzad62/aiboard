@@ -163,3 +163,43 @@ test("E1 authorized command changes still obey their exact executed-count floor"
   assert.deepEqual(unresolvedTestIntegrityFindings({ findings, binding, exception, candidateExecuted: 2 }), findings, "post-execution floor cannot be waived");
   assert.deepEqual(unresolvedTestIntegrityFindings({ findings, binding, exception, candidateExecuted: 3 }), []);
 });
+
+test("E1 Git profile pin scopes script helper walking to active test scripts and skips test files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "runner-e1-active-scripts-"));
+  const git = async (...args: string[]) => (await runGit({ cwd: root, args })).stdout.trim();
+  try {
+    await git("init", "-b", "main");
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "scripts"), { recursive: true });
+    // Create an unrelated app script with >260 transitive source files: must not blow up the test config pin.
+    const imports: string[] = [];
+    for (let i = 0; i < 270; i += 1) {
+      writeFileSync(join(root, `src/mod-${i}.ts`), `export const v${i} = ${i};\n`);
+      imports.push(`import { v${i} } from "./mod-${i}.ts";`);
+    }
+    writeFileSync(join(root, "src/cli.ts"), `${imports.join("\n")}\nexport const cli = v0;\n`);
+    writeFileSync(join(root, "scripts/test-chat.mts"), 'import { cli } from "../src/cli.ts";\nconsole.log(cli);\n');
+    writeFileSync(join(root, "scripts/prepare-chat.mjs"), 'export const ready = true;\n');
+    writeFileSync(join(root, "package.json"), JSON.stringify({
+      scripts: {
+        "runner:v2": "tsx src/cli.ts",
+        "pretest:chat": "node scripts/prepare-chat.mjs",
+        "test:chat": "tsx scripts/test-chat.mts",
+      },
+    }));
+    await git("add", "--all"); await git("commit", "-m", "baseline");
+    const base = await git("rev-parse", "HEAD");
+    const commands = [{ executable: "npm", args: ["run", "test:chat"] }];
+    const pinned = await inspectTestIntegrityPin({ git: runGit, repositoryRoot: root, revision: base, commands });
+    // Editing an application source file must not trip the test config pin.
+    writeFileSync(join(root, "src/mod-0.ts"), "export const v0 = 999;\n");
+    await git("add", "--all"); await git("commit", "-m", "edit app source");
+    const afterAppEdit = await inspectTestIntegrityPin({ git: runGit, repositoryRoot: root, revision: await git("rev-parse", "HEAD"), commands });
+    assert.deepEqual(testIntegrityProfileFindings(pinned, afterAppEdit), []);
+    // Editing the active test script's pretest helper MUST still trip test_config_changed.
+    writeFileSync(join(root, "scripts/prepare-chat.mjs"), "export const ready = false;\n");
+    await git("add", "--all"); await git("commit", "-m", "edit pretest helper");
+    const afterHelperEdit = await inspectTestIntegrityPin({ git: runGit, repositoryRoot: root, revision: await git("rev-parse", "HEAD"), commands });
+    assert.ok(testIntegrityProfileFindings(afterAppEdit, afterHelperEdit).some((finding) => finding.code === "test_config_changed"));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

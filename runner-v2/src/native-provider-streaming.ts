@@ -1,3 +1,4 @@
+import { parseToolArgumentsJson } from "./provider-model-utils.js";
 import { readProviderSse } from "./provider-sse.js";
 
 export interface AnthropicStreamResult {
@@ -44,10 +45,17 @@ export async function collectAnthropicStream(
       if (usage) result.usage = { ...result.usage, ...usage };
     }
   }
+  const truncatedAtMaxTokens = result.stop_reason === "max_tokens";
   result.content = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, block]) => {
     if (block.type === "text") return block;
-    let input: unknown = {};
-    try { input = JSON.parse(block.json || "{}"); } catch { input = {}; }
+    let input: unknown;
+    if (block.json.trim() === "") {
+      input = truncatedAtMaxTokens
+        ? { _malformedArgumentsJson: "", _truncatedAtMaxTokens: true, _truncatedBytes: 0 }
+        : {};
+    } else {
+      input = parseToolArgumentsJson(block.json, { truncatedAtMaxTokens });
+    }
     return { type: "tool_use" as const, id: block.id, name: block.name, input };
   });
   return result;

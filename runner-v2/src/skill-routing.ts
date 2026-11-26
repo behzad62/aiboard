@@ -32,9 +32,15 @@ export function rankSkillsForTask(
       const nameKey = skillKey(skill.name);
       const idKey = skillKey(skill.id.split("/").at(-1) ?? skill.id);
       const nameTerms = new Set(skillTerms(`${skill.name} ${idKey}`));
+      const primaryNameTerms = [...new Set(meaningfulSkillTerms(skill.name || idKey))];
+      const specificNameTerms = primaryNameTerms.filter(
+        (term) => !GENERIC_OBJECTIVE_NAME_TERMS.has(term)
+      );
       const descriptionTerms = new Set(skillTerms(skill.description));
-      const meaningfulDescriptionTerms = new Set(
-        meaningfulSkillTerms(skill.description)
+      const distinctiveDescriptionTerms = new Set(
+        meaningfulSkillTerms(skill.description).filter(
+          (term) => !GENERIC_OBJECTIVE_NAME_TERMS.has(term)
+        )
       );
       const exactCapabilityIndex = capabilities.findIndex(
         (capability) => capability.key === nameKey || capability.key === idKey
@@ -48,9 +54,17 @@ export function rankSkillsForTask(
           total + intersectionSize(descriptionTerms, capability.descriptionTerms),
         0
       );
-      const objectiveNameOverlap = intersectionSize(nameTerms, objectiveTerms);
+      const specificNameOverlap = intersectionSize(new Set(specificNameTerms), objectiveTerms);
+      const allPrimaryNameMatched =
+        primaryNameTerms.length >= 2 &&
+        primaryNameTerms.every((term) => objectiveTerms.has(term));
+      const objectiveNameOverlap = specificNameTerms.length > 0
+        ? specificNameOverlap
+        : allPrimaryNameMatched
+          ? primaryNameTerms.length
+          : 0;
       const objectiveDescriptionOverlap = intersectionSize(
-        meaningfulDescriptionTerms,
+        distinctiveDescriptionTerms,
         objectiveTerms
       );
       return {
@@ -60,6 +74,7 @@ export function rankSkillsForTask(
         capabilityDescriptionOverlap,
         objectiveNameOverlap,
         objectiveDescriptionOverlap,
+        hasUnmatchedSpecificName: specificNameTerms.length > 0 && specificNameOverlap === 0,
       };
     })
     .filter((item) =>
@@ -67,7 +82,7 @@ export function rankSkillsForTask(
       item.capabilityNameOverlap > 0 ||
       item.capabilityDescriptionOverlap > 0 ||
       item.objectiveNameOverlap > 0 ||
-      item.objectiveDescriptionOverlap >= 2
+      item.objectiveDescriptionOverlap >= (item.hasUnmatchedSpecificName ? 3 : 2)
     )
     .sort((left, right) => {
       const leftExact = left.exactCapabilityIndex >= 0;
@@ -101,6 +116,20 @@ const GENERIC_CAPABILITY_TERMS = new Set([
   ...GENERIC_SKILL_TERMS,
   "code", "general", "image", "purpose", "reasoning", "text", "tool",
   "tools", "vision",
+]);
+
+// Generic engineering vocabulary that appears in almost every repository objective; matching a
+// single generic suffix like "config", "tools", or "agents" in a compound skill name (e.g.
+// `agentmemory-config`) or description otherwise pulls unrelated skills into every prompt.
+const GENERIC_OBJECTIVE_NAME_TERMS = new Set([
+  ...GENERIC_CAPABILITY_TERMS,
+  "agent", "agents", "api", "app", "architecture", "cli", "command", "commands",
+  "commit", "commits", "config", "configuration", "context", "doc", "docs", "documentation",
+  "env", "environment", "file", "files", "git", "guide", "history", "hook", "hooks",
+  "http", "json", "mcp", "mode", "model", "models", "plan", "port", "ports", "repo",
+  "repository", "rest", "run", "runner", "runs", "server", "session", "sessions",
+  "settings", "skill", "skills", "state", "status", "storage", "store", "web",
+  "worker", "workers", "write",
 ]);
 
 // Function words: long skill descriptions shared "this", "it", "may", "are"... with any objective,

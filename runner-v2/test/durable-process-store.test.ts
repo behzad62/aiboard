@@ -15,6 +15,7 @@ import {
   type DurableSubprocessRecord,
   type PreparedSubprocessClaim,
 } from "../src/durable-process-store.js";
+import { assertSubprocessCleanupSettled } from "../src/inspection-cleanup.js";
 
 const stateKey = new Uint8Array(32).fill(7);
 const semantic = {
@@ -1270,8 +1271,105 @@ test("startup scans skip integrity-verified settled rows but keep unsettled and 
   assert.deepEqual(reopened.store.listRowIds(), ["invoke-open", "invoke-settled", "invoke-tampered"]);
   assert.deepEqual(reopened.store.listUnsettledRowIds?.(), ["invoke-open", "invoke-tampered"],
     "a settled row is skipped only while its integrity holds");
+  // Repeated warm scans on the same open store must preserve exact unsettled & tampered visibility.
+  assert.deepEqual(reopened.store.listUnsettledRowIds?.(), ["invoke-open", "invoke-tampered"]);
+  assert.deepEqual(reopened.store.listUnsettledAndCleanedBindings?.(), {
+    unsettledIds: ["invoke-open", "invoke-tampered"],
+    cleanedEntries: [],
+  });
   assert.throws(() => reopened.store.readByInvocation("invoke-tampered"), /corrupt|integrity/i);
   reopened.store.close();
+});
+
+test("warm settled-row scans track newly claimed/cleaned rows, enforce inherited residue, and detect external in-place tampering", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "runner-v2-process-store-warm-"));
+  const path = join(root, "process.sqlite");
+  const kernel = openSqliteDurableProcessKernel(path, stateKey);
+  t.after(async () => {
+    kernel.store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const writer = writerFor(kernel);
+
+  const claimAndClean = (invocationId: string, opaqueIdentity: string) => {
+    writer.claim(prepared({ invocationId, logicalProcessId: `proc-${invocationId}`, outputOwnerId: `output-${invocationId}` }));
+    let rev = 0;
+    const output = [
+      { stream: "stdout" as const, tail: "", totalBytes: 0, truncated: false, spillBytes: 0, lossyBytes: 0 },
+      { stream: "stderr" as const, tail: "", totalBytes: 0, truncated: false, spillBytes: 0, lossyBytes: 0 },
+    ];
+    const steps: Array<Record<string, unknown>> = [
+      { type: "mark_output_prepared", at: "2026-01-01T00:00:00.500Z" },
+      { type: "record_environment", at: "2026-01-01T00:00:00.600Z", environmentAudit: { inheritedNames: [], removedNames: [], explicitSafeNames: [], grantedNames: [] } },
+      { type: "mark_launching", at: "2026-01-01T00:00:01.000Z" },
+      {
+        type: "bind_launch",
+        at: "2026-01-01T00:00:01.100Z",
+        binding: {
+          registryId: "registry",
+          backendId: "fake",
+          implementationGeneration: "generation",
+          implementationDigest: "b".repeat(64),
+          attestationVersion: 1,
+          attestationDigest: "c".repeat(64),
+          opaqueIdentity,
+          birthFingerprint: { observedAt: "2026-01-01T00:00:01.100Z", discriminator: "birth" },
+          startedAt: "2026-01-01T00:00:01.100Z",
+        },
+      },
+      { type: "record_exit", at: "2026-01-01T00:00:02.000Z", observation: { exitCode: 0, observedAt: "2026-01-01T00:00:02.000Z" } },
+      { type: "begin_verify", at: "2026-01-01T00:00:02.100Z", output },
+      {
+        type: "complete",
+        at: "2026-01-01T00:00:02.200Z",
+        cleanup: { state: "verified_empty", verifiedAt: "2026-01-01T00:00:02.200Z" },
+        result: { outcome: "exited", exitCode: 0, startedAt: "2026-01-01T00:00:01.100Z", finishedAt: "2026-01-01T00:00:02.000Z" },
+      },
+    ];
+    for (const step of steps) rev = writer.apply({ invocationId, expectedRevision: rev, ...step }).revision;
+    return rev;
+  };
+
+  const rev1 = claimAndClean("invoke-clean-1", "identity-1");
+  // Cold scan initializes PRAGMA data_version + verifiedSettled; subsequent scan is warm.
+  assert.deepEqual(kernel.store.listUnsettledRowIds?.(), []);
+  const firstSummary = kernel.store.listUnsettledAndCleanedBindings?.();
+  assert.deepEqual(firstSummary?.unsettledIds, []);
+  assert.equal(firstSummary?.cleanedEntries.length, 1);
+  assert.equal(firstSummary?.cleanedEntries[0]?.invocationId, "invoke-clean-1");
+  assert.equal(firstSummary?.cleanedEntries[0]?.revision, rev1);
+  assert.equal(firstSummary?.cleanedEntries[0]?.binding.opaqueIdentity, "identity-1");
+
+  // assertSubprocessCleanupSettled collects cleaned bindings and excludes inherited residue.
+  const settledAll = assertSubprocessCleanupSettled(kernel.store);
+  assert.deepEqual(settledAll.cleaned.map((b) => b.opaqueIdentity), ["identity-1"]);
+  const settledWithInherited = assertSubprocessCleanupSettled(kernel.store, new Map([["invoke-clean-1", rev1]]));
+  assert.deepEqual(settledWithInherited.cleaned, []);
+
+  // Claim a new active invocation: must immediately surface as unsettled and fail assertSubprocessCleanupSettled.
+  const active = writer.claim(prepared({ invocationId: "invoke-active-2", logicalProcessId: "proc-active-2", outputOwnerId: "output-active-2" })).record;
+  assert.deepEqual(kernel.store.listUnsettledRowIds?.(), ["invoke-active-2"]);
+  assert.throws(() => assertSubprocessCleanupSettled(kernel.store), /remains unverified/i);
+  // Exempting active at its exact revision lets assertSubprocessCleanupSettled pass without including it in cleaned.
+  const settledExempt = assertSubprocessCleanupSettled(kernel.store, new Map([[active.invocationId, active.revision]]));
+  assert.deepEqual(settledExempt.cleaned.map((b) => b.opaqueIdentity), ["identity-1"]);
+
+  // External SQLite handle mutating record_json in-place (same revision & integrity) must invalidate
+  // the warm cache via PRAGMA data_version so both listUnsettledRowIds and teardown fail closed.
+  const external = new DatabaseSync(path);
+  try {
+    const row = external.prepare("SELECT record_json FROM durable_processes WHERE invocation_id = ?").get("invoke-clean-1") as { record_json: string };
+    external.prepare("UPDATE durable_processes SET record_json = ? WHERE invocation_id = ?")
+      .run(row.record_json.replace("identity-1", "forged-id1"), "invoke-clean-1");
+  } finally {
+    external.close();
+  }
+  assert.deepEqual(kernel.store.listUnsettledRowIds?.(), ["invoke-active-2", "invoke-clean-1"],
+    "external in-place record_json tampering must invalidate warm settled cache via PRAGMA data_version");
+  assert.throws(
+    () => assertSubprocessCleanupSettled(kernel.store, new Map([[active.invocationId, active.revision]])),
+    /corrupt|integrity/i,
+  );
 });
 
 test("SQLite prepare is atomic across concurrent store instances and divergent requests conflict", async (t) => {

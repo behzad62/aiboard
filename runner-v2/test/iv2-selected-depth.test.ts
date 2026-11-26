@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 
 import { ArtifactStore } from "../src/artifact-store.js";
-import { createDeliveryDepthRunner, createDeliveryWorkspaceSlot } from "../src/delivery-execution.js";
+import {
+  createDeliveryDepthRunner,
+  createDeliveryWorkspaceSlot,
+  extractPinnedJsTsTestFiles,
+} from "../src/delivery-execution.js";
 import { createExecutionHost } from "../src/execution-host.js";
 import { requireGitRunner } from "../src/git-command.js";
 import type { MutationFileSystem } from "../src/mutation-probe.js";
@@ -77,10 +81,14 @@ interface DepthSetup {
   artifacts: ArtifactStore;
   evidenceStore: SqliteEvidenceStore;
   close(): Promise<void>;
-  runDepth(reviewId: string, mandates?: TaskValidationMandates): Promise<Awaited<ReturnType<DeliveryDepthRunner["run"]>>>;
+  runDepth(
+    reviewId: string,
+    mandates?: TaskValidationMandates,
+    change?: { changedFiles: readonly string[]; diffText: string },
+  ): Promise<Awaited<ReturnType<DeliveryDepthRunner["run"]>>>;
 }
 
-async function setupDepth(): Promise<DepthSetup> {
+async function setupDepth(extraFiles: Record<string, string> = {}): Promise<DepthSetup> {
   const root = mkdtempSync(join(tmpdir(), "aiboard iv2 depth "));
   const project = join(root, "project");
   const state = join(root, "state");
@@ -97,7 +105,7 @@ async function setupDepth(): Promise<DepthSetup> {
       workspaces: ["packages/a", "packages/b"],
     }, null, 2),
   );
-  for (const [path, text] of Object.entries(DEPTH_FILES)) {
+  for (const [path, text] of Object.entries({ ...DEPTH_FILES, ...extraFiles })) {
     mkdirSync(dirname(join(project, path)), { recursive: true });
     writeFileSync(join(project, path), text);
   }
@@ -165,7 +173,7 @@ async function setupDepth(): Promise<DepthSetup> {
       await executionHost.close();
       rmSync(root, { recursive: true, force: true });
     },
-    runDepth: async (reviewId, mandates) => {
+    runDepth: async (reviewId, mandates, change) => {
       const runner = createDeliveryDepthRunner({
         runId: RUN_ID,
         git: deliveryGit,
@@ -186,8 +194,8 @@ async function setupDepth(): Promise<DepthSetup> {
         workspacePath: checkout.path,
         taskRevision: integrationRevision,
         baselineRevision: "b".repeat(40),
-        changedFiles: [CALC_SRC],
-        diffText: CALC_DIFF,
+        changedFiles: change ? [...change.changedFiles] : [CALC_SRC],
+        diffText: change ? change.diffText : CALC_DIFF,
       });
     },
   };
@@ -236,5 +244,163 @@ test("IV-2 depth honors an explicit full-suite mandate", async () => {
     assert.equal(probe.rung, "builtin_mutator");
   } finally {
     await setup.close();
+  }
+});
+
+const UNRELATED_SRC = "packages/b/src/unrelated.mjs";
+const UNRELATED_SRC_CONTENT = [
+  "export function score(x) {",
+  "  if (x > 10) return 10;",
+  "  if (x < 0) return 0;",
+  "  return x + 1;",
+  "}",
+  "",
+].join("\n");
+const UNRELATED_DIFF = [
+  `diff --git a/${UNRELATED_SRC} b/${UNRELATED_SRC}`,
+  `--- a/${UNRELATED_SRC}`,
+  `+++ b/${UNRELATED_SRC}`,
+  "@@ -0,0 +1,5 @@",
+  "+export function score(x) {",
+  "+  if (x > 10) return 10;",
+  "+  if (x < 0) return 0;",
+  "+  return x + 1;",
+  "+}",
+].join("\n");
+
+const PINNED_VALIDATION_CONFIG = JSON.stringify({
+  version: 2,
+  checks: [
+    {
+      id: "pinned-calc-tests",
+      label: "Pinned calc contract tests",
+      kind: "tests",
+      mandatory: false,
+      run: {
+        executable: process.execPath,
+        args: ["--test", "--test-concurrency=1", CALC_TEST],
+        timeoutMs: 120000,
+      },
+    },
+  ],
+}, null, 2);
+
+test("pinned declared tests skip vacuous break-it probe when changed source is unreachable", async () => {
+  const setup = await setupDepth({
+    "aiboard-validation.json": PINNED_VALIDATION_CONFIG,
+    [UNRELATED_SRC]: UNRELATED_SRC_CONTENT,
+  });
+  try {
+    const { affectedTests, probe } = await setup.runDepth("review_T1_pinned_unreachable", undefined, {
+      changedFiles: [UNRELATED_SRC],
+      diffText: UNRELATED_DIFF,
+    });
+    assert.equal(affectedTests.outcome, "passed");
+    assert.deepEqual(affectedTests.args, ["--test", "--test-concurrency=1", CALC_TEST]);
+    assert.equal(probe.rung, "not_available");
+    assert.equal(probe.mutantsGenerated, 0);
+    assert.equal(probe.mutantsExecuted, 0);
+    assert.equal(probe.mutantsCaught, 0);
+    assert.deepEqual(probe.survivors, []);
+    assert.equal(probe.partial, false);
+    assert.deepEqual(probe.evidenceIds, []);
+    assert.match(probe.notes.join(" "), /pins explicit test files that do not import the changed source files/i);
+  } finally {
+    await setup.close();
+  }
+});
+
+const PINNED_CALC_TEST_CONTENT = [
+  'import test from "node:test";',
+  'import assert from "node:assert/strict";',
+  'import { clamp } from "../src/calc.mjs";',
+  'test("clamp clamps high", () => assert.equal(clamp(99), 9));',
+  'test("clamp clamps low", () => assert.equal(clamp(-5), 0));',
+  'test("clamp keeps in-range value", () => assert.equal(clamp(5), 5));',
+  "",
+].join("\n");
+
+test("pinned declared tests still run full break-it probe on reachable source and exclude unreachable siblings", async () => {
+  const setup = await setupDepth({
+    "aiboard-validation.json": PINNED_VALIDATION_CONFIG,
+    [CALC_TEST]: PINNED_CALC_TEST_CONTENT,
+    [UNRELATED_SRC]: UNRELATED_SRC_CONTENT,
+  });
+  try {
+    const { affectedTests, probe } = await setup.runDepth("review_T1_pinned_mixed", undefined, {
+      changedFiles: [CALC_SRC, UNRELATED_SRC],
+      diffText: `${CALC_DIFF}\n${UNRELATED_DIFF}`,
+    });
+    assert.equal(affectedTests.outcome, "passed");
+    assert.deepEqual(affectedTests.args, ["--test", "--test-concurrency=1", CALC_TEST]);
+    assert.equal(probe.rung, "builtin_mutator");
+    assert.ok(probe.mutantsExecuted >= 1, `expected executed mutants, got ${probe.mutantsExecuted}`);
+    assert.ok(probe.mutantsCaught >= 1, `expected caught mutants, got ${probe.mutantsCaught}`);
+    assert.ok(probe.evidenceIds.length > 0);
+    for (const record of setup.evidenceStore.getByIds({ runId: RUN_ID, ids: probe.evidenceIds })) {
+      assert.equal(record.fact.kind, "command");
+      if (record.fact.kind !== "command") throw new Error("expected command evidence");
+      assert.equal(record.fact.command, affectedTests.command);
+      assert.deepEqual(record.fact.args, affectedTests.args);
+    }
+    assert.equal(
+      probe.survivors.some((entry) => entry.includes(UNRELATED_SRC)),
+      false,
+      `unreachable ${UNRELATED_SRC} must not produce vacuous survivors: ${probe.survivors.join("; ")}`,
+    );
+    assert.match(
+      probe.notes.join(" "),
+      /Excluded 1 changed file\(s\) not imported by the pinned test files \(packages\/b\/src\/unrelated\.mjs\)\./,
+    );
+  } finally {
+    await setup.close();
+  }
+});
+
+test("extractPinnedJsTsTestFiles extracts explicit JS/TS test files and fails closed on whole-suite or ambiguous shapes", () => {
+  const inventory = {
+    allFiles: [
+      "package.json",
+      "runner-v2/test/a.test.ts",
+      "runner-v2/test/b.test.mts",
+      "packages/a/test/calc.test.mjs",
+    ],
+    fileContents: new Map([
+      ["package.json", JSON.stringify({ scripts: { test: "node --test" } })],
+    ]),
+  };
+  assert.deepEqual(
+    extractPinnedJsTsTestFiles(
+      { command: "npx", args: ["--no", "--", "tsx", "--test", "--test-concurrency=1", "runner-v2/test/a.test.ts", "runner-v2/test/b.test.mts"] },
+      inventory,
+    ),
+    ["runner-v2/test/a.test.ts", "runner-v2/test/b.test.mts"],
+  );
+  assert.deepEqual(
+    extractPinnedJsTsTestFiles(
+      { command: "node", args: ["--test", "packages/a/test/calc.test.mjs"] },
+      inventory,
+    ),
+    ["packages/a/test/calc.test.mjs"],
+  );
+  assert.deepEqual(
+    extractPinnedJsTsTestFiles(
+      { command: "npm", args: ["run", "test", "--", "packages/a/test/calc.test.mjs"] },
+      inventory,
+    ),
+    ["packages/a/test/calc.test.mjs"],
+  );
+  // Fail-closed cases: bare runners, globs, directories, preload flags, unknown files, unknown runners.
+  for (const command of [
+    { command: "npm", args: ["run", "test"] },
+    { command: "node", args: ["--test"] },
+    { command: "npx", args: ["--no", "--", "tsx", "--test"] },
+    { command: "npx", args: ["--no", "--", "tsx", "--test", "runner-v2/test/*.test.ts"] },
+    { command: "npx", args: ["--no", "--", "tsx", "--test", "runner-v2/test"] },
+    { command: "node", args: ["--import", "./preload.mjs", "--test", "packages/a/test/calc.test.mjs"] },
+    { command: "npx", args: ["--no", "--", "tsx", "--test", "runner-v2/test/missing.test.ts"] },
+    { command: "pytest", args: ["tests/test_calc.py"] },
+  ]) {
+    assert.equal(extractPinnedJsTsTestFiles(command, inventory), undefined, JSON.stringify(command));
   }
 });

@@ -857,8 +857,31 @@ function patchPlanTool(
           const index = items.findIndex((candidate) => candidate.id === item.id);
           // Merge onto the existing item: omitted fields (links such as accountablePhaseId included) carry
           // over. A replacing upsert dropped a task's phase link while the phase side was being re-derived.
-          if (index >= 0) items[index] = { ...items[index], ...structuredClone(item) };
-          else items.push(structuredClone(item));
+          if (index >= 0) {
+            const merged = { ...items[index], ...structuredClone(item) };
+            // Kernel-owned decision timestamps are re-stamped by stampPlanSubmission (preserving the
+            // prior timestamp when unchanged, or stamping the new revision's createdAt when modified).
+            // Strip inherited decidedAt when the caller omitted it so editing an existing decision or
+            // requirement applicability does not inherit a stale timestamp and fail timestamp_mismatch.
+            if (section === "planningDecisions" && item.decidedAt === undefined) {
+              delete merged.decidedAt;
+            }
+            if (
+              section === "requirements" &&
+              isRecord(merged.applicability) &&
+              isRecord(merged.applicability.disposition) &&
+              !(
+                isRecord(item.applicability) &&
+                isRecord(item.applicability.disposition) &&
+                item.applicability.disposition.decidedAt !== undefined
+              )
+            ) {
+              delete merged.applicability.disposition.decidedAt;
+            }
+            items[index] = merged;
+          } else {
+            items.push(structuredClone(item));
+          }
         }
         revision[section] = items;
       }

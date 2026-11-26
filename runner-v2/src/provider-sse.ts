@@ -49,7 +49,14 @@ export async function* readProviderSse(
     if (timeout.signal.aborted && !init.signal?.aborted) {
       throw new ProviderTransportError("Provider streaming request timed out", undefined, "timeout");
     }
-    throw error;
+    if (init.signal?.aborted || error instanceof ProviderTransportError || (error instanceof Error && error.name === "AbortError")) {
+      throw error;
+    }
+    throw new ProviderTransportError(
+      error instanceof Error ? error.message : "Provider streaming request failed.",
+      undefined,
+      "network_error"
+    );
   } finally {
     clearTimeout(timer);
     await reader?.cancel().catch(() => {});

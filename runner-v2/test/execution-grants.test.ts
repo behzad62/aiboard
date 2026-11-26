@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   ExecutionGrantError,
+  MAX_EXECUTION_GRANT_TTL_MS,
   RESERVED_TRUSTED_NATIVE_PATCH_TOOL,
   assertCurrentConsumedExecutionGrantClaims,
   createExecutionGrantAuthority,
@@ -553,6 +554,102 @@ test("filesystem reservation retains revoked, expired, consumed, and issuer refu
       () => reserveExecutionGrantForFilesystemMutation(expiring, expiringGrant, binding),
       (error) => error instanceof ExecutionGrantError && error.code === "grant_expired"
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("per-call ttlMs aligns long tool calls up to authority maxTtlMs without weakening explicit ceilings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-grant-ttl-"));
+  const workspace = join(root, "workspace");
+  await mkdir(workspace);
+  const now = new Date("2026-11-26T00:00:00.000Z");
+  const binding = {
+    runId: "run-1",
+    sessionId: "session-1",
+    actor: { role: "worker" as const, id: "worker-1" },
+    toolName: "run_evidence_command",
+    callId: "call-1",
+    permissionProfile: "full" as const,
+  };
+  try {
+    // Default authority keeps 120s default TTL but allows bounded per-call extension up to 1 hour.
+    const defaultAuthority = createExecutionGrantAuthority({ clock: () => now });
+    const defaultGrant = await defaultAuthority.issue({
+      ...binding,
+      callId: "call-default",
+      workspacePath: workspace,
+      access: [{ path: workspace, mode: "write" }],
+      externalApproved: false,
+      destructiveApproved: false,
+      networkApproved: false,
+    });
+    const defaultClaims = defaultAuthority.consume(defaultGrant, { ...binding, callId: "call-default" });
+    assert.equal(Date.parse(defaultClaims.expiresAt) - now.getTime(), 120_000);
+    await defaultAuthority.revoke(defaultGrant, "completed");
+
+    const extendedGrant = await defaultAuthority.issue({
+      ...binding,
+      callId: "call-extended",
+      workspacePath: workspace,
+      access: [{ path: workspace, mode: "write" }],
+      externalApproved: false,
+      destructiveApproved: false,
+      networkApproved: false,
+      ttlMs: 600_000,
+    });
+    const extendedClaims = defaultAuthority.consume(extendedGrant, { ...binding, callId: "call-extended" });
+    assert.equal(Date.parse(extendedClaims.expiresAt) - now.getTime(), 600_000);
+    await defaultAuthority.revoke(extendedGrant, "completed");
+
+    // expiresNoLaterThan still strictly shortens a per-call ttlMs.
+    const shortenedGrant = await defaultAuthority.issue({
+      ...binding,
+      callId: "call-shortened",
+      workspacePath: workspace,
+      access: [{ path: workspace, mode: "write" }],
+      externalApproved: false,
+      destructiveApproved: false,
+      networkApproved: false,
+      ttlMs: 600_000,
+      expiresNoLaterThan: new Date(now.getTime() + 180_000).toISOString(),
+    });
+    const shortenedClaims = defaultAuthority.consume(shortenedGrant, { ...binding, callId: "call-shortened" });
+    assert.equal(Date.parse(shortenedClaims.expiresAt) - now.getTime(), 180_000);
+    await defaultAuthority.revoke(shortenedGrant, "completed");
+
+    // Invalid or out-of-range ttlMs is refused fail-closed.
+    for (const badTtl of [0, -1, 1.5, Number.NaN, MAX_EXECUTION_GRANT_TTL_MS + 1]) {
+      await assert.rejects(
+        () => defaultAuthority.issue({
+          ...binding,
+          callId: `call-bad-${badTtl}`,
+          workspacePath: workspace,
+          access: [{ path: workspace, mode: "write" }],
+          externalApproved: false,
+          destructiveApproved: false,
+          networkApproved: false,
+          ttlMs: badTtl,
+        }),
+        (error) => error instanceof ExecutionGrantError && error.code === "grant_escalation",
+      );
+    }
+
+    // An authority configured with an explicit small ttlMs never extends past that ceiling.
+    const cappedAuthority = createExecutionGrantAuthority({ clock: () => now, ttlMs: 1_000 });
+    const cappedGrant = await cappedAuthority.issue({
+      ...binding,
+      callId: "call-capped",
+      workspacePath: workspace,
+      access: [{ path: workspace, mode: "write" }],
+      externalApproved: false,
+      destructiveApproved: false,
+      networkApproved: false,
+      ttlMs: 600_000,
+    });
+    const cappedClaims = cappedAuthority.consume(cappedGrant, { ...binding, callId: "call-capped" });
+    assert.equal(Date.parse(cappedClaims.expiresAt) - now.getTime(), 1_000);
+    await cappedAuthority.revoke(cappedGrant, "completed");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

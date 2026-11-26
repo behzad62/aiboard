@@ -74,6 +74,27 @@ export function assertSubprocessCleanupSettled(
 ): SettledSubprocessBindings {
   // Collected on this same pass, so Job-host record retention never reads the store a second time.
   const cleaned: NonNullable<DurableSubprocessRecord["backendBinding"]>[] = [];
+  if (store.listUnsettledAndCleanedBindings) {
+    const { unsettledIds, cleanedEntries } = store.listUnsettledAndCleanedBindings();
+    for (const entry of cleanedEntries) {
+      if (inherited.get(entry.invocationId) === entry.revision) continue;
+      cleaned.push(entry.binding);
+    }
+    for (const invocationId of unsettledIds) {
+      const record = store.readByInvocation(invocationId);
+      if (record && inherited.get(invocationId) === record.revision) continue;
+      const noLaunch = record && !record.backendBinding &&
+        (record.state === "reused" || record.state === "launch_not_proven") &&
+        record.cleanup.state === "not_required";
+      const isCleaned = record?.state === "cleaned" && record.cleanup.state === "verified_empty";
+      if (!record || record.pendingEffects.length || (!noLaunch && !isCleaned)) {
+        const reason = record?.history?.at(-1)?.reason;
+        throw new Error(`Subprocess ${invocationId} cleanup remains unverified in ${record?.state ?? "missing"}.${reason ? ` Last transition: ${reason}` : ""}`);
+      }
+      if (isCleaned && record.backendBinding) cleaned.push(record.backendBinding);
+    }
+    return Object.freeze({ cleaned: Object.freeze(cleaned) });
+  }
   for (const invocationId of store.listRowIds()) {
     const record = store.readByInvocation(invocationId);
     if (record && inherited.get(invocationId) === record.revision) continue;

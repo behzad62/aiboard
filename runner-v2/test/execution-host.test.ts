@@ -817,3 +817,81 @@ test("ExecutionHost accepts Runner state on another Windows drive and still refu
     artifacts: new ArtifactStore(join(state, "artifacts")) }), /state must remain outside the project root/u);
   await rm(state, { recursive: true, force: true });
 });
+
+test("ExecutionHost closeAgent settles proven-empty cleanup_blocked session commands before escape sweep", { skip: process.platform !== "win32" }, async () => {
+  const fixture = await hostFixture();
+  const host = createExecutionHost({
+    projectRoot: fixture.project,
+    stateDirectory: fixture.state,
+    artifacts: new ArtifactStore(join(fixture.state, "artifacts")),
+    ambientEnvironment: snapshotNativeBuildAmbientEnvironment(),
+  });
+  let hasPrimaryFailure = false;
+  let primaryFailure: unknown;
+  try {
+    const runId = "run-enoent-close";
+    const binding = await host.bindRun(runBinding(runId, "e"));
+    const callBinding = executionBinding(runId, "call-enoent");
+    const grant = await binding.executionGrants.issue({
+      ...callBinding,
+      workspacePath: fixture.project,
+      access: [{ path: fixture.project, mode: "write" }],
+      externalApproved: false,
+      destructiveApproved: false,
+      networkApproved: false,
+    });
+    const res = await binding.commandExecution.execute({
+      executable: `definitely-missing-command-${randomUUID()}`,
+      arguments: [],
+      workingDirectory: fixture.project,
+      timeoutMs: 30_000,
+      context: {
+        ...callBinding,
+        executionGrant: grant,
+      },
+    });
+    await binding.executionGrants.revoke(grant, "completed");
+    assert.equal(res.process.outcome, "cleanup_failed");
+    assert.equal(res.process.cleanup.state, "failed");
+
+    const readDurableRecords = (): Array<{ readonly state: string; readonly cleanup?: { readonly state?: string } }> => {
+      const db = new DatabaseSync(binding.snapshot().subprocessStatePath, { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT record_json FROM durable_processes").all() as Array<{ readonly record_json: string }>;
+        return rows.map((row) => JSON.parse(row.record_json) as { readonly state: string; readonly cleanup?: { readonly state?: string } });
+      } finally {
+        db.close();
+      }
+    };
+    const beforeClose = readDurableRecords();
+    assert.equal(beforeClose.length, 1);
+    assert.equal(beforeClose[0]?.state, "cleanup_blocked");
+
+    // Closing the same worker session must settle the proven-empty failed launch (e.g. ENOENT on
+    // a Windows Job host) through fenced reconciliation and succeed instead of throwing
+    // process_cleanup_unverified for a nonexistent command.
+    await binding.managedProcesses.closeAgent({
+      runId,
+      sessionId: callBinding.sessionId,
+      actor: callBinding.actor,
+    });
+
+    const afterClose = readDurableRecords();
+    assert.equal(afterClose.length, 1);
+    assert.equal(afterClose[0]?.state, "cleaned");
+    assert.equal(afterClose[0]?.cleanup?.state, "verified_empty");
+  } catch (error) {
+    hasPrimaryFailure = true;
+    primaryFailure = error;
+  } finally {
+    await finalizeCertifiedFixture({
+      fixtureName: "enoent-close-agent",
+      root: fixture.state,
+      hasPrimaryFailure,
+      primaryFailure,
+      cleanup: () => host.close(),
+      certify: async () => undefined,
+      removeRoot: () => fixture.close(),
+    });
+  }
+});

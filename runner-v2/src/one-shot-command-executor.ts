@@ -1,4 +1,7 @@
-import { assertCurrentConsumedExecutionGrantClaims } from "./execution-grants.js";
+import {
+  assertCurrentConsumedExecutionGrantClaims,
+  MAX_EXECUTION_GRANT_TTL_MS,
+} from "./execution-grants.js";
 import { commandReuseKey, findReusableCommand, type CommandExecutionSnapshot } from "./command-evidence-reuse.js";
 import type { EvidenceRecord, EvidenceStore } from "./evidence-store.js";
 import type { WorkingTreeIdentity } from "./command-evidence-identity.js";
@@ -134,11 +137,44 @@ export interface OneShotCommandExecutor {
 
 export interface CommandEvidenceReuseAuthority { store: EvidenceStore; artifacts: ArtifactStore; captureTree: (cwd: string, request: OneShotCommandRequest) => Promise<WorkingTreeIdentity> }
 const REUSE_AUTHORITIES = new WeakMap<OneShotCommandExecutor, Map<string, CommandEvidenceReuseAuthority>>();
+const REUSE_DELEGATES = new WeakMap<OneShotCommandExecutor, OneShotCommandExecutor>();
+/** Trusted native composition: forward evidence-reuse bindings from a thin executor wrapper to its inner executor. */
+export function delegateCommandEvidenceReuse(wrapper: OneShotCommandExecutor, target: OneShotCommandExecutor): void {
+  REUSE_DELEGATES.set(wrapper, target);
+}
 /** Trusted native composition; never available to model arguments. */
 export function bindCommandEvidenceReuse(executor: OneShotCommandExecutor, runId: string, authority: CommandEvidenceReuseAuthority): void {
-  let runs = REUSE_AUTHORITIES.get(executor);
-  if (!runs) {runs = new Map(); REUSE_AUTHORITIES.set(executor, runs);}
+  let resolved = executor;
+  const seen = new Set<OneShotCommandExecutor>();
+  while (REUSE_DELEGATES.has(resolved) && !seen.has(resolved)) {
+    seen.add(resolved);
+    resolved = REUSE_DELEGATES.get(resolved)!;
+  }
+  let runs = REUSE_AUTHORITIES.get(resolved);
+  if (!runs) {runs = new Map(); REUSE_AUTHORITIES.set(resolved, runs);}
   runs.set(runId, authority);
+}
+
+const PRE_CAPTURED_TREES = new WeakMap<object, { readonly cwd: string; readonly tree: WorkingTreeIdentity }>();
+/**
+ * Trusted native composition: pass a working-tree identity already captured moments earlier for
+ * the same command call so cache-miss reuse checks do not re-run 4+ Git subprocesses. Any cache
+ * hit still captures a fresh post-lookup settledTree and verifies exact equality before reusing.
+ */
+export function bindPreCapturedWorkingTree(request: object, cwd: string, tree: WorkingTreeIdentity): void {
+  if (tree.status === "known") PRE_CAPTURED_TREES.set(request, Object.freeze({ cwd, tree }));
+}
+export function propagatePreCapturedWorkingTree(from: object, to: object): void {
+  const entry = PRE_CAPTURED_TREES.get(from);
+  if (entry) {
+    PRE_CAPTURED_TREES.delete(from);
+    PRE_CAPTURED_TREES.set(to, entry);
+  }
+}
+function consumePreCapturedWorkingTree(request: object): { readonly cwd: string; readonly tree: WorkingTreeIdentity } | undefined {
+  const entry = PRE_CAPTURED_TREES.get(request);
+  if (entry) PRE_CAPTURED_TREES.delete(request);
+  return entry;
 }
 export interface RuntimeBackedOneShotCommandExecutorOptions {
   readonly evidenceReuse?: CommandEvidenceReuseAuthority;
@@ -175,6 +211,9 @@ export function createRuntimeBackedOneShotCommandExecutor(
           externalApproved: false,
           destructiveApproved: false,
           networkApproved: false,
+          ...(Number.isFinite(request.timeoutMs) && request.timeoutMs > 120_000
+            ? { ttlMs: Math.min(Math.trunc(request.timeoutMs) + 60_000, MAX_EXECUTION_GRANT_TTL_MS) }
+            : {}),
           ...(request.context.signal ? { signal: request.context.signal } : {}),
         });
         internalGrant = true;
@@ -254,13 +293,22 @@ export function createRuntimeBackedOneShotCommandExecutor(
               assertCurrentConsumedExecutionGrantClaims(claims);
               const reuse = evidenceReuse!;
               childEnvironmentIdentity = await fingerprintChildEnvironment({environment, executable: launchIntent.executable, cwd: launchIntent.workingDirectory});
-              const tree = await reuse.captureTree(launchIntent.workingDirectory, request);
+              const preCaptured = consumePreCapturedWorkingTree(request);
+              const sameDirectory = (a: string, b: string) =>
+                globalThis.process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+              const tree = preCaptured && sameDirectory(preCaptured.cwd, launchIntent.workingDirectory)
+                ? preCaptured.tree
+                : await reuse.captureTree(launchIntent.workingDirectory, request);
               reuseKey = commandReuseKey({...request, executable: launchIntent.executable, arguments: launchIntent.arguments, workingDirectory: launchIntent.workingDirectory}, tree, childEnvironmentIdentity, executionContext);
               if (!reuseKey) return undefined;
               const source = await findReusableCommand(reuse.store, reuse.artifacts, request.context.runId, reuseKey);
               assertCurrentConsumedExecutionGrantClaims(claims);
+              if (!source) return undefined;
               const settledTree = await reuse.captureTree(launchIntent.workingDirectory, request);
-              if (!source || settledTree.status !== "known" || tree.status !== "known" || settledTree.treeId !== tree.treeId) return undefined;
+              if (settledTree.status !== "known" || tree.status !== "known" || settledTree.treeId !== tree.treeId) {
+                reuseKey = undefined;
+                return undefined;
+              }
               reuseSource = source;
               return {reused_from: source.id, process: structuredClone((source.fact as import("./evidence-store.js").CommandEvidenceFact).executionSnapshot!.process)};
             },
