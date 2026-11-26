@@ -60,6 +60,16 @@ assert.equal(shouldShowBuildPauseAction({
   nativeRunnerConfigured: true, nativeStatus: "paused",
 }), false, "a paused native run must not offer Pause again");
 assert.equal(shouldShowBuildPauseAction({
+  status: "stopped", streamConnected: false, nativeRunId: "run-1",
+  nativeRunnerConfigured: true, nativeStatus: "running", nativeRunState: "paused",
+}), false, "a paused Runner run state must hide Pause even before projection catches up");
+const cancelledPause = nativeBuildPauseDescription({
+  status: "paused",
+  pauseReason: { reason: "cancelled:Build native-1 paused.", detail: undefined },
+});
+assert.equal(cancelledPause?.detail.includes(".."), false, "paused reason must not double trailing periods");
+assert.equal(cancelledPause?.detail.includes("cancelled:"), false, "paused reason must strip internal cancelled: prefix");
+assert.equal(shouldShowBuildPauseAction({
   status: "running", streamConnected: false, nativeRunId: "run-1",
   nativeRunnerConfigured: true, nativeStatus: "completed",
 }), false, "completed native builds do not show Pause");

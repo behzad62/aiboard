@@ -22,6 +22,7 @@ interface BuildRunStatsProps {
   prUrl?: string | null;
   usage?: BuildUsageWindow | null;
   projectHandoffRequested?: boolean;
+  compact?: boolean;
 }
 
 function formatUsd(value: number): string {
@@ -59,6 +60,7 @@ export function BuildRunStats({
   prUrl,
   usage,
   projectHandoffRequested = false,
+  compact = false,
 }: BuildRunStatsProps) {
   const suppliedModels = usage?.models ?? [];
   const hasNativeRows = suppliedModels.some((model) => model.usageOrigin === "native");
@@ -157,10 +159,30 @@ export function BuildRunStats({
         {policyDescription(policy)}
       </p>
 
-      <div className="grid gap-px bg-border sm:grid-cols-2 xl:grid-cols-4">
-        {summaryStats.map((stat) => (
-          <Stat key={stat.label} {...stat} />
-        ))}
+      <div
+        className={
+          compact
+            ? "grid grid-cols-2 gap-px bg-border"
+            : "grid gap-px bg-border sm:grid-cols-2 xl:grid-cols-4"
+        }
+      >
+        {summaryStats.map((stat, index) => {
+          const isTrailingOdd =
+            summaryStats.length % 2 === 1 && index === summaryStats.length - 1;
+          return (
+            <Stat
+              key={stat.label}
+              {...stat}
+              className={
+                isTrailingOdd
+                  ? compact
+                    ? "col-span-2"
+                    : "sm:col-span-2 xl:col-span-4"
+                  : undefined
+              }
+            />
+          );
+        })}
       </div>
 
       {hasUnknownPricing && (
@@ -174,6 +196,79 @@ export function BuildRunStats({
       )}
 
       {models.length > 0 ? (
+        compact ? (
+          <div className="border-t">
+            <div className="border-b px-4 py-2 text-[0.7rem] font-medium uppercase tracking-[0.1em] text-muted-foreground">
+              Lifetime model usage
+            </div>
+            <ul className="divide-y">
+              {models.map((model, index) => (
+                <li
+                  key={`${model.runtimeId ?? model.modelId}:${index}`}
+                  className="space-y-2 px-4 py-3 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-medium text-foreground">
+                        {model.modelName}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[0.7rem] text-muted-foreground">
+                        <span className="font-mono">{model.providerId}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex rounded border bg-muted/40 px-1.5 py-0 text-[0.68rem] text-foreground/80">
+                          {formatRoles(model)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="shrink-0">
+                      <ModelStatus status={model.status} />
+                    </div>
+                  </div>
+                  {model.failureSummary && (
+                    <div className="rounded-md border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-[0.72rem] leading-snug text-muted-foreground">
+                      {model.failureSummary}
+                      {model.cooldownUntil !== undefined && (
+                        <> Retry after {formatTimestamp(model.cooldownUntil)}.</>
+                      )}
+                    </div>
+                  )}
+                  <dl className="grid grid-cols-3 gap-2 rounded-md bg-muted/25 px-2.5 py-2 tabular-nums">
+                    <div>
+                      <dt className="text-[0.65rem] text-muted-foreground">Calls</dt>
+                      <dd className="font-mono text-xs font-medium text-foreground">
+                        {model.calls}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[0.65rem] text-muted-foreground">Tokens</dt>
+                      <dd className="font-mono text-xs font-medium text-foreground">
+                        {formatTokenCount(model.totalTokens)}
+                      </dd>
+                      <dd className="text-[0.65rem] text-muted-foreground">
+                        {formatTokenCount(model.inputTokens)} / {formatTokenCount(model.outputTokens)}
+                      </dd>
+                    </div>
+                    <div className="text-right">
+                      <dt className="text-[0.65rem] text-muted-foreground">Cost</dt>
+                      <dd className="font-mono text-xs font-medium text-foreground">
+                        {formatModelCost(model)}
+                      </dd>
+                      {model.apiEquivalentUsd != null && (
+                        <dd className="text-[0.65rem] text-muted-foreground">
+                          API eq. {formatUsd(model.apiEquivalentUsd)}
+                        </dd>
+                      )}
+                    </div>
+                  </dl>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[0.68rem] text-muted-foreground">
+                    <span>{formatUsageQuality(model)}</span>
+                    <span className="font-mono">{formatLastUsed(model.lastUsedAt)}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : (
         <div className="overflow-x-auto px-4 py-3">
           <table className="w-full min-w-[90rem] table-fixed text-sm">
             <caption className="sr-only">Lifetime model usage</caption>
@@ -244,6 +339,7 @@ export function BuildRunStats({
             </tbody>
           </table>
         </div>
+        )
       ) : (
         <p className="border-t px-4 py-3 text-sm text-muted-foreground">
           No Build model usage has been recorded yet.
@@ -464,9 +560,19 @@ function ModelStatus({ status }: { status?: BuildUsageModelTotal["status"] }) {
   );
 }
 
-function Stat({ label, value, detail }: { label: string; value: string; detail?: string }) {
+function Stat({
+  label,
+  value,
+  detail,
+  className,
+}: {
+  label: string;
+  value: string;
+  detail?: string;
+  className?: string;
+}) {
   return (
-    <div className="bg-card px-4 py-3">
+    <div className={`bg-card px-4 py-3 ${className ?? ""}`}>
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">{value}</div>
       {detail && <div className="mt-0.5 text-xs text-muted-foreground">{detail}</div>}

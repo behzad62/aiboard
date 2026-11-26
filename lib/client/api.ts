@@ -37,6 +37,7 @@ import {
   insertDiscussion,
   isInitialized,
   listDiscussions,
+  syncRunnerStorageAdapter,
   updateDiscussion,
   upsertBuildCheckpoint,
 } from "./store";
@@ -530,7 +531,10 @@ export async function ensureReady(): Promise<{ needsPassphrase: boolean }> {
   // With a Runner connected, nothing reads settings before the first home read settles: a page
   // that ran a chat first would see neither the home's rows nor the old browser ones (removed by
   // an earlier page) and report the provider as not configured.
-  if (!result.needsPassphrase && getLauncherConnection()) await homeSettled();
+  if (!result.needsPassphrase && getLauncherConnection()) {
+    await homeSettled();
+    await syncRunnerStorageAdapter().catch(() => undefined);
+  }
   return result;
 }
 

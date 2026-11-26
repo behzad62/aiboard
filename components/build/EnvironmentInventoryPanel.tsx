@@ -24,10 +24,10 @@ export function EnvironmentInventoryPanel({
       </h3>
       <p className="text-xs text-muted-foreground">{view.heading}</p>
       <ul className="space-y-1.5">
-        {view.tools.map((tool) => {
+        {view.tools.map((tool, index) => {
           const Icon = tool.status === "found" ? CheckCircle2 : tool.status === "missing" ? XCircle : CircleHelp;
           return (
-            <li key={tool.name} className="flex items-start gap-2">
+            <li key={`${tool.name}:${tool.detail}:${index}`} className="flex items-start gap-2">
               <Icon
                 className={
                   tool.status === "found"

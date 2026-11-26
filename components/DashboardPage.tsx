@@ -60,6 +60,8 @@ import {
 } from "@/lib/client/api";
 import { getToolRuntimeRunner } from "@/lib/client/tool-runtime";
 import { getLauncherConnection } from "@/lib/client/local-runner-handoff";
+import { discoverAndAttachRunnerBuilds } from "@/lib/client/native-build-discovery";
+import { listDiscussions } from "@/lib/client/store";
 import { homeSettled } from "@/lib/client/home-client";
 import { claimPendingProjectFolder } from "@/lib/client/project-fs";
 import { ProjectAccessSetup } from "@/components/ProjectAccessSetup";
@@ -265,6 +267,30 @@ export default function DashboardPage() {
       }
     })().catch(() => setError("Failed to load dashboard"));
   }, []);
+
+  const storeLoaded = Boolean(data);
+  const runnerUrl = runner?.url ?? null;
+  const runnerToken = runner?.token ?? null;
+  useEffect(() => {
+    if (!storeLoaded || locked) return;
+    const launcher = getLauncherConnection();
+    const conn =
+      launcher ??
+      (runnerUrl && runnerToken ? { url: runnerUrl, token: runnerToken, source: "manual" as const } : null);
+    if (!conn) return;
+    const controller = new AbortController();
+    void discoverAndAttachRunnerBuilds(conn, { signal: controller.signal })
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        if (result.attached.length > 0 || result.allRunnerBuilds.length > 0) {
+          setData((prev) => (prev ? { ...prev, discussions: listDiscussions() } : prev));
+        }
+      })
+      .catch(() => {
+        // Non-blocking background discovery: keep existing sessions if Runner is unreachable.
+      });
+    return () => controller.abort();
+  }, [storeLoaded, locked, runnerUrl, runnerToken]);
 
   useEffect(() => {
     setSelectedModels((prev) =>

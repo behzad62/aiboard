@@ -307,8 +307,10 @@ export function withResolvedRunnerToken<T extends { runnerUrl?: string | null; r
 ): T | null | undefined {
   if (!discussion) return discussion;
   const connection = resolveRunnerConnection(discussion, storage);
-  if (!connection || connection.token === discussion.runnerToken) return discussion;
-  return { ...discussion, runnerToken: connection.token };
+  if (!connection) return discussion;
+  const resolvedUrl = discussion.runnerUrl?.trim() ? discussion.runnerUrl : connection.url;
+  if (connection.token === discussion.runnerToken && resolvedUrl === discussion.runnerUrl) return discussion;
+  return { ...discussion, runnerUrl: resolvedUrl, runnerToken: connection.token };
 }
 
 /** True when a persisted discussion names a Runner but no usable credential is available in this tab. */
@@ -436,6 +438,9 @@ export async function exchangeLocalPairCode(input: {
     ports,
     fetchImpl,
   });
+  // A new anchor exchange replaces any sessions from an earlier Runner launch
+  // so a failed or interrupted peer exchange never leaves a stale peer port in sessionStorage.
+  clearLauncherSession(storage);
   storeLauncherSession(anchor.session, storage);
   const peerSessions: LauncherSession[] = [anchor.session];
   const failures: PeerExchangeFailure[] = [];

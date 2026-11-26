@@ -889,6 +889,8 @@ export interface NativeBuildProjection {
   answerReviews?: Readonly<Record<string, import("../../runner-v2/src/planning-view-contracts").NativeAnswerReview>>;
   answerReviewUnavailable?: { reason: string };
   runId: string;
+  /** Optional for event-log compatibility with runs created before P3.1. */
+  initialObjective?: string;
   status: "running" | "paused" | "completed" | "failed" | "stopped";
   failureReason?: string;
   pauseReason?: {
@@ -1266,6 +1268,37 @@ export interface NativeProcessRecoveryRecord {
   observation?: "running" | "exited" | "identity_mismatch" | "outcome_unknown";
   cleanupState?: "not_required" | "pending" | "verified_empty" | "failed";
 }
+export interface NativeOwnerProcessRecoveryBlocker {
+  processId: string;
+  backendProcessId?: string;
+  streamingSessionId?: string;
+  runId: string;
+  agentSessionId: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  startedAt: string;
+  pid: number | null;
+  supervisorPid: number | null;
+  supervisorAlive: boolean;
+  childAlive: boolean;
+  recoverableByOwner: boolean;
+  blockReason?: string;
+  fingerprint: string;
+}
+export interface NativeOwnerProcessRecoverySnapshot {
+  runId: string;
+  quarantined: boolean;
+  blockers: NativeOwnerProcessRecoveryBlocker[];
+  reason?: string;
+}
+export interface NativeOwnerProcessRecoveryAcknowledgeResult {
+  runId: string;
+  acknowledgedProcessIds: string[];
+  remaining: NativeOwnerProcessRecoveryBlocker[];
+  recovered: boolean;
+  resumed: boolean;
+}
 export type NativeBuildExecutionSafetyObservability =
   | {
       availability: "live";
@@ -1346,6 +1379,10 @@ export interface NativeBuildObservability {
     occurredAt: string;
     isError?: boolean;
     errorCode?: string;
+    errorMessage?: string;
+    errorDetail?: string;
+    targetPath?: string;
+    durationMs?: number;
   }>;
   evidence: Array<{
     id: string;
@@ -1765,6 +1802,20 @@ export async function getNativeBuild(
   );
 }
 
+export async function listNativeBuilds(
+  connection: NativeRunnerConnection,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<NativeBuildReference[]> {
+  const result = await request<{ builds: NativeBuildReference[] }>(
+    connection,
+    "/v2/builds",
+    { signal },
+    fetchImpl
+  );
+  return Array.isArray(result.builds) ? result.builds : [];
+}
+
 export async function getNativeBuildReferences(
   connection: NativeRunnerConnection,
   projectId: string,
@@ -1979,6 +2030,39 @@ export async function executeNativeProcessRecovery(
     connection,
     `/v2/runs/${encodeURIComponent(runId)}/build/recovery/${encodeURIComponent(proposalId)}/execute`,
     { method: "POST", body: JSON.stringify({ fingerprint }), signal },
+    fetchImpl,
+  );
+}
+
+export async function getNativeOwnerRecovery(
+  connection: NativeRunnerConnection,
+  runId: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<NativeOwnerProcessRecoverySnapshot> {
+  return await request<NativeOwnerProcessRecoverySnapshot>(
+    connection,
+    `/v2/runs/${encodeURIComponent(runId)}/build/owner-recovery`,
+    { signal },
+    fetchImpl,
+  );
+}
+
+export async function acknowledgeNativeOwnerRecovery(
+  connection: NativeRunnerConnection,
+  runId: string,
+  input: {
+    items: Array<{ processId: string; fingerprint: string }>;
+    reason?: string;
+    resume?: boolean;
+  },
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<NativeOwnerProcessRecoveryAcknowledgeResult> {
+  return await request<NativeOwnerProcessRecoveryAcknowledgeResult>(
+    connection,
+    `/v2/runs/${encodeURIComponent(runId)}/build/owner-recovery/acknowledge`,
+    { method: "POST", body: JSON.stringify(input), signal },
     fetchImpl,
   );
 }

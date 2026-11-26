@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { BuildRunPolicyControl } from "../components/BuildRunPolicyControl";
+import { activeReviewLevel, BuildRunPolicyControl } from "../components/BuildRunPolicyControl";
 
 function renderPolicy(runPolicy: "finish" | "budgeted" | "plan_only", gated = false): string {
   return renderToStaticMarkup(
@@ -50,5 +50,14 @@ assert.match(budgeted, /estimated USD spend or active-time limit/);
 assert.match(budgeted, /build-budget-usd/);
 assert.match(budgeted, /build-time-minutes/);
 assert.match(budgeted, /At least one limit/);
+
+assert.equal(activeReviewLevel({ evidenceGatedPlanning: false, alwaysRequireIndependentVerifier: false }), "focused");
+assert.equal(activeReviewLevel({ evidenceGatedPlanning: true, alwaysRequireIndependentVerifier: false }), "balanced");
+assert.equal(activeReviewLevel({ evidenceGatedPlanning: true, alwaysRequireIndependentVerifier: true }), "thorough");
+assert.equal(activeReviewLevel({ evidenceGatedPlanning: false, alwaysRequireIndependentVerifier: true }), "custom");
+assert.match(finish, /Review &amp; verification level/);
+assert.match(finish, /High-risk only/);
+assert.match(finish, /Risk-tiered/);
+assert.match(finish, /Every build/);
 
 console.log("PASS native Build policy UI");

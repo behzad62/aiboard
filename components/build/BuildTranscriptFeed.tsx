@@ -114,19 +114,16 @@ export function buildDisplayText(content: string, role: BuildActorRole): string 
 }
 
 /**
- * Provider-qualified Runner names have the shape "provider / modelId".
+ * Provider-qualified Runner names have the shape "provider / modelId" or raw runtime ids
+ * "provider:modelId" (optionally suffixed with "#effort").
  * Keep internal model slashes intact (e.g. deepseek/deepseek-chat).
  */
 export function buildModelIdentityParts(value: string): { provider: string | null; model: string } {
-  const name = value.trim();
-  const separator = name.indexOf(" / ");
-  if (separator <= 0 || separator + 3 >= name.length) return { provider: null, model: name || "Model unavailable" };
-  const rawProvider = name.slice(0, separator).trim();
-  const model = name.slice(separator + 3).trim();
-  if (!rawProvider || !model) return { provider: null, model: name };
   const canonicalNames: Record<string, string> = {
     openrouter: "OpenRouter",
     openai: "OpenAI",
+    chatgpt: "ChatGPT",
+    "github-copilot": "GitHub Copilot",
     anthropic: "Anthropic",
     deepseek: "DeepSeek",
     google: "Google",
@@ -137,8 +134,29 @@ export function buildModelIdentityParts(value: string): { provider: string | nul
     groq: "Groq",
     together: "Together AI",
     fireworks: "Fireworks",
+    "codex-cli": "Codex CLI",
+    "claude-code": "Claude Code",
+    agy: "Antigravity",
   };
-  return { provider: canonicalNames[rawProvider.toLowerCase()] ?? rawProvider, model };
+  const stripped = value.trim().replace(/#(none|default|low|medium|high|xhigh|max)$/, "");
+  const separator = stripped.indexOf(" / ");
+  if (separator > 0 && separator + 3 < stripped.length) {
+    const rawProvider = stripped.slice(0, separator).trim();
+    const model = stripped.slice(separator + 3).trim();
+    if (rawProvider && model) {
+      return { provider: canonicalNames[rawProvider.toLowerCase()] ?? rawProvider, model };
+    }
+  }
+  const colon = stripped.indexOf(":");
+  if (colon > 0 && colon + 1 < stripped.length) {
+    const rawProvider = stripped.slice(0, colon).trim();
+    const model = stripped.slice(colon + 1).trim();
+    const canonical = canonicalNames[rawProvider.toLowerCase()];
+    if (canonical && model) {
+      return { provider: canonical, model };
+    }
+  }
+  return { provider: null, model: stripped || "Model unavailable" };
 }
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
@@ -230,6 +248,22 @@ export function BuildTranscriptFeed({
   const followRef = useRef(true);
   const visible = sorted.slice(-visibleCount);
   const hiddenCount = Math.max(0, sorted.length - visible.length);
+  const streamingActorKeys = new Set(
+    visible
+      .filter((message) => Boolean(message.streaming))
+      .map((message) => `${buildActorRole(message)}:${message.taskId ?? ""}:${message.modelId ?? ""}`)
+  );
+  const streamingRolesWithoutTask = new Set(
+    visible
+      .filter((message) => Boolean(message.streaming) && !message.taskId)
+      .map((message) => buildActorRole(message))
+  );
+  const unstreamedActiveActors = activeActors.filter((actor) => {
+    const key = `${actor.role}:${actor.taskId ?? ""}:${actor.modelId ?? ""}`;
+    if (streamingActorKeys.has(key)) return false;
+    if (!actor.taskId && actor.role === "architect" && streamingRolesWithoutTask.has("architect")) return false;
+    return true;
+  });
 
   // "Following" is measured against the transcript's own tail, not the page end: panels below the
   // transcript and the sticky composer made the page-end distance exceed the threshold, so the feed
@@ -317,7 +351,7 @@ export function BuildTranscriptFeed({
                       className="flex w-full items-start gap-2 px-3 py-2.5 text-left focus-visible:outline-2 focus-visible:outline-primary">
                       <div className="min-w-0 flex-1">
                         <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
-                          <span className="sr-only">{role} turn: </span>
+                          <span className={cn("shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase", roleTone[role])}>{role}</span>
                           <ModelIdentityChip name={modelLabel} effort={buildRuntimeEffortLabel(message.modelId, runtimeEfforts)} />
                           {message.taskId && <TaskContextChip taskId={message.taskId} taskTitle={message.taskTitle} />}
                           {message.taskTitle && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={message.taskTitle}>{message.taskTitle}</span>}
@@ -341,9 +375,9 @@ export function BuildTranscriptFeed({
           </ol>
         </div>
       )}
-      {activeActors.length > 0 && (
+      {unstreamedActiveActors.length > 0 && (
         <div className="mt-2 space-y-2 border-t pt-4" aria-label="Active model sessions">
-          {activeActors.map((actor) => (
+          {unstreamedActiveActors.map((actor) => (
             <div key={actor.id} className="flex min-w-0 flex-nowrap items-center gap-2 pl-2 text-sm text-muted-foreground">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse" aria-hidden="true" />
               <span className={cn("rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase", roleTone[actor.role])}>{actor.role}</span>
@@ -356,7 +390,7 @@ export function BuildTranscriptFeed({
         </div>
       )}
       {runnerActivity.length > 0 && (
-        <div className={cn("mt-2 space-y-2", activeActors.length === 0 && "border-t pt-4")} aria-label="Runner steps in progress">
+        <div className={cn("mt-2 space-y-2", unstreamedActiveActors.length === 0 && "border-t pt-4")} aria-label="Runner steps in progress">
           {runnerActivity.map((step) => (
             <div key={step.id} className="flex min-w-0 flex-nowrap items-center gap-2 pl-2 text-sm text-muted-foreground">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground motion-safe:animate-pulse" aria-hidden="true" />

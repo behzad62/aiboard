@@ -15,23 +15,29 @@ import {
   declineEncryptedStore,
   exportStore,
   flush,
+  getActiveStorageInfo,
   getConfig,
   initStore,
   isEncryptedStorePendingPlainSave,
+  onStoreReady,
   replaceStore,
   saveStoreWithoutEncryption,
-  switchStorageLocation,
+  syncRunnerStorageAdapter,
   withoutSecrets,
+  type ActiveStorageInfo,
 } from "@/lib/client/store";
-import {
-  fileSystemAccessSupported,
-  pickDirectory,
-  type StorageConfig,
-} from "@/lib/client/storage-adapter";
+import type { StorageConfig } from "@/lib/client/storage-adapter";
 import { unlock } from "@/lib/client/crypto-box";
 import { FolderOpen, HardDrive, Lock, ShieldCheck } from "lucide-react";
 import { homeOpsFromSettingsImport, parseSettingsImport } from "@/lib/client/storage-import";
-import { KEYS_NOT_IMPORTED_MESSAGE, isHomeReady, saveHome } from "@/lib/client/home-client";
+import {
+  KEYS_NOT_IMPORTED_MESSAGE,
+  getHomeState,
+  isHomeReady,
+  onHomeStateChange,
+  saveHome,
+  type HomeState,
+} from "@/lib/client/home-client";
 
 /** The AIBoard home takes at most 256 ops in one batch. */
 const IMPORT_BATCH_OPS = 200;
@@ -42,25 +48,44 @@ export function StorageSettings({
   onChanged?: () => void | Promise<void>;
 }) {
   const [config, setConfig] = useState<StorageConfig | null>(null);
+  const [storageInfo, setStorageInfo] = useState<ActiveStorageInfo>(() =>
+    getActiveStorageInfo()
+  );
+  const [homeState, setHomeState] = useState<HomeState>(() => getHomeState());
   const [needsPassphrase, setNeedsPassphrase] = useState(false);
   const [pendingPlainSave, setPendingPlainSave] = useState(false);
   const [passphrase, setPassphraseInput] = useState("");
-  const [fsaSupported, setFsaSupported] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   const refresh = async () => {
     const res = await initStore();
+    if (!res.needsPassphrase) {
+      await syncRunnerStorageAdapter().catch(() => undefined);
+    }
     setNeedsPassphrase(res.needsPassphrase);
     setPendingPlainSave(isEncryptedStorePendingPlainSave());
     setConfig({ ...getConfig() });
+    setStorageInfo(getActiveStorageInfo());
+    setHomeState(getHomeState());
   };
 
   useEffect(() => {
-    setFsaSupported(fileSystemAccessSupported());
     refresh().catch((e) =>
       setMessage(e instanceof Error ? e.message : "Failed to load storage")
     );
+    const stopStore = onStoreReady(() => {
+      setStorageInfo(getActiveStorageInfo());
+      setConfig({ ...getConfig() });
+      setPendingPlainSave(isEncryptedStorePendingPlainSave());
+    });
+    const stopHome = onHomeStateChange((next) => {
+      setHomeState(next);
+    });
+    return () => {
+      stopStore();
+      stopHome();
+    };
   }, []);
 
   const run = async (fn: () => Promise<void>) => {
@@ -101,46 +126,10 @@ export function StorageSettings({
       const result = await declineEncryptedStore();
       await refresh();
       await onChanged?.();
-      setMessage(result.startedNewBrowserStore
-        ? "The encrypted folder was left untouched. This page now uses a new store in this browser."
-        : "The encrypted store was left untouched and is locked again.");
-    });
-
-  const useBrowser = () =>
-    run(async () => {
-      const result = await switchStorageLocation({
-        ...getConfig(),
-        kind: "indexeddb",
-      });
-      await refresh();
-      await onChanged?.();
       setMessage(
-        result.loadedExisting
-          ? "Loaded the existing data stored in this browser (IndexedDB)."
-          : "Now using this browser (IndexedDB). Your current data was copied here."
-      );
-    });
-
-  const useFolder = () =>
-    run(async () => {
-      try {
-        await pickDirectory();
-      } catch (error) {
-        if (error instanceof Error && ["AbortError", "NotAllowedError"].includes(error.name)) {
-          throw new Error("Folder access was not granted. If you selected a folder, the browser may have refused read/write access. To copy saved settings, use Import settings below and select the folder's store.json.", { cause: error });
-        }
-        throw error;
-      }
-      const result = await switchStorageLocation({
-        ...getConfig(),
-        kind: "filesystem",
-      });
-      await refresh();
-      await onChanged?.();
-      setMessage(
-        result.loadedExisting
-          ? "Loaded the existing data from this local folder."
-          : "Now using a local folder. Your current data was copied there."
+        result.startedNewBrowserStore
+          ? "The encrypted folder was left untouched. This page now uses a new store in this browser."
+          : "The encrypted store was left untouched and is locked again."
       );
     });
 
@@ -151,7 +140,9 @@ export function StorageSettings({
   const importSettings = (file: File) =>
     run(async () => {
       if (!isHomeReady()) {
-        throw new Error("Connect AI Board first: settings are imported into your AIBoard home.");
+        throw new Error(
+          "Connect AI Board first: settings are imported into your AIBoard home."
+        );
       }
       const imported = parseSettingsImport(await file.text());
       const plan = homeOpsFromSettingsImport(imported);
@@ -160,18 +151,27 @@ export function StorageSettings({
         await saveHome(() => batch);
       }
       await onChanged?.();
-      setMessage([
-        "Imported provider settings, custom models, and app defaults into your AIBoard home. Your existing chats and benchmark history were preserved.",
-        plan.skippedKeys.length > 0 ? `Not imported: the keys for ${plan.skippedKeys.join(", ")}. ${KEYS_NOT_IMPORTED_MESSAGE}` : null,
-      ].filter(Boolean).join(" "));
+      setMessage(
+        [
+          "Imported provider settings, custom models, and app defaults into your AIBoard home. Your existing chats and benchmark history were preserved.",
+          plan.skippedKeys.length > 0
+            ? `Not imported: the keys for ${plan.skippedKeys.join(", ")}. ${KEYS_NOT_IMPORTED_MESSAGE}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" ")
+      );
     });
 
   // An export never holds a key.
   const exportToFile = () =>
     run(async () => {
-      const blob = new Blob([JSON.stringify(withoutSecrets(exportStore()), null, 2)], {
-        type: "application/json",
-      });
+      const blob = new Blob(
+        [JSON.stringify(withoutSecrets(exportStore()), null, 2)],
+        {
+          type: "application/json",
+        }
+      );
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -185,11 +185,13 @@ export function StorageSettings({
     run(async () => {
       const parsed = JSON.parse(await file.text());
       if (parsed && typeof parsed === "object" && "encrypted" in parsed) {
-        throw new Error("This is a local-folder store.json. Use Import settings to copy its configuration. For a full restore, export a backup from the original browser first.");
+        throw new Error(
+          "This is a local-folder store.json. Use Import settings to copy its configuration. For a full restore, export a backup from the original browser first."
+        );
       }
       if (
         !window.confirm(
-          "Import this file? It replaces the current data in this browser."
+          "Import this file? It replaces the current data."
         )
       ) {
         return;
@@ -233,67 +235,73 @@ export function StorageSettings({
     );
   }
 
+  const homePath = homeState.status === "ready" ? homeState.view.home : null;
+  const runnerWorkspaceConnected =
+    storageInfo.kind === "runner" && Boolean(storageInfo.rootPath);
+
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
           <CardTitle>Where your data lives</CardTitle>
           <CardDescription>
-            Default is this browser. On desktop you can point at a local folder
-            to share state across browsers — or sync it via a cloud folder.
+            Settings and API keys are stored in your AIBoard Home. Chats,
+            builds, and benchmarks are stored automatically in your connected
+            Runner folder with no browser folder prompts.
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <Badge variant="secondary">
-              Location:{" "}
-              {config?.kind === "filesystem" ? "Local folder" : "This browser"}
-            </Badge>
-            <Badge variant={config?.encryptionEnabled ? "success" : "secondary"}>
-              Encryption: {config?.encryptionEnabled ? "on" : "off"}
-            </Badge>
+        <CardContent className="space-y-3">
+          <div className="rounded-lg border p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-2 font-medium">
+                <HardDrive className="h-4 w-4 text-muted-foreground" />
+                Settings &amp; API keys
+              </span>
+              <Badge variant={homePath ? "success" : "secondary"}>
+                {homePath ? "AIBoard Home" : "AIBoard Home (not connected)"}
+              </Badge>
+            </div>
+            <p className="mt-1.5 text-sm text-muted-foreground">
+              {homePath ? (
+                <>
+                  AIBoard Home:{" "}
+                  <code className="break-all rounded bg-muted px-1.5 py-0.5 text-xs text-foreground">
+                    {homePath}
+                  </code>
+                </>
+              ) : (
+                <>
+                  AIBoard Home (<code>~/.aiboard</code>) — connect AI Board to
+                  load and edit settings and keys.
+                </>
+              )}
+            </p>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <button
-              type="button"
-              onClick={useBrowser}
-              disabled={busy}
-              className={
-                config?.kind === "indexeddb"
-                  ? "rounded-lg border border-primary bg-primary/5 p-4 text-left ring-1 ring-primary"
-                  : "rounded-lg border p-4 text-left transition-colors hover:bg-accent"
-              }
-            >
+          <div className="rounded-lg border p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-2 font-medium">
-                <HardDrive className="h-4 w-4" />
-                This browser
+                <FolderOpen className="h-4 w-4 text-muted-foreground" />
+                Chats, Builds &amp; Benchmarks
               </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                IndexedDB. Works on every device. Not shared between browsers.
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={useFolder}
-              disabled={busy || !fsaSupported}
-              className={
-                config?.kind === "filesystem"
-                  ? "rounded-lg border border-primary bg-primary/5 p-4 text-left ring-1 ring-primary disabled:opacity-50"
-                  : "rounded-lg border p-4 text-left transition-colors hover:bg-accent disabled:opacity-50"
-              }
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <FolderOpen className="h-4 w-4" />
-                Local folder
-              </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                {fsaSupported
-                  ? "Pick a folder. Share across browsers / sync via cloud."
-                  : "Not supported in this browser (desktop Chrome/Edge only)."}
-              </span>
-            </button>
+              <Badge variant={runnerWorkspaceConnected ? "success" : "secondary"}>
+                {runnerWorkspaceConnected
+                  ? "Runner folder"
+                  : "This browser (offline)"}
+              </Badge>
+            </div>
+            <p className="mt-1.5 text-sm text-muted-foreground">
+              {runnerWorkspaceConnected ? (
+                <>
+                  Runner folder:{" "}
+                  <code className="break-all rounded bg-muted px-1.5 py-0.5 text-xs text-foreground">
+                    {storageInfo.rootPath}
+                  </code>
+                </>
+              ) : (
+                "Runner folder (connect AI Board to sync; using this browser offline)"
+              )}
+            </p>
           </div>
         </CardContent>
       </Card>
@@ -317,7 +325,9 @@ export function StorageSettings({
               Save without encryption
             </Button>
             <Button variant="outline" onClick={declinePlainSave} disabled={busy}>
-              {config?.kind === "filesystem" ? "Leave the folder untouched" : "Keep it encrypted"}
+              {config?.kind === "filesystem"
+                ? "Leave the folder untouched"
+                : "Keep it encrypted"}
             </Button>
           </CardContent>
         </Card>
@@ -336,7 +346,11 @@ export function StorageSettings({
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => settingsFileRef.current?.click()} disabled={busy}>
+          <Button
+            variant="outline"
+            onClick={() => settingsFileRef.current?.click()}
+            disabled={busy}
+          >
             Import settings
           </Button>
           <input

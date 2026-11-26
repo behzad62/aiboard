@@ -266,6 +266,9 @@ for (const badHash of [
   // In-memory fill-in for display/polling; the persisted record stays clean.
   const resolved = withResolvedRunnerToken({ runnerUrl: "http://127.0.0.1:8787", runnerToken: null }, storage);
   assert.equal(resolved?.runnerToken, SESSION_TOKEN);
+  const resolvedWithoutUrl = withResolvedRunnerToken({ runnerUrl: null, runnerToken: null }, storage);
+  assert.equal(resolvedWithoutUrl?.runnerUrl, "http://127.0.0.1:8787");
+  assert.equal(resolvedWithoutUrl?.runnerToken, SESSION_TOKEN);
 
   // Persistence sanitizer: launcher token becomes null, manual token untouched.
   assert.equal(sanitizeRunnerTokenForPersistence(SESSION_TOKEN, storage), null);
@@ -356,6 +359,14 @@ for (const badHash of [
   assert.equal(peerAttempts, 1, "a consumed peer ticket must not be retried");
   assert.equal(getLauncherConnection(storage)?.token, SESSION_TOKEN);
   assert.equal(getPeerConnection("legacy", storage), null);
+  clearLauncherSession(storage);
+
+  // A previously stored peer session from an older Runner launch must be cleared when a new anchor
+  // exchange succeeds, even if the new peer exchange fails or is absent.
+  storeLauncherSession({ port: 53028, instanceId: "old_accounts", kind: "accounts", sessionToken: `session_${"Z".repeat(43)}` }, storage);
+  assert.equal(getPeerConnection("accounts", storage)?.url, "http://127.0.0.1:53028");
+  await exchangeLocalPairCode({ code: CODE, ports: [8787, 8789], fetchImpl, storage });
+  assert.equal(getPeerConnection("accounts", storage), null, "stale peer session from previous launch must be cleared");
   clearLauncherSession(storage);
 }
 
