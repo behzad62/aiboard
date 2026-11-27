@@ -341,6 +341,12 @@ test("a request the provider refused (429/4xx) settles at zero tokens; ambiguous
     assert.equal(snapshot.effective.inputTokens, 0, "a refused request books no input");
     assert.equal(snapshot.effective.outputTokens, 0, "a refused request books no output reserve");
 
+    const quotaExhausted = Object.assign(new Error("You have no quota"), { status: 402 });
+    await assert.rejects(() => failing(quotaExhausted).complete(request("session_1b")), /no quota/);
+    snapshot = ledger.snapshot("run_1");
+    assert.equal(snapshot.effective.inputTokens, 0, "an HTTP 402 quota/credit refusal books no input");
+    assert.equal(snapshot.effective.outputTokens, 0, "an HTTP 402 quota/credit refusal books no output reserve");
+
     const serverError = Object.assign(new Error("upstream reset"), { status: 502 });
     await assert.rejects(() => failing(serverError).complete(request("session_2")), /upstream reset/);
     snapshot = ledger.snapshot("run_1");
