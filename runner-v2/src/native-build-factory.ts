@@ -2685,6 +2685,15 @@ export class NativeBuildFactory {
           baselineRevision: workspace.baselineRevision,
         };
       },
+      reclaimTaskWorkspaces: async (input) => {
+        const result = await workspaceManager.reclaimTaskWorkspaces(input);
+        for (const path of result.reclaimedPaths) {
+          try {
+            tempRecorders.cleared(path);
+          } catch { /* bookkeeping never breaks worktree reclamation */ }
+        }
+        return result;
+      },
       renewBudgetWindow: (idempotencyKey, occurredAt) => {
         budgetLedger.startWindow({
           scopeId: spec.runId,

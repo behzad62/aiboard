@@ -7,6 +7,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -880,5 +881,373 @@ test("commitWorkspace matches captureWorkingTreeIdentity even when a worker stag
     );
   } finally {
     cli.cleanup();
+  }
+});
+
+test("reclaimTaskWorkspaces removes accepted and superseded worktrees, preserves refs/ownership, and stays compatible with run-end cleanup", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-reclaim-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  const externalCache = join(root, "external-dep-cache");
+  mkdirSync(project);
+  mkdirSync(state);
+  mkdirSync(externalCache);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  writeFileSync(join(externalCache, "keep.txt"), "do not delete through link\n");
+  const commands: string[][] = [];
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_reclaim",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_reclaim",
+      baselineRevision: baseline.revision,
+      execute: async (options) => {
+        commands.push([...options.args]);
+        return await runGit(options);
+      },
+    });
+    // Accepted task with two attempts: real node_modules in attempt 1, symlink/junction node_modules in attempt 2.
+    const t1a1 = await manager.createTaskWorkspace("T-1", { workspaceId: "T-1:attempt:1" });
+    writeFileSync(join(t1a1.path, "t1.txt"), "v1\n");
+    const t1a1Commit = await manager.commitWorkspace(t1a1, "T-1 attempt 1");
+    mkdirSync(join(t1a1.path, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(t1a1.path, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+
+    const t1a2 = await manager.createTaskWorkspace("T-1", { workspaceId: "T-1:attempt:2" });
+    writeFileSync(join(t1a2.path, "t1.txt"), "v2\n");
+    const t1a2Commit = await manager.commitWorkspace(t1a2, "T-1 attempt 2");
+    symlinkSync(
+      externalCache,
+      join(t1a2.path, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    // Task with a superseded attempt 1 and active retained attempt 2.
+    const t2a1 = await manager.createTaskWorkspace("T-2", { workspaceId: "T-2:attempt:1" });
+    writeFileSync(join(t2a1.path, "t2.txt"), "old\n");
+    await manager.commitWorkspace(t2a1, "T-2 attempt 1");
+    const t2a2 = await manager.createTaskWorkspace("T-2", { workspaceId: "T-2:attempt:2" });
+    writeFileSync(join(t2a2.path, "t2.txt"), "current\n");
+
+    // Protected task (e.g. unproven stop or live claim) must never be reclaimed even if listed.
+    const t3a1 = await manager.createTaskWorkspace("T-3", { workspaceId: "T-3:attempt:1" });
+    writeFileSync(join(t3a1.path, "t3.txt"), "protected\n");
+
+    const result = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-1", "T-3"]),
+      retainPaths: new Set([t2a2.path]),
+      protectedTaskIds: new Set(["T-3"]),
+      supersededTaskIds: new Set(["T-2"]),
+    });
+
+    assert.deepEqual(result.skipped, []);
+    assert.deepEqual(
+      [...result.reclaimedPaths].sort(),
+      [t1a1.path, t1a2.path, t2a1.path].sort(),
+    );
+    assert.equal(existsSync(t1a1.path), false);
+    assert.equal(existsSync(t1a2.path), false);
+    assert.equal(existsSync(t2a1.path), false);
+    assert.equal(existsSync(t2a2.path), true);
+    assert.equal(existsSync(t3a1.path), true);
+    // External cache behind junction/symlink must be untouched.
+    assert.equal(readFileSync(join(externalCache, "keep.txt"), "utf8"), "do not delete through link\n");
+    // Branch refs and commits remain reachable until run-end cleanup.
+    assert.equal(await gitText(project, ["rev-parse", "--verify", t1a1.branch]), t1a1Commit.revision);
+    assert.equal(await gitText(project, ["rev-parse", "--verify", t1a2.branch]), t1a2Commit.revision);
+    assert.equal(await gitText(project, ["cat-file", "-t", t1a2Commit.revision]), "commit");
+
+    // T4 exclusive ownership persists after reclamation: another task cannot claim T-1:attempt:1.
+    await assert.rejects(
+      manager.createTaskWorkspace("T-OTHER", { workspaceId: "T-1:attempt:1" }),
+      /owned by task T-1/,
+    );
+
+    // Second call with the same state is a zero-git no-op.
+    const beforeSecond = commands.length;
+    const second = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-1", "T-3"]),
+      retainPaths: new Set([t2a2.path]),
+      protectedTaskIds: new Set(["T-3"]),
+      supersededTaskIds: new Set(["T-2"]),
+    });
+    assert.deepEqual(second, { reclaimedPaths: [], skipped: [] });
+    assert.equal(commands.length, beforeSecond);
+
+    // Run-end cleanup removes remaining worktrees, all preserved branch refs, and workspaceRoot.
+    await manager.cleanup();
+    assert.equal(existsSync(t2a2.path), false);
+    assert.equal(existsSync(t3a1.path), false);
+    assert.equal(existsSync(dirname(t2a2.path)), false);
+    assert.equal(
+      await gitText(project, ["for-each-ref", "--format=%(refname)", "refs/heads/aiboard/"]),
+      "",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reclaimTaskWorkspaces fails closed on detached HEAD while still reclaiming valid worktrees", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-reclaim-failclosed-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_reclaim_fc",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_reclaim_fc",
+      baselineRevision: baseline.revision,
+    });
+    const clean = await manager.createTaskWorkspace("T-CLEAN", { workspaceId: "T-CLEAN:attempt:1" });
+    const detached = await manager.createTaskWorkspace("T-DETACHED", { workspaceId: "T-DETACHED:attempt:1" });
+    await runGit({ cwd: detached.path, args: ["checkout", "--detach", "HEAD"] });
+
+    const result = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-CLEAN", "T-DETACHED"]),
+      retainPaths: new Set(),
+    });
+    assert.deepEqual(result.reclaimedPaths, [clean.path]);
+    assert.equal(result.skipped.length, 1);
+    assert.equal(result.skipped[0]!.path, detached.path);
+    assert.match(result.skipped[0]!.reason, /detached|unexpected/i);
+    assert.equal(existsSync(clean.path), false);
+    assert.equal(existsSync(detached.path), true);
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("planTaskWorkspaceReclamation protects active, claimed, unproven-stop, and unaccepted worktrees", async () => {
+  const { planTaskWorkspaceReclamation } = await import("../src/build-runtime.js");
+  const projection = {
+    runId: "run_plan",
+    status: "running",
+    planningPolicyVersion: 1,
+    tasks: {
+      "T-ACCEPTED": { id: "T-ACCEPTED", status: "integrated", attempt: 3, workspacePath: "/ws/t-accepted-3" },
+      "T-INTEGRATED-UNACCEPTED": { id: "T-INTEGRATED-UNACCEPTED", status: "integrated", attempt: 2, workspacePath: "/ws/t-int-2" },
+      "T-FAILED": { id: "T-FAILED", status: "failed", attempt: 2, workspacePath: "/ws/t-failed-2" },
+      "T-RUNNING": { id: "T-RUNNING", status: "running", attempt: 1, workspacePath: "/ws/t-running-1" },
+      "T-UNPROVEN": { id: "T-UNPROVEN", status: "integrated", attempt: 1, workspacePath: "/ws/t-unproven-1" },
+      "T-CLAIMED": { id: "T-CLAIMED", status: "cancelled", attempt: 1, workspacePath: "/ws/t-claimed-1" },
+      "T-CANCELLED": { id: "T-CANCELLED", status: "cancelled", attempt: 1, workspacePath: "/ws/t-cancelled-1" },
+      "T-FV": { id: "T-FV", kind: "final_verification", status: "integrated", attempt: 1, workspacePath: "/ws/t-fv-1" },
+    },
+    delivery: {
+      taskAcceptances: {
+        "T-ACCEPTED": { taskId: "T-ACCEPTED" },
+        "T-UNPROVEN": { taskId: "T-UNPROVEN" },
+      },
+    },
+    unprovenWorkerStops: {
+      "T-UNPROVEN": { taskId: "T-UNPROVEN", attempt: 1 },
+    },
+    planning: {
+      assignments: {
+        c1: {
+          status: "claimed",
+          claim: {
+            id: "c1",
+            packetId: "rev1::T-CLAIMED",
+            state: "claimed",
+            branchOrWorktree: "/ws/t-claimed-1",
+          },
+        },
+      },
+    },
+  } as unknown as import("../src/scheduler-store.js").SchedulerProjection;
+
+  const plan = planTaskWorkspaceReclamation(projection);
+  assert.deepEqual([...plan.reclaimableTaskIds].sort(), ["T-ACCEPTED", "T-CANCELLED"]);
+  assert.deepEqual(
+    [...(plan.protectedTaskIds ?? [])].sort(),
+    ["T-CLAIMED", "T-RUNNING", "T-UNPROVEN", "rev1::T-CLAIMED"],
+  );
+  assert.deepEqual(
+    [...plan.retainPaths].sort(),
+    ["/ws/t-claimed-1", "/ws/t-failed-2", "/ws/t-int-2", "/ws/t-running-1", "/ws/t-unproven-1"],
+  );
+  assert.deepEqual(
+    [...(plan.supersededTaskIds ?? [])].sort(),
+    ["T-FAILED", "T-INTEGRATED-UNACCEPTED"],
+  );
+});
+
+test("reclaimTaskWorkspaces fails closed for supersededTaskIds when retainPaths does not match an active owner", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-superseded-fc-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_superseded_fc",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_superseded_fc",
+      baselineRevision: baseline.revision,
+    });
+    const a1 = await manager.createTaskWorkspace("T-SUP", { workspaceId: "T-SUP:attempt:1" });
+    const a2 = await manager.createTaskWorkspace("T-SUP", { workspaceId: "T-SUP:attempt:2" });
+
+    // Empty retainPaths must fail closed and reclaim nothing for T-SUP.
+    const emptyRetain = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(),
+      retainPaths: new Set(),
+      supersededTaskIds: new Set(["T-SUP"]),
+    });
+    assert.deepEqual(emptyRetain, { reclaimedPaths: [], skipped: [] });
+    assert.equal(existsSync(a1.path), true);
+    assert.equal(existsSync(a2.path), true);
+
+    // Non-matching retainPaths must also fail closed and reclaim nothing for T-SUP.
+    const mismatchedRetain = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(),
+      retainPaths: new Set([join(state, "does-not-match")]),
+      supersededTaskIds: new Set(["T-SUP"]),
+    });
+    assert.deepEqual(mismatchedRetain, { reclaimedPaths: [], skipped: [] });
+    assert.equal(existsSync(a1.path), true);
+    assert.equal(existsSync(a2.path), true);
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cleanup recovers a verified owned worktree whose .git was removed by an interrupted mid-run reclamation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-interrupted-rm-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_interrupted_rm",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_interrupted_rm",
+      baselineRevision: baseline.revision,
+    });
+    const workspace = await manager.createTaskWorkspace("T-INT", { workspaceId: "T-INT:attempt:1" });
+    writeFileSync(join(workspace.path, "leftover.txt"), "partial removal leftover\n");
+
+    // Simulate interrupted mid-run reclamation leaving `.git` deleted while `reclaiming: true` is persisted.
+    const crashed = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_interrupted_rm",
+      baselineRevision: baseline.revision,
+      execute: async (options) => {
+        if (options.args[0] === "worktree" && options.args[1] === "remove") {
+          const target = options.args[options.args.length - 1]!;
+          rmSync(join(target, ".git"), { force: true });
+          // Throw an error after `.git` is gone AND re-create leftover so we test run-end cleanup directly.
+          throw new Error("simulated power loss");
+        }
+        if (options.args[0] === "worktree" && options.args[1] === "prune") {
+          throw new Error("simulated power loss before prune");
+        }
+        return await runGit(options);
+      },
+    });
+    const reclaimed = await crashed.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-INT"]),
+      retainPaths: new Set(),
+    });
+    assert.equal(reclaimed.reclaimedPaths.length, 0);
+    assert.equal(reclaimed.skipped.length, 1);
+    // Re-seed leftover directory without `.git` as if `rm` itself hit EBUSY before power loss.
+    mkdirSync(workspace.path, { recursive: true });
+    writeFileSync(join(workspace.path, "leftover.txt"), "ebusy leftover\n");
+    assert.equal(existsSync(join(workspace.path, ".git")), false);
+
+    // Run-end cleanup must recover cleanly because Runner-private state recorded `reclaiming: true`.
+    await manager.cleanup();
+    assert.equal(existsSync(workspace.path), false);
+    assert.equal(existsSync(dirname(workspace.path)), false);
+    assert.equal(
+      await gitText(project, ["for-each-ref", "--format=%(refname)", "refs/heads/aiboard/"]),
+      "",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("BuildRuntime retries mid-run worktree reclamation after skipped entries and skips when paused", async () => {
+  const { BuildRuntime } = await import("../src/build-runtime.js");
+  const { SqliteSchedulerStore } = await import("../src/sqlite-scheduler-store.js");
+  const root = mkdtempSync(join(tmpdir(), "aiboard-reclaim-retry-"));
+  const store = new SqliteSchedulerStore(join(root, "scheduler.sqlite"));
+  try {
+    let calls = 0;
+    const runtime = new BuildRuntime({
+      runId: "run_reclaim_retry",
+      store,
+      maxConcurrency: 1,
+      workspaceFor: async () => "/ws/unused",
+      workerDriver: { run: async () => ({ type: "failed", reason: "unused" }) },
+      architectDriver: { run: async () => {} },
+      integrationDriver: { integrate: async () => ({ status: "integrated", integrationRevision: "a".repeat(40) }) },
+      reclaimTaskWorkspaces: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { reclaimedPaths: [], skipped: [{ path: "/ws/t1", reason: "EBUSY" }] };
+        }
+        return { reclaimedPaths: ["/ws/t1"], skipped: [] };
+      },
+    });
+    const invoke = runtime as unknown as {
+      maybeReclaimTaskWorkspaces(projection: import("../src/scheduler-store.js").SchedulerProjection): Promise<void>;
+    };
+    const runningProjection = {
+      runId: "run_reclaim_retry",
+      status: "running",
+      tasks: {
+        "T-1": { id: "T-1", status: "integrated", attempt: 1, workspacePath: "/ws/t1" },
+      },
+    } as unknown as import("../src/scheduler-store.js").SchedulerProjection;
+
+    // Paused projection must not trigger reclamation.
+    await invoke.maybeReclaimTaskWorkspaces({ ...runningProjection, status: "paused" });
+    assert.equal(calls, 0);
+
+    // First running pass returns skipped -> signature not cached -> second pass retries.
+    await invoke.maybeReclaimTaskWorkspaces(runningProjection);
+    assert.equal(calls, 1);
+    await invoke.maybeReclaimTaskWorkspaces(runningProjection);
+    assert.equal(calls, 2);
+    // Second pass had skipped.length === 0 -> signature cached -> third pass is a no-op.
+    await invoke.maybeReclaimTaskWorkspaces(runningProjection);
+    assert.equal(calls, 2);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

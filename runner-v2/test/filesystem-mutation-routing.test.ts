@@ -47,7 +47,13 @@ const privateOwners = new Set([
   // besides its verification/verifier worktree checkouts and metadata under state, verification-workspace.ts
   // now caches lockfile-keyed dependency trees at <state>/dep-cache/<sha256>/node_modules (rename + junction/symlink
   // into its own disposable checkout, and unlink of that link on cleanup). Never touches the user project tree.
-  "streaming-session-store.ts", "verification-workspace.ts", "windows-process-semantic-probes.ts", "workspace-manager.ts",
+  "streaming-session-store.ts", "verification-workspace.ts", "windows-process-semantic-probes.ts",
+  // Reviewed again 2026-11-27 (docs/runner-v2/filesystem-owner-review-2026-11-27-worktree-reclamation.md):
+  // besides its task worktree creation, workspace-owners ledger, and run-end cleanup under <state>/workspaces/<run>,
+  // workspace-manager.ts now reclaims accepted/superseded task worktree directories mid-run (unlink/rm of top-level
+  // node_modules and Windows junction fallback rm inside canonically verified non-symlink worktrees under workspaceRoot).
+  // Never touches the user project tree.
+  "workspace-manager.ts",
   // Reviewed again 2026-11-18 (docs/runner-v2/filesystem-owner-review-2026-11-18-job-record-retention.md): besides its
   // records, folders and fence locks under the Job host's state directory, it now deletes a released record, its
   // folder and its leftover fence lock once the run's own stores recorded the release and its stop is re-proven.
