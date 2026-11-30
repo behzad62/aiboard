@@ -187,8 +187,8 @@ export async function resolveToolRuntimeResourceState(input: {
   checkRunner?: typeof getNativeRunnerHealth;
   checkRunnerHealth?: boolean;
 } = {}): Promise<ToolResourceState> {
-  const settings = getToolRuntimeSettings();
-  const runner = input.runner === undefined ? settings.runner ?? null : input.runner;
+  const settings = isInitialized() ? getToolRuntimeSettings() : {};
+  const runner = input.runner === undefined ? getSettingsRunnerConnection() : input.runner;
   const checkRunner = input.checkRunner ?? getNativeRunnerHealth;
   let runnerSignal: ToolRuntimeSignal;
   if (!runner?.url?.trim() || !runner.token?.trim()) {
@@ -270,9 +270,10 @@ export async function resolveToolRuntimeResourceState(input: {
 let cachedState: { key: string; expiresAt: number; value: ToolResourceState } | undefined;
 
 function runtimeCacheKey(): string {
-  const settings = getToolRuntimeSettings();
+  const settings = isInitialized() ? getToolRuntimeSettings() : {};
+  const runner = getSettingsRunnerConnection();
   return JSON.stringify({
-    runner: settings.runner ?? null,
+    runner: runner ? { url: runner.url, token: runner.token } : null,
     remoteMcpServer: settings.remoteMcpServer ?? null,
     openaiFileSearch: settings.openaiFileSearch ?? null,
   });
