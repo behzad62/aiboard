@@ -604,6 +604,37 @@ export async function applyNativeBuildCrew(
   }, `crew:${runId}:${Date.now()}`);
 }
 
+export interface SyncSavedBuildCrewDeps {
+  resolveConnection?: (discussion: Discussion) => NativeRunnerConnection | null;
+  getRun?: (connection: NativeRunnerConnection, runId: string) => Promise<Pick<NativeRunProjection, "state">>;
+  applyCrew?: (
+    connection: NativeRunnerConnection,
+    discussion: Discussion,
+    runId: string,
+  ) => Promise<unknown>;
+}
+
+/**
+ * Push newly saved session-settings crew changes to a paused native Build immediately.
+ * Persisted launcher-paired discussions intentionally store `runnerToken: null`, so the
+ * connection must be resolved from the tab's launcher session instead of reading `discussion.runnerToken`.
+ */
+export async function syncSavedBuildCrewIfPaused(
+  discussion: Discussion,
+  deps: SyncSavedBuildCrewDeps = {},
+): Promise<boolean> {
+  if (discussion.mode !== "build" || !discussion.nativeBuildRunId) return false;
+  const connection = (deps.resolveConnection ?? resolveRunnerConnection)(discussion);
+  if (!connection?.url || !connection.token) return false;
+  const getRun = deps.getRun ?? getNativeRun;
+  if ((await getRun(connection, discussion.nativeBuildRunId)).state !== "paused") {
+    return false;
+  }
+  const applyCrew = deps.applyCrew ?? applyNativeBuildCrew;
+  await applyCrew(connection, discussion, discussion.nativeBuildRunId);
+  return true;
+}
+
 export interface NativeProviderConfigOptions {
   /** The account peer for ChatGPT and Copilot; the launcher's at call time by default (OD-32). */
   accountPeer?: { url: string; token: string } | null;

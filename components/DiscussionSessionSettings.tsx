@@ -184,6 +184,31 @@ export function DiscussionSessionSettings({
   );
   const [message, setMessage] = useState<string | null>(null);
 
+  const discussionConfigKey = JSON.stringify([
+    discussion.id,
+    discussion.mode,
+    discussion.effort,
+    discussion.modelIds,
+    discussion.judgeModelId ?? null,
+    discussion.reviewerModelId ?? null,
+    discussion.buildArchitectReasoningEffort ?? null,
+    discussion.buildReviewerReasoningEffort ?? null,
+    discussion.buildWorkers ?? null,
+    discussion.verbosity ?? "balanced",
+    discussion.styleNote ?? "",
+    discussion.reasoningEffort ?? "default",
+    discussion.buildAnswerReview ?? false,
+    discussion.buildEvidenceGatedPlanning ?? false,
+    discussion.buildSpecCopy ?? true,
+    discussion.buildHandoffFiles ?? "commit",
+    discussion.buildRunPolicy ?? DEFAULT_BUILD_RUN_POLICY,
+    discussion.buildSkillMode ?? DEFAULT_BUILD_SKILL_MODE,
+    discussion.buildBudgetUsd ?? DEFAULT_BUILD_BUDGET_USD,
+    discussion.buildTimeLimitMinutes ?? DEFAULT_BUILD_TIME_LIMIT_MINUTES,
+    discussion.buildAlwaysRequireIndependentVerifier ??
+      DEFAULT_BUILD_ALWAYS_REQUIRE_INDEPENDENT_VERIFIER,
+  ]);
+
   useEffect(() => {
     setCrew(discussion.mode === "build" ? initialCrew(discussion) : null);
     setEffort(discussion.effort);
@@ -203,8 +228,13 @@ export function DiscussionSessionSettings({
       discussion.buildAlwaysRequireIndependentVerifier ??
         DEFAULT_BUILD_ALWAYS_REQUIRE_INDEPENDENT_VERIFIER
     );
+    // Sync only when durable session settings actually change, not on unrelated status/poll updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [discussionConfigKey]);
+
+  useEffect(() => {
     setMessage(null);
-  }, [discussion]);
+  }, [discussion.id]);
 
   const requiredInputTypes = useMemo(
     () => getRequiredCapabilityTypes(attachments.map((a) => a.category)),

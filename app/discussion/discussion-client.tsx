@@ -58,7 +58,7 @@ import {
   withResolvedRunnerToken,
 } from "@/lib/client/local-runner-handoff";
 import type { ExtractedFile } from "@/lib/artifacts/extract";
-import { getBuildCheckpoint, getBuildFiles, insertMessage, updateDiscussion } from "@/lib/client/store";
+import { getBuildCheckpoint, getBuildFiles, getDiscussionById, insertMessage, updateDiscussion } from "@/lib/client/store";
 import {
   DiscussionDiagnostics,
   type DiagnosticEntry,
@@ -1188,14 +1188,13 @@ function DiscussionPageInner() {
         setModelNames(fresh?.modelNames ?? {});
         setError(null);
         // A paused native Build takes the new models at once; a running one gets them on Resume.
-        if (updated.mode === "build" && updated.runnerUrl && updated.runnerToken && updated.nativeBuildRunId) {
-          const connection = { url: updated.runnerUrl, token: updated.runnerToken };
-          const runId = updated.nativeBuildRunId;
+        // Resolve the tab's launcher token: updateDiscussionConfig returns the persisted record,
+        // which intentionally strips launcher session tokens to null.
+        if (updated.mode === "build" && updated.nativeBuildRunId) {
           void (async () => {
-            if ((await getNativeRun(connection, runId)).state !== "paused") return;
-            const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
-            await applyNativeBuildCrew(connection, updated, runId);
-            nativeAttachmentControllerRef.current?.wake();
+            const { syncSavedBuildCrewIfPaused } = await import("@/lib/client/native-build-engine");
+            const applied = await syncSavedBuildCrewIfPaused(updated);
+            if (applied) nativeAttachmentControllerRef.current?.wake();
           })().catch((crewError) => {
             setError(`Saved, but the Build kept its models: ${crewError instanceof Error ? crewError.message : String(crewError)}`);
           });
@@ -1676,30 +1675,31 @@ function DiscussionPageInner() {
   // re-plans over the kept transcript and the files already on disk.
   const handleResume = async () => {
     if (resumeBusy) return;
+    const latestDiscussion = withResolvedRunnerToken(getDiscussionById(id) ?? discussionRef.current ?? discussion) ?? discussion;
     if (
-      discussion?.mode === "build" &&
-      discussion.runnerUrl &&
-      discussion.runnerToken &&
-      discussion.nativeBuildRunId
+      latestDiscussion?.mode === "build" &&
+      latestDiscussion.runnerUrl &&
+      latestDiscussion.runnerToken &&
+      latestDiscussion.nativeBuildRunId
     ) {
       setResumeBusy(true);
       setError(null);
       try {
         const connection = {
-          url: discussion.runnerUrl,
-          token: discussion.runnerToken,
+          url: latestDiscussion.runnerUrl,
+          token: latestDiscussion.runnerToken,
         };
         const nativeRun = await getNativeRun(
           connection,
-          discussion.nativeBuildRunId
+          latestDiscussion.nativeBuildRunId
         );
         if (nativeRun.state === "paused") {
           // Models changed while the Build was running apply now, before it continues.
           const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
-          await applyNativeBuildCrew(connection, discussion, discussion.nativeBuildRunId);
+          await applyNativeBuildCrew(connection, latestDiscussion, latestDiscussion.nativeBuildRunId);
           await commandNativeRun(
             connection,
-            discussion.nativeBuildRunId,
+            latestDiscussion.nativeBuildRunId,
             "resume",
             `resume:explicit:${nativeRun.lastSequence + 1}`
           );
@@ -1745,10 +1745,11 @@ function DiscussionPageInner() {
   };
 
   const handleArchitectHandoff = async (runtimeId: string) => {
+    const latestDiscussion = withResolvedRunnerToken(getDiscussionById(id) ?? discussionRef.current ?? discussion) ?? discussion;
     if (
-      !discussion?.runnerUrl ||
-      !discussion.runnerToken ||
-      !discussion.nativeBuildRunId
+      !latestDiscussion?.runnerUrl ||
+      !latestDiscussion.runnerToken ||
+      !latestDiscussion.nativeBuildRunId
     ) {
       setArchitectHandoffError("This session has no runner connection; reconnect the runner and try again.");
       return;
@@ -1760,15 +1761,15 @@ function DiscussionPageInner() {
       // handoff back to a provider whose token was just fixed runs on the new one.
       const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
       await applyNativeBuildCrew(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion,
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion,
+        latestDiscussion.nativeBuildRunId,
       );
       await selectNativeArchitectHandoff(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion.nativeBuildRunId,
         runtimeId,
-        `architect-handoff:${discussion.nativeBuildRunId}:${runtimeId}`,
+        `architect-handoff:${latestDiscussion.nativeBuildRunId}:${runtimeId}`,
         fetch, undefined, architectHandoff?.requiredSequence
       );
       setArchitectHandoff(null);
@@ -1785,10 +1786,11 @@ function DiscussionPageInner() {
   };
 
   const handleVerifierSelection = async (runtimeId: string) => {
+    const latestDiscussion = withResolvedRunnerToken(getDiscussionById(id) ?? discussionRef.current ?? discussion) ?? discussion;
     if (
-      !discussion?.runnerUrl ||
-      !discussion.runnerToken ||
-      !discussion.nativeBuildRunId
+      !latestDiscussion?.runnerUrl ||
+      !latestDiscussion.runnerToken ||
+      !latestDiscussion.nativeBuildRunId
     ) {
       // Never a silent no-op: the owner clicked and must see why nothing happened (tunnel run).
       setVerifierSelectionError("This session has no runner connection; reconnect the runner and try again.");
@@ -1800,16 +1802,16 @@ function DiscussionPageInner() {
       // Same as the Architect handoff: credentials and models saved since the pause reach the run first.
       const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
       await applyNativeBuildCrew(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion,
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion,
+        latestDiscussion.nativeBuildRunId,
       );
       // A busy runner must not leave the button hanging; the answer is idempotent, so a retry is safe.
       const projection = await selectNativeVerifierRuntime(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion.nativeBuildRunId,
         runtimeId,
-        `verifier-handoff:${discussion.nativeBuildRunId}:${runtimeId}`,
+        `verifier-handoff:${latestDiscussion.nativeBuildRunId}:${runtimeId}`,
         fetch, AbortSignal.timeout(VERIFIER_SELECTION_TIMEOUT_MS), verifierSelection?.requiredSequence,
       );
       setNativeProjection(projection);
