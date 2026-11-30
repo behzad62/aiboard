@@ -329,3 +329,63 @@ console.log("PASS build UI overhaul: Run details tool inventory");
   assert.ok(!nativeAlerts.some((item) => item.message.includes("worker worker_T-SB1_1: T-SB1-attempt1-budget-handoff")), "raw guidance id never surfaces as error");
   console.log("PASS build UI overhaul: human-friendly native build alerts");
 }
+
+// Active worker card stays in one bordered card shell across thinking -> tool execution -> next turn
+// instead of disappearing and swapping to a flat unbordered divider row.
+{
+  const toolRunningFeed = renderToStaticMarkup(createElement(BuildTranscriptFeed, {
+    messages: [
+      {
+        id: "live:worker:run:T-SB7:4:70",
+        sessionId: "worker:run:T-SB7:4",
+        round: 1,
+        modelId: "deepseek:deepseek-flash",
+        modelName: "Worker · deepseek / deepseek-flash",
+        taskId: "T-SB7",
+        taskTitle: "Users keep, export, apply or discard task work",
+        content: "",
+        segments: [
+          { channel: "reasoning", text: "Inspecting workspace manager before patching." },
+          { channel: "tool", text: "fs.read" },
+        ],
+        streaming: false,
+        liveActive: true,
+      },
+    ],
+    active: true,
+    activeActors: [
+      {
+        id: "worker:run:T-SB7:4",
+        role: "worker",
+        name: "deepseek / deepseek-flash",
+        modelId: "deepseek:deepseek-flash",
+        taskId: "T-SB7",
+        taskTitle: "Users keep, export, apply or discard task work",
+      },
+    ],
+    onDownload() {},
+  }));
+  assert.equal((toolRunningFeed.match(/<article/g) ?? []).length, 1, "active tool-running turn renders one card and suppresses duplicate activeActors row");
+  assert.ok(toolRunningFeed.includes("Working…"), "header reflects active tool execution");
+  assert.ok(toolRunningFeed.includes("Thought"), "finished reasoning line stays rendered without pulsing Thinking");
+  assert.ok(toolRunningFeed.includes("fs.read"), "tool segment stays visible while the tool executes");
+
+  const unstreamedOnlyFeed = renderToStaticMarkup(createElement(BuildTranscriptFeed, {
+    messages: [],
+    active: true,
+    activeActors: [
+      {
+        id: "worker:run:T-SB7:4",
+        role: "worker",
+        name: "deepseek / deepseek-flash",
+        modelId: "deepseek:deepseek-flash",
+        taskId: "T-SB7",
+        taskTitle: "Users keep, export, apply or discard task work",
+      },
+    ],
+    onDownload() {},
+  }));
+  assert.equal((unstreamedOnlyFeed.match(/<article/g) ?? []).length, 1, "unstreamed active actor uses the same bordered card shell inside the timeline");
+  assert.ok(unstreamedOnlyFeed.includes("rounded-xl border bg-card/70"));
+  console.log("PASS build UI overhaul: steady active worker card without turn-boundary flicker");
+}

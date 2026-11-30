@@ -199,7 +199,12 @@ import { nativeBuildActivityEntries } from "@/lib/client/native-build-activity";
 import { discoverAndAttachRunnerBuilds } from "@/lib/client/native-build-discovery";
 import { getLauncherConnection } from "@/lib/client/local-runner-handoff";
 import { followNativeLiveModelOutput, type NativeLiveModelEvent } from "@/lib/client/native-model-output";
-import { applyLiveModelEvent, type LiveModelTurn } from "@/lib/client/live-model-feed";
+import {
+  applyLiveModelEvent,
+  retainActiveLiveModelTurns,
+  visibleLiveModelTurns,
+  type LiveModelTurn,
+} from "@/lib/client/live-model-feed";
 import {
   BuildTaskBoard,
   type BuildTaskView,
@@ -1518,8 +1523,17 @@ function DiscussionPageInner() {
         nativeTranscriptRef.current = nextTranscript;
         streamingRef.current.clear();
         setNativeTranscript(nextTranscript);
-        // The checkpoint is authoritative; replace provisional completed output.
-        setLiveModelTurns((current) => current.filter((turn) => turn.streaming));
+        // The checkpoint is authoritative for finalized text turns; keep streaming turns and the
+        // latest reasoning/tool turn of still-working sessions so the active card doesn't flicker.
+        const activeWorkingSessions = new Set(
+          run.state === "running"
+            ? (observability.agents ?? [])
+                .filter((agent) => agent.status === "active" &&
+                  nativeSessionIsWorking(observability.budget, agent.sessionId))
+                .map((agent) => agent.sessionId)
+            : []
+        );
+        setLiveModelTurns((current) => retainActiveLiveModelTurns(current, activeWorkingSessions));
         if (files) setNativeFiles((current) => reconcileNativeBuildFiles(current, runId, files));
       },
       schedule: (callback, delayMs) =>
@@ -2294,8 +2308,15 @@ function DiscussionPageInner() {
         !buildAttachmentView.messages.some((nativeMessage) => nativeMessage.id === message.id))]
     : messages;
   const hasNativeAttachment = buildAttachmentView.nativeAttached;
-  const nativeLiveTranscriptMessages = liveModelTurns
-    .filter((turn) => turn.streaming || turn.content)
+  const activeNativeAgents = status === "running" || status === "pending"
+    ? (nativeObservability?.agents ?? []).filter(
+        (agent) =>
+          agent.status === "active" &&
+          nativeSessionIsWorking(nativeObservability?.budget, agent.sessionId)
+      )
+    : [];
+  const activeWorkingSessionIds = new Set(activeNativeAgents.map((agent) => agent.sessionId));
+  const nativeLiveTranscriptMessages = visibleLiveModelTurns(liveModelTurns, activeWorkingSessionIds)
     .map((turn, index) => {
       const identity = nativeActorModelIdentity(
         turn.actor, turn.sessionId, nativeProjection, nativeObservability?.budget
@@ -2303,6 +2324,7 @@ function DiscussionPageInner() {
       const role = `${turn.actor.role[0].toUpperCase()}${turn.actor.role.slice(1)}`;
       return {
         id: turn.id,
+        sessionId: turn.sessionId,
         modelId: identity?.runtimeId ?? `native:${turn.actor.role}:${turn.actor.id}`,
         modelName: `${role} · ${identity?.modelName ?? "Model unavailable"}`,
         ...(identity?.taskId ? { taskId: identity.taskId } : {}),
@@ -2310,6 +2332,7 @@ function DiscussionPageInner() {
         content: turn.content,
         segments: turn.segments,
         streaming: turn.streaming,
+        liveActive: turn.streaming || (!turn.content && activeWorkingSessionIds.has(turn.sessionId)),
         round: (buildTranscriptMessages.at(-1)?.round ?? 0) + index + 1,
         ordinal: index,
       };
@@ -3197,9 +3220,7 @@ function DiscussionPageInner() {
           messages={[...buildTranscriptMessages, ...nativeLiveTranscriptMessages]}
           active={isActive}
           runtimeEfforts={buildRuntimeEfforts}
-          activeActors={isActive ? (nativeObservability?.agents ?? [])
-            .filter((agent) => agent.status === "active" &&
-              nativeSessionIsWorking(nativeObservability?.budget, agent.sessionId))
+          activeActors={isActive ? activeNativeAgents
             .slice(0, 8)
             .map((agent) => {
               const identity = nativeActorModelIdentity(

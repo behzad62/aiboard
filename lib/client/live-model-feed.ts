@@ -33,7 +33,18 @@ export function applyLiveModelEvent(
 ): LiveModelTurn[] {
   const key = `live:${event.sessionId}:${event.turn}`;
   const existing = current.find((item) => item.id === key);
-  const other = current.filter((item) => item.id !== key);
+  const supersedesEarlierToolStub = event.phase === "reset" || event.phase === "delta";
+  const other = current.filter(
+    (item) =>
+      item.id !== key &&
+      !(
+        supersedesEarlierToolStub &&
+        item.sessionId === event.sessionId &&
+        item.turn < event.turn &&
+        !item.streaming &&
+        !item.content
+      )
+  );
   // Reject events from attempts superseded by a retry.
   if (existing && event.attempt < existing.attempt) return [...other, existing];
   if (event.phase === "discard") return other;
@@ -60,4 +71,57 @@ export function applyLiveModelEvent(
     attempt: event.attempt, content: content.slice(-100_000), segments,
     streaming: event.phase !== "finish",
   }].slice(-32);
+}
+
+function latestTurnBySession(turns: readonly LiveModelTurn[]): Map<string, number> {
+  const latest = new Map<string, number>();
+  for (const turn of turns) {
+    const prev = latest.get(turn.sessionId);
+    if (prev === undefined || turn.turn > prev) latest.set(turn.sessionId, turn.turn);
+  }
+  return latest;
+}
+
+/**
+ * Reconcile live turns when a durable checkpoint arrives: drop finalized text turns (now in the
+ * durable transcript), but keep streaming turns and the latest reasoning/tool turn of any session
+ * still actively executing tools so the active card stays steady between model calls.
+ */
+export function retainActiveLiveModelTurns(
+  current: readonly LiveModelTurn[],
+  activeSessionIds: ReadonlySet<string>
+): LiveModelTurn[] {
+  const latest = latestTurnBySession(current);
+  return current.filter(
+    (turn) =>
+      turn.streaming ||
+      (!turn.content &&
+        turn.segments.length > 0 &&
+        activeSessionIds.has(turn.sessionId) &&
+        turn.turn === latest.get(turn.sessionId))
+  );
+}
+
+/**
+ * Turns to render in the live Build transcript: any streaming turn, any provisional text turn
+ * awaiting checkpoint reconciliation, and the latest reasoning/tool turn for a still-working
+ * session between model calls.
+ */
+export function visibleLiveModelTurns(
+  current: readonly LiveModelTurn[],
+  activeSessionIds: ReadonlySet<string>
+): LiveModelTurn[] {
+  const latest = latestTurnBySession(current);
+  const streamingSessions = new Set(
+    current.filter((turn) => turn.streaming).map((turn) => turn.sessionId)
+  );
+  return current.filter(
+    (turn) =>
+      turn.streaming ||
+      Boolean(turn.content) ||
+      (!streamingSessions.has(turn.sessionId) &&
+        activeSessionIds.has(turn.sessionId) &&
+        turn.segments.length > 0 &&
+        turn.turn === latest.get(turn.sessionId))
+  );
 }
