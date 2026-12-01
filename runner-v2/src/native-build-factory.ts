@@ -1352,7 +1352,10 @@ export class NativeBuildFactory {
       validationBudgetMsForTask: async ({ baselineRevision, workspacePath }) =>
         readValidationBudgetMsAtRevision({ git: requireGitRunner(gitContext).lifecycle("inspection").run, cwd: workspacePath, revision: baselineRevision }),
       health,
-      candidates: workerCandidates,
+      // workerRouter restricts new assignments and handoffs to workerCandidates; the driver's
+      // candidate map keeps selected.all (including architect and retired runtimes) so an
+      // in-flight attempt continues on the runtime it started with after a crew change.
+      candidates,
       models,
       permissionProfile: spec.permissionProfile,
       workspaceManager,

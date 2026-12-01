@@ -406,6 +406,37 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
       assignment.workerId,
       persistedAssignment?.sessionId
     );
+    if (runtimeId) {
+      const persistedModel = this.options.models.get(runtimeId);
+      const persistedCandidate = this.candidateById.get(runtimeId);
+      const persistedCli = this.cliRuntime(runtimeId);
+      // If a crew change retired the persisted runtime and its config/model is no longer present,
+      // hand off to a configured worker runtime instead of trapping the Build in an unrecoverable
+      // runtime_unavailable pause loop.
+      if (!persistedCandidate || (!persistedModel && !persistedCli)) {
+        const selection = this.options.router.selectWorker(
+          assignment.task.requiredCapabilities,
+          new Set([runtimeId]),
+          workerSelectionPreference(
+            rebuildSchedulerProjection(this.options.schedulerStore.readRun(assignment.runId)),
+            assignment.task.id,
+          ),
+        );
+        if (selection.status === "assigned") {
+          const previousRuntimeId = runtimeId;
+          runtimeId = selection.runtime.runtimeId;
+          this.assignRuntime(
+            assignment,
+            runtimeId,
+            sessionId,
+            workerHandoffCause(previousRuntimeId, {
+              kind: "provider_unavailable",
+              message: `Assigned runtime ${previousRuntimeId} is no longer configured after crew change.`,
+            }),
+          );
+        }
+      }
+    }
     if (!runtimeId) {
       const selection = this.options.router.selectWorker(
         assignment.task.requiredCapabilities,

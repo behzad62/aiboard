@@ -1448,3 +1448,170 @@ test("buildWorkerPriorReviewFeedback surfaces Architect rejection findings, open
   assert.match(pack.text, /Architect repair approach \(sb1-a6-restore-tree\): Restore tree 14d47344/);
   assert.doesNotMatch(pack.text, /delivery-review:T-SB2:C1/);
 });
+
+test("in-flight worker resumes on a retired runtime when configured, or hands off when removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-native-worker-crew-change-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "value.txt"), "one\n");
+  let sessions: SqliteAgentSessionStore | undefined;
+  let ledger: SqliteToolLedger | undefined;
+  let scheduler: SqliteSchedulerStore | undefined;
+  let evidence: SqliteEvidenceStore | undefined;
+  let memory: SqliteProjectMemoryStore | undefined;
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_1",
+    });
+    const workspaces = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_1",
+      baselineRevision: baseline.revision,
+    });
+    const workspace = await workspaces.createTaskWorkspace("task_a");
+    const artifacts = new ArtifactStore(join(state, "artifacts"));
+    sessions = new SqliteAgentSessionStore(join(state, "sessions.sqlite"), artifacts);
+    ledger = new SqliteToolLedger(join(state, "tools.sqlite"));
+    scheduler = new SqliteSchedulerStore(join(state, "scheduler.sqlite"));
+    evidence = new SqliteEvidenceStore(join(state, "evidence.sqlite"));
+    memory = new SqliteProjectMemoryStore(join(state, "memory.sqlite"));
+    seedRunningTask(scheduler);
+
+    const priorRuntime: AgentRuntimeCandidate = {
+      runtimeId: "anthropic:claude-opus-5-5",
+      providerId: "anthropic",
+      modelId: "claude-opus-5-5",
+      capabilities: ["code"],
+      priority: 0,
+    };
+    const newWorkerRuntime: AgentRuntimeCandidate = {
+      runtimeId: "anthropic:claude-opus-5-5#default",
+      providerId: "anthropic",
+      modelId: "claude-opus-5-5",
+      capabilities: ["code"],
+      priority: 1,
+    };
+    // Simulate a task attempt already assigned to the previous worker runtime before a crew change.
+    scheduler.append({
+      runId: "run_1",
+      type: "worker.runtime_assigned",
+      occurredAt: "2026-12-01T00:00:05.000Z",
+      actor: { role: "runner", id: "runtime-router" },
+      idempotencyKey: "worker-runtime:task_a:1:0",
+      payload: {
+        taskId: "task_a",
+        attempt: 1,
+        runtimeId: priorRuntime.runtimeId,
+        sessionId: "worker:run_1:task_a:1",
+      },
+    });
+
+    const health = new ProviderHealthRegistry();
+
+    // Case 1: priorRuntime moved out of workerRouter (now Architect-only) but remains in driver candidates/models.
+    const priorModel = new ScriptedModel([
+      toolTurn("replan_1", "request_replan", {
+        requestId: "replan-kept-1",
+        reason: "scope_exceeded",
+        summary: "Checking prior runtime continuity.",
+        proposedChange: "Keep running on prior runtime.",
+      }),
+    ]);
+    const newModel = new ScriptedModel([]);
+    const driverWithAllCandidates = new NativeWorkerDriver({
+      schedulerStore: scheduler,
+      router: new RuntimeRouter({ candidates: [newWorkerRuntime], health }),
+      health,
+      candidates: [priorRuntime, newWorkerRuntime],
+      models: new Map([
+        [priorRuntime.runtimeId, priorModel],
+        [newWorkerRuntime.runtimeId, newModel],
+      ]),
+      permissionProfile: "full",
+      workspaceManager: workspaces,
+      artifacts,
+      ledger,
+      sessions,
+      evidenceStore: evidence,
+      skillCatalog: new SkillCatalog({ projectRoot: project }),
+      memoryStore: memory,
+      projectId: "project_1",
+      projectRoot: project,
+    });
+    const outcomeKept = await driverWithAllCandidates.run({
+      runId: "run_1",
+      task: rebuildTask(scheduler),
+      attempt: 1,
+      workerId: "worker_task_a_1",
+      workspacePath: workspace.path,
+    });
+    assert.equal(outcomeKept.type, "guidance", "in-flight attempt continues on its still-configured prior runtime instead of pausing runtime_unavailable");
+    assert.equal(priorModel.requests.length, 1);
+    assert.equal(newModel.requests.length, 0);
+
+    // Architect answers Case 1's replan request before the crew change removes priorRuntime completely.
+    scheduler.append({
+      runId: "run_1",
+      type: "guidance.answered",
+      occurredAt: "2026-12-01T00:00:10.000Z",
+      actor: { role: "architect", id: "architect_1" },
+      idempotencyKey: "guidance-answer:replan-kept-1",
+      payload: {
+        requestId: "replan-kept-1",
+        expectedVersion: 1,
+        answer: "Continue in this workspace.",
+      },
+    });
+
+    // Case 2: priorRuntime is completely removed from models/candidates; driver hands off to newWorkerRuntime.
+    const fallbackModel = new ScriptedModel([
+      toolTurn("replan_2", "request_replan", {
+        requestId: "replan-handoff-2",
+        reason: "scope_exceeded",
+        summary: "Continuing after runtime handoff.",
+        proposedChange: "Proceed on new worker runtime.",
+      }),
+    ]);
+    const driverAfterRemoval = new NativeWorkerDriver({
+      schedulerStore: scheduler,
+      router: new RuntimeRouter({ candidates: [newWorkerRuntime], health }),
+      health,
+      candidates: [newWorkerRuntime],
+      models: new Map([[newWorkerRuntime.runtimeId, fallbackModel]]),
+      permissionProfile: "full",
+      workspaceManager: workspaces,
+      artifacts,
+      ledger,
+      sessions,
+      evidenceStore: evidence,
+      skillCatalog: new SkillCatalog({ projectRoot: project }),
+      memoryStore: memory,
+      projectId: "project_1",
+      projectRoot: project,
+    });
+    const outcomeHandedOff = await driverAfterRemoval.run({
+      runId: "run_1",
+      task: rebuildTask(scheduler),
+      attempt: 1,
+      workerId: "worker_task_a_1",
+      workspacePath: workspace.path,
+    });
+    assert.equal(outcomeHandedOff.type, "guidance", `removed persisted runtime hands off cleanly: got ${JSON.stringify(outcomeHandedOff)}`);
+    assert.equal(fallbackModel.requests.length, 1);
+    const assignments = scheduler.readRun("run_1").filter((event) => event.type === "worker.runtime_assigned");
+    assert.equal(assignments.length, 2);
+    assert.equal((assignments[1]!.payload as { runtimeId?: string }).runtimeId, newWorkerRuntime.runtimeId);
+  } finally {
+    sessions?.close();
+    ledger?.close();
+    scheduler?.close();
+    evidence?.close();
+    memory?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
