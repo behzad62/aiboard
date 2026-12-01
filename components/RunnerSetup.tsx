@@ -12,6 +12,7 @@ import {
 } from "@/lib/client/runner-v2";
 import {
   getLauncherConnection,
+  onLauncherSessionChange,
   revokeLauncherSession,
   type LauncherConnection,
 } from "@/lib/client/local-runner-handoff";
@@ -67,19 +68,32 @@ export function RunnerSetup({
     setStatus({ state: "idle" });
   }, [initialSelection?.access, initialSelection?.source, initialSelection?.token, initialSelection?.url]);
 
-  // A launcher session (from `aiboard` via /connect) wins over a pasted token.
+  // A launcher session (from `aiboard` via /connect, or inherited from another tab) wins over a pasted token.
   useEffect(() => {
-    const connection = getLauncherConnection();
-    if (!connection) return;
-    setLauncher(connection);
-    setUrl(connection.url);
-    onChange?.({
-      url: connection.url,
-      token: connection.token,
-      access: initialSelection?.access ?? "ask",
-      source: "launcher",
-    });
-    // Only on mount: the parent owns the selection afterwards.
+    let previousKey: string | null = null;
+    const sync = () => {
+      const connection = getLauncherConnection();
+      const nextKey = connection ? `${connection.url}|${connection.token}` : null;
+      if (nextKey === previousKey) return;
+      previousKey = nextKey;
+      if (!connection) {
+        setLauncher(null);
+        setStatus({ state: "idle" });
+        onChange?.(null);
+        return;
+      }
+      setLauncher(connection);
+      setUrl(connection.url);
+      onChange?.({
+        url: connection.url,
+        token: connection.token,
+        access: initialSelection?.access ?? "ask",
+        source: "launcher",
+      });
+    };
+    sync();
+    return onLauncherSessionChange(sync);
+    // Only on mount/launcher-session change: the parent owns manual edits afterwards.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

@@ -23,6 +23,10 @@
 import type { CustomModel, ProviderKey, UserSettings } from "@/lib/db/schema";
 import { maskApiKey } from "@/lib/utils";
 import {
+  getLauncherConnection,
+  onLauncherSessionChange,
+} from "./local-runner-handoff";
+import {
   CONNECT_AI_BOARD_MESSAGE,
   UPDATE_AI_BOARD_MESSAGE,
   isModelConnectionError,
@@ -356,8 +360,29 @@ export function loadHome(options: { signal?: AbortSignal } = {}): Promise<HomeSt
   return run;
 }
 
+let stopLauncherSessionSubscription: (() => void) | null = null;
+let lastSeenLauncherKey: string | null = null;
+
+function currentLauncherKey(): string | null {
+  try {
+    const conn = getLauncherConnection();
+    return conn ? `${conn.url}|${conn.token}` : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Loads the home once the store is ready (the app calls this after `ensureReady`). */
 export function startHomeSync(): void {
+  if (!stopLauncherSessionSubscription) {
+    lastSeenLauncherKey = currentLauncherKey();
+    stopLauncherSessionSubscription = onLauncherSessionChange(() => {
+      const nextKey = currentLauncherKey();
+      if (nextKey === lastSeenLauncherKey) return;
+      lastSeenLauncherKey = nextKey;
+      if (isInitialized()) void loadHome();
+    });
+  }
   if (state.status !== "idle") return;
   const begin = () => {
     void loadHome();
@@ -684,4 +709,7 @@ export function __resetHomeClientForTests(): void {
   secretsRemoved = false;
   saveQueue = Promise.resolve();
   listeners.clear();
+  stopLauncherSessionSubscription?.();
+  stopLauncherSessionSubscription = null;
+  lastSeenLauncherKey = null;
 }

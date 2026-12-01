@@ -54,6 +54,7 @@ import { queueBuildNote } from "./build-notes";
 import { homeSettled, saveHomeSettings, startHomeSync } from "./home-client";
 import {
   getLauncherConnection,
+  inheritLauncherSessionFromOpenTabs,
   resolveRunnerConnection,
   sanitizeRunnerTokenForPersistence,
 } from "./local-runner-handoff";
@@ -525,6 +526,9 @@ export function updateDiscussionConfig(
 
 /** Load the client store (idempotent). Returns needsPassphrase when locked. */
 export async function ensureReady(): Promise<{ needsPassphrase: boolean }> {
+  // If this is a newly opened tab, inherit the active Runner session from any
+  // already-connected same-origin tab before storage/home bootstrap runs.
+  await inheritLauncherSessionFromOpenTabs();
   // Settings and keys come from the AIBoard home once the store is ready (HM4b).
   startHomeSync();
   const result = isInitialized() ? { needsPassphrase: false } : await initStore();

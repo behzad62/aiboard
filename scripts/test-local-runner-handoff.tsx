@@ -5,6 +5,9 @@ import {
   connectManually,
   consumeConnectFragment,
   getPeerConnection,
+  inheritLauncherSessionFromOpenTabs,
+  LOCAL_RUNNER_SESSION_CHANNEL_NAME,
+  onLauncherSessionChange,
   readLauncherSessions,
   discussionNeedsLauncherReconnect,
   exchangeLocalPairCode,
@@ -17,8 +20,11 @@ import {
   resolveRunnerConnection,
   revokeLauncherSession,
   sanitizeRunnerTokenForPersistence,
+  startLauncherSessionSync,
   storeLauncherSession,
   withResolvedRunnerToken,
+  type BroadcastChannelFactory,
+  type BroadcastChannelLike,
   type FetchLike,
   type StorageLike,
 } from "../lib/client/local-runner-handoff";
@@ -463,6 +469,368 @@ for (const badHash of [
     "POST http://127.0.0.1:8788/v1/local-pair/exchange",
   ]);
   clearLauncherSession(storage);
+}
+
+// --- Same-origin multi-tab BroadcastChannel handoff (ephemeral, never persistent) ---
+{
+  // In-memory fake BroadcastChannel bus: delivers messages asynchronously to all other open endpoints on the same channel name.
+  function createFakeBroadcastBus(): {
+    factory: BroadcastChannelFactory;
+    messages: Array<{ channel: string; data: unknown }>;
+  } {
+    type Endpoint = {
+      name: string;
+      closed: boolean;
+      listeners: Set<(event: { data: unknown }) => void>;
+    };
+    const endpoints = new Set<Endpoint>();
+    const messages: Array<{ channel: string; data: unknown }> = [];
+    const factory: BroadcastChannelFactory = (name: string): BroadcastChannelLike => {
+      const endpoint: Endpoint = { name, closed: false, listeners: new Set() };
+      endpoints.add(endpoint);
+      return {
+        postMessage(data: unknown) {
+          if (endpoint.closed) return;
+          const cloned = structuredClone(data);
+          messages.push({ channel: name, data: cloned });
+          queueMicrotask(() => {
+            for (const target of Array.from(endpoints)) {
+              if (target === endpoint || target.closed || target.name !== name) continue;
+              for (const listener of Array.from(target.listeners)) {
+                listener({ data: structuredClone(cloned) });
+              }
+            }
+          });
+        },
+        addEventListener(_type, listener) {
+          endpoint.listeners.add(listener);
+        },
+        removeEventListener(_type, listener) {
+          endpoint.listeners.delete(listener);
+        },
+        close() {
+          endpoint.closed = true;
+          endpoint.listeners.clear();
+          endpoints.delete(endpoint);
+        },
+      };
+    };
+    return { factory, messages };
+  }
+
+  // 1) A newly opened unpaired tab inherits runner + accounts from an already-connected tab.
+  {
+    const bus = createFakeBroadcastBus();
+    const ACCOUNTS_TOKEN = `session_${"M".repeat(43)}`;
+    const peerChannel = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    peerChannel.addEventListener("message", (event) => {
+      const msg = event.data as { type?: string; requestId?: string };
+      if (msg?.type === "request-session" && msg.requestId) {
+        peerChannel.postMessage({
+          version: 1,
+          type: "offer-session",
+          requestId: msg.requestId,
+          senderId: "tab-connected-1",
+          lastActiveAt: 1000,
+          sessions: [
+            { port: 8787, instanceId: INSTANCE, kind: "runner", sessionToken: SESSION_TOKEN },
+            { port: 8788, instanceId: "acc_inst-1", kind: "accounts", sessionToken: ACCOUNTS_TOKEN },
+          ],
+        });
+      }
+    });
+
+    const newTabStorage = memoryStorage();
+    clearLauncherSession(newTabStorage);
+    let changeNotifications = 0;
+    const stopNotify = onLauncherSessionChange(() => { changeNotifications += 1; });
+    try {
+      const inherited = await inheritLauncherSessionFromOpenTabs({
+        storage: newTabStorage,
+        channelFactory: bus.factory,
+        senderId: "tab-new-1",
+        timeoutMs: 80,
+        settleMs: 10,
+        allowOnConnectPage: true,
+      });
+      assert.equal(inherited, true);
+      assert.equal(getLauncherConnection(newTabStorage)?.url, "http://127.0.0.1:8787");
+      assert.equal(getLauncherConnection(newTabStorage)?.token, SESSION_TOKEN);
+      assert.equal(getPeerConnection("accounts", newTabStorage)?.url, "http://127.0.0.1:8788");
+      assert.equal(getPeerConnection("accounts", newTabStorage)?.token, ACCOUNTS_TOKEN);
+      assert.equal(changeNotifications, 1, "batched cross-tab adoption fires one change event");
+    } finally {
+      stopNotify();
+      peerChannel.close();
+      clearLauncherSession(newTabStorage);
+    }
+  }
+
+  // 2) Multi-Runner tie-breaking: when two tabs are connected to different Runners, the most recently active tab wins.
+  {
+    const bus = createFakeBroadcastBus();
+    const TOKEN_A = `session_${"1".repeat(43)}`;
+    const TOKEN_B = `session_${"2".repeat(43)}`;
+    const tabA = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    const tabB = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    tabA.addEventListener("message", (event) => {
+      const msg = event.data as { type?: string; requestId?: string };
+      if (msg?.type === "request-session" && msg.requestId) {
+        tabA.postMessage({
+          version: 1,
+          type: "offer-session",
+          requestId: msg.requestId,
+          senderId: "tab-runner-a",
+          lastActiveAt: 1000,
+          sessions: [{ port: 9101, instanceId: "runner_a", kind: "runner", sessionToken: TOKEN_A }],
+        });
+      }
+    });
+    tabB.addEventListener("message", (event) => {
+      const msg = event.data as { type?: string; requestId?: string };
+      if (msg?.type === "request-session" && msg.requestId) {
+        tabB.postMessage({
+          version: 1,
+          type: "offer-session",
+          requestId: msg.requestId,
+          senderId: "tab-runner-b",
+          lastActiveAt: 5000,
+          sessions: [{ port: 9202, instanceId: "runner_b", kind: "runner", sessionToken: TOKEN_B }],
+        });
+      }
+    });
+
+    const newTabStorage = memoryStorage();
+    clearLauncherSession(newTabStorage);
+    try {
+      const inherited = await inheritLauncherSessionFromOpenTabs({
+        storage: newTabStorage,
+        channelFactory: bus.factory,
+        senderId: "tab-new-2",
+        timeoutMs: 80,
+        settleMs: 15,
+        allowOnConnectPage: true,
+      });
+      assert.equal(inherited, true);
+      assert.equal(getLauncherConnection(newTabStorage)?.url, "http://127.0.0.1:9202");
+      assert.equal(getLauncherConnection(newTabStorage)?.token, TOKEN_B);
+    } finally {
+      tabA.close();
+      tabB.close();
+      clearLauncherSession(newTabStorage);
+    }
+  }
+
+  // 3) Per-tab isolation: a tab already connected to Runner B ignores session-connected broadcasts from Runner A.
+  {
+    const bus = createFakeBroadcastBus();
+    const TOKEN_A = `session_${"3".repeat(43)}`;
+    const TOKEN_B = `session_${"4".repeat(43)}`;
+    const tabBStorage = memoryStorage();
+    clearLauncherSession(tabBStorage);
+    storeLauncherSession({ port: 9202, instanceId: "runner_b", kind: "runner", sessionToken: TOKEN_B }, tabBStorage);
+
+    const stopSync = startLauncherSessionSync({
+      storage: tabBStorage,
+      channelFactory: bus.factory,
+      senderId: "tab-b",
+      allowOnConnectPage: true,
+    });
+    const tabAChannel = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    try {
+      tabAChannel.postMessage({
+        version: 1,
+        type: "session-connected",
+        senderId: "tab-a",
+        lastActiveAt: 9999,
+        sessions: [{ port: 9101, instanceId: "runner_a", kind: "runner", sessionToken: TOKEN_A }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(getLauncherConnection(tabBStorage)?.url, "http://127.0.0.1:9202");
+      assert.equal(getLauncherConnection(tabBStorage)?.token, TOKEN_B);
+
+      // Also verify that inheritLauncherSessionFromOpenTabs is a no-op when already connected.
+      const inherited = await inheritLauncherSessionFromOpenTabs({
+        storage: tabBStorage,
+        channelFactory: bus.factory,
+        senderId: "tab-b",
+        timeoutMs: 40,
+        settleMs: 10,
+        allowOnConnectPage: true,
+      });
+      assert.equal(inherited, false);
+      assert.equal(getLauncherConnection(tabBStorage)?.token, TOKEN_B);
+    } finally {
+      stopSync();
+      tabAChannel.close();
+      clearLauncherSession(tabBStorage);
+    }
+  }
+
+  // 4) Already-open unpaired tab adopts session-connected and responder answers request-session.
+  {
+    const bus = createFakeBroadcastBus();
+    const ACCOUNTS_TOKEN = `session_${"5".repeat(43)}`;
+    const storage = memoryStorage();
+    clearLauncherSession(storage);
+    const stopSync = startLauncherSessionSync({
+      storage,
+      channelFactory: bus.factory,
+      senderId: "tab-idle",
+      getLastActiveAt: () => 4321,
+      allowOnConnectPage: true,
+    });
+    const peer = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    const receivedOffers: Array<{ requestId: string; sessions: unknown[]; lastActiveAt: number }> = [];
+    peer.addEventListener("message", (event) => {
+      const msg = event.data as { type?: string; requestId?: string; sessions?: unknown[]; lastActiveAt?: number };
+      if (msg?.type === "offer-session" && msg.requestId && Array.isArray(msg.sessions)) {
+        receivedOffers.push({ requestId: msg.requestId, sessions: msg.sessions, lastActiveAt: msg.lastActiveAt ?? 0 });
+      }
+    });
+    try {
+      peer.postMessage({
+        version: 1,
+        type: "session-connected",
+        senderId: "tab-pairer",
+        lastActiveAt: 1234,
+        sessions: [
+          { port: 8787, instanceId: INSTANCE, kind: "runner", sessionToken: SESSION_TOKEN },
+        ],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(getLauncherConnection(storage)?.token, SESSION_TOKEN);
+      assert.equal(getPeerConnection("accounts", storage), null);
+
+      // Same-Runner peer merge adds missing peer kinds without disturbing runner.
+      peer.postMessage({
+        version: 1,
+        type: "session-connected",
+        senderId: "tab-pairer",
+        lastActiveAt: 1235,
+        sessions: [
+          { port: 8787, instanceId: INSTANCE, kind: "runner", sessionToken: SESSION_TOKEN },
+          { port: 8788, instanceId: "acc_inst-2", kind: "accounts", sessionToken: ACCOUNTS_TOKEN },
+        ],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(getPeerConnection("accounts", storage)?.token, ACCOUNTS_TOKEN);
+
+      // Now this tab answers a future tab's request-session with both runner and accounts.
+      peer.postMessage({
+        version: 1,
+        type: "request-session",
+        requestId: "req_from_tab_c",
+        senderId: "tab-c",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(receivedOffers.length, 1);
+      assert.equal(receivedOffers[0]!.requestId, "req_from_tab_c");
+      assert.equal(receivedOffers[0]!.lastActiveAt, 4321);
+      assert.equal(receivedOffers[0]!.sessions.length, 2);
+    } finally {
+      stopSync();
+      peer.close();
+      clearLauncherSession(storage);
+    }
+  }
+
+  // 5) exchangeLocalPairCode broadcasts session-connected, and revokeLauncherSession broadcasts non-secret session-revoked.
+  {
+    const bus = createFakeBroadcastBus();
+    const storage = memoryStorage();
+    clearLauncherSession(storage);
+    const fetchImpl = okFetch({
+      version: 1,
+      instanceId: INSTANCE,
+      kind: "runner",
+      port: 8787,
+      sessionToken: SESSION_TOKEN,
+      peers: [],
+    });
+    await exchangeLocalPairCode({
+      code: CODE,
+      ports: [8787],
+      fetchImpl,
+      storage,
+      channelFactory: bus.factory,
+    });
+    const connectedMsg = bus.messages.find((entry) => (entry.data as { type?: string }).type === "session-connected");
+    assert.ok(connectedMsg, "exchangeLocalPairCode should broadcast session-connected");
+
+    await revokeLauncherSession({ fetchImpl, storage, channelFactory: bus.factory });
+    const revokedMsg = bus.messages.find((entry) => (entry.data as { type?: string }).type === "session-revoked");
+    assert.ok(revokedMsg, "revokeLauncherSession should broadcast session-revoked");
+    assert.ok(!JSON.stringify(revokedMsg!.data).includes(SESSION_TOKEN), "session-revoked must never include session tokens");
+
+    // Verify a sibling tab holding that exact session clears it on session-revoked, while a different Runner stays connected.
+    const siblingStorage = memoryStorage();
+    storeLauncherSession({ port: 8787, instanceId: INSTANCE, kind: "runner", sessionToken: SESSION_TOKEN }, siblingStorage);
+    const stopSibling = startLauncherSessionSync({
+      storage: siblingStorage,
+      channelFactory: bus.factory,
+      senderId: "tab-sibling",
+      allowOnConnectPage: true,
+    });
+    const sender = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    try {
+      // Unrelated Runner revocation is ignored.
+      sender.postMessage({
+        version: 1,
+        type: "session-revoked",
+        senderId: "tab-other",
+        revoked: [{ port: 9999, instanceId: "other_inst", kind: "runner" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(getLauncherConnection(siblingStorage)?.token, SESSION_TOKEN);
+
+      // Matching Runner revocation clears the sibling tab.
+      sender.postMessage({
+        version: 1,
+        type: "session-revoked",
+        senderId: "tab-other",
+        revoked: [{ port: 8787, instanceId: INSTANCE, kind: "runner" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(getLauncherConnection(siblingStorage), null);
+    } finally {
+      stopSibling();
+      sender.close();
+      clearLauncherSession(siblingStorage);
+    }
+  }
+
+  // 6) Malformed BroadcastChannel payloads are rejected and store nothing.
+  {
+    const bus = createFakeBroadcastBus();
+    const storage = memoryStorage();
+    clearLauncherSession(storage);
+    const stopSync = startLauncherSessionSync({
+      storage,
+      channelFactory: bus.factory,
+      senderId: "tab-clean",
+      allowOnConnectPage: true,
+    });
+    const attacker = bus.factory(LOCAL_RUNNER_SESSION_CHANNEL_NAME);
+    try {
+      for (const badPayload of [
+        { version: 1, type: "session-connected", senderId: "evil", sessions: [{ port: 80, instanceId: INSTANCE, kind: "runner", sessionToken: SESSION_TOKEN }] },
+        { version: 1, type: "session-connected", senderId: "evil", sessions: [{ port: 8787, instanceId: "bad inst!", kind: "runner", sessionToken: SESSION_TOKEN }] },
+        { version: 1, type: "session-connected", senderId: "evil", sessions: [{ port: 8787, instanceId: INSTANCE, kind: "unknown", sessionToken: SESSION_TOKEN }] },
+        { version: 1, type: "session-connected", senderId: "evil", sessions: [{ port: 8787, instanceId: INSTANCE, kind: "runner", sessionToken: "" }] },
+        { version: 2, type: "session-connected", senderId: "evil", sessions: [{ port: 8787, instanceId: INSTANCE, kind: "runner", sessionToken: SESSION_TOKEN }] },
+      ]) {
+        attacker.postMessage(badPayload);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(readLauncherSession(storage), null);
+      assert.equal(storage.map.size, 0);
+    } finally {
+      stopSync();
+      attacker.close();
+      clearLauncherSession(storage);
+    }
+  }
 }
 
 console.log("PASS local runner handoff");

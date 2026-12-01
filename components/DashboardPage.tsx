@@ -59,9 +59,12 @@ import {
   participatingModelRequirementMessage,
 } from "@/lib/client/api";
 import { getToolRuntimeRunner } from "@/lib/client/tool-runtime";
-import { getLauncherConnection } from "@/lib/client/local-runner-handoff";
+import {
+  getLauncherConnection,
+  onLauncherSessionChange,
+} from "@/lib/client/local-runner-handoff";
 import { discoverAndAttachRunnerBuilds } from "@/lib/client/native-build-discovery";
-import { listDiscussions } from "@/lib/client/store";
+import { listDiscussions, onHomeMirrorChange, syncRunnerStorageAdapter } from "@/lib/client/store";
 import { homeSettled } from "@/lib/client/home-client";
 import { claimPendingProjectFolder } from "@/lib/client/project-fs";
 import { ProjectAccessSetup } from "@/components/ProjectAccessSetup";
@@ -268,9 +271,38 @@ export default function DashboardPage() {
     })().catch(() => setError("Failed to load dashboard"));
   }, []);
 
+  const [launcherRevision, setLauncherRevision] = useState(0);
   const storeLoaded = Boolean(data);
   const runnerUrl = runner?.url ?? null;
   const runnerToken = runner?.token ?? null;
+
+  useEffect(() => {
+    if (!storeLoaded || locked) return;
+    const stopLauncher = onLauncherSessionChange(() => {
+      const launcher = getLauncherConnection();
+      setToolRunner(
+        launcher
+          ? { url: launcher.url, token: launcher.token, access: "ask" }
+          : getToolRuntimeRunner()
+      );
+      setLauncherRevision((rev) => rev + 1);
+      if (launcher) {
+        void syncRunnerStorageAdapter()
+          .then(() => {
+            setData(loadDashboard());
+          })
+          .catch(() => undefined);
+      }
+    });
+    const stopHome = onHomeMirrorChange(() => {
+      setData(loadDashboard());
+    });
+    return () => {
+      stopLauncher();
+      stopHome();
+    };
+  }, [storeLoaded, locked]);
+
   useEffect(() => {
     if (!storeLoaded || locked) return;
     const launcher = getLauncherConnection();
@@ -290,7 +322,7 @@ export default function DashboardPage() {
         // Non-blocking background discovery: keep existing sessions if Runner is unreachable.
       });
     return () => controller.abort();
-  }, [storeLoaded, locked, runnerUrl, runnerToken]);
+  }, [storeLoaded, locked, runnerUrl, runnerToken, launcherRevision]);
 
   useEffect(() => {
     setSelectedModels((prev) =>

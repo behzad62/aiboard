@@ -7,7 +7,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { OpenAIFileSearchSettings, ToolRuntimeSettings } from "@/lib/db/schema";
-import { getLauncherConnection } from "@/lib/client/local-runner-handoff";
+import {
+  getLauncherConnection,
+  onLauncherSessionChange,
+} from "@/lib/client/local-runner-handoff";
 import { isInitialized } from "@/lib/client/store";
 import {
   notifyToolRuntimeChanged,
@@ -37,6 +40,16 @@ export function ToolRuntimeSettingsPanel({
   }, [fileSearchEnabledSetting, vectorStoreIdsSetting]);
 
   const [launcher, setLauncher] = useState(() => getLauncherConnection());
+  useEffect(() => {
+    const sync = () => {
+      const next = getLauncherConnection();
+      setLauncher((prev) =>
+        prev?.url === next?.url && prev?.token === next?.token ? prev : next
+      );
+    };
+    sync();
+    return onLauncherSessionChange(sync);
+  }, []);
   const persistRunner = (selection: RunnerSelection | null) => {
     // Launcher session tokens are tab-scoped and must never be persisted (as in ProjectAccessSetup).
     if (selection?.source === "launcher") return;
