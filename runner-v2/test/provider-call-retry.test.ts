@@ -368,3 +368,86 @@ test("4xx model/endpoint-unavailable and long Retry-After fail fast for router f
   assert.equal(rateLimitCalls, 1, "long Retry-After must fail fast for router cooldown/failover");
   assert.equal(rateLimitSleeps, 0, "long Retry-After must not sleep inline for an hour");
 });
+
+test("Google Gemini Tier 1 per-minute TPM 429 retries inline using its message retry delay instead of triggering a 1-hour usage_limit", async () => {
+  const { readProviderSse } = await import("../src/provider-sse.js");
+  const tpmMessage =
+    "You exceeded your current quota, please check your plan and billing details.\n" +
+    "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_paid_tier_input_token_count, " +
+    "limit: 2000000, model: gemini-4-hydrogen, description: Generate content input tokens per minute limit exceeded on Tier 1.\n" +
+    "Please retry in 55.128161572s.";
+  let calls = 0;
+  const slept: number[] = [];
+  const result = await completeWithProviderRetry({
+    complete: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const stream = readProviderSse(
+          async () =>
+            new Response(
+              JSON.stringify([{ error: { code: 429, message: tpmMessage, status: "RESOURCE_EXHAUSTED" } }]),
+              { status: 429, headers: { "content-type": "application/json" } }
+            ),
+          "https://generativelanguage.googleapis.com/v1beta/models/gemini:streamGenerateContent?alt=sse",
+          { method: "POST" }
+        );
+        for await (const _chunk of stream) {
+          // unreachable
+        }
+      }
+      return "ok";
+    },
+    classify: classifyProviderFailure,
+    sleep: async (ms) => {
+      slept.push(ms);
+    },
+    random: () => 0.5,
+    now: () => 0,
+  });
+  assert.equal(result, "ok");
+  assert.equal(calls, 2);
+  assert.deepEqual(slept, [55_129]);
+
+  // A per-minute 429 with Retry-After > 60s still classifies as rate_limit (short cooldown),
+  // but fails fast out of inline retry so the router can fail over immediately.
+  const overMinute = new ProviderTransportError(
+    "You exceeded your current quota. Generate content input tokens per minute limit exceeded. Please retry in 75s.",
+    429
+  );
+  const classifiedOverMinute = classifyProviderFailure(overMinute);
+  assert.equal(classifiedOverMinute.kind, "rate_limit");
+  assert.equal(classifiedOverMinute.retryAfterMs, 75_000);
+  let overMinuteCalls = 0;
+  await assert.rejects(
+    completeWithProviderRetry({
+      complete: async () => {
+        overMinuteCalls += 1;
+        throw overMinute;
+      },
+      classify: classifyProviderFailure,
+      sleep: async () => undefined,
+    }),
+    overMinute
+  );
+  assert.equal(overMinuteCalls, 1);
+
+  // readProviderSse preserves structured error code and Retry-After header from non-OK responses.
+  const sseHeadersError = await (async () => {
+    const stream = readProviderSse(
+      async () =>
+        new Response(
+          JSON.stringify({ error: { message: "No credits left", type: "insufficient_quota" } }),
+          { status: 429, headers: { "retry-after": "120" } }
+        ),
+      "https://api.example/v1/stream",
+      { method: "POST" }
+    );
+    for await (const _chunk of stream) {
+      // unreachable
+    }
+  })().catch((caught: unknown) => caught);
+  assert.ok(sseHeadersError instanceof ProviderTransportError);
+  assert.equal(sseHeadersError.code, "insufficient_quota");
+  assert.equal(sseHeadersError.retryAfterMs, 120_000);
+  assert.equal(classifyProviderFailure(sseHeadersError).kind, "usage_limit");
+});

@@ -190,9 +190,10 @@ function contentBlockText(block: ToolContentBlock): string {
   });
 }
 
-function providerError(data: unknown): { message?: string; code?: string } {
-  if (!data || typeof data !== "object") return {};
-  const record = data as Record<string, unknown>;
+export function providerError(data: unknown): { message?: string; code?: string } {
+  const root = Array.isArray(data) ? data[0] : data;
+  if (!root || typeof root !== "object") return {};
+  const record = root as Record<string, unknown>;
   const nested = record.error;
   if (nested && typeof nested === "object") {
     const error = nested as Record<string, unknown>;
@@ -214,7 +215,7 @@ function providerError(data: unknown): { message?: string; code?: string } {
   };
 }
 
-function retryAfter(value: string | null): number | undefined {
+export function retryAfter(value: string | null): number | undefined {
   if (!value) return undefined;
   const seconds = Number(value);
   if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1_000);

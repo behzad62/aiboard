@@ -430,6 +430,47 @@ test("provider failures are classified from transport metadata before routing", 
     classifyProviderFailure({ status: 429, code: "rate_limit", message: "slow down" }).kind,
     "rate_limit"
   );
+  const geminiTpm = classifyProviderFailure({
+    status: 429,
+    message:
+      "You exceeded your current quota, please check your plan and billing details.\n" +
+      "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_paid_tier_input_token_count, " +
+      "limit: 2000000, model: gemini-4-hydrogen, description: Generate content input tokens per minute limit exceeded on Tier 1.\n" +
+      "Please retry in 55.128161572s.",
+  });
+  assert.equal(geminiTpm.kind, "rate_limit", "Tier 1 per-minute TPM 429 must not incur a 1-hour usage_limit cooldown");
+  assert.equal(geminiTpm.retryAfterMs, 55_129);
+  assert.equal(
+    classifyProviderFailure({
+      status: 429,
+      message:
+        "You exceeded your current quota, please check your plan and billing details.\n" +
+        "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, " +
+        "limit: 0, description: Generate content input tokens per minute limit exceeded.",
+    }).kind,
+    "usage_limit",
+    "limit: 0 free-tier refusal stays a usage_limit"
+  );
+  assert.equal(
+    classifyProviderFailure({
+      status: 429,
+      message:
+        "You exceeded your current quota.\n" +
+        "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, " +
+        "limit: 250, description: Generate content requests per day limit exceeded.",
+    }).kind,
+    "usage_limit",
+    "daily RPD quota stays a usage_limit"
+  );
+  assert.equal(
+    classifyProviderFailure({
+      status: 429,
+      code: "insufficient_quota",
+      message: "You exceeded your current quota for tokens per minute.",
+    }).kind,
+    "usage_limit",
+    "explicit insufficient_quota code stays a usage_limit"
+  );
   assert.equal(
     classifyProviderFailure({ status: 401, message: "expired" }).kind,
     "authentication"

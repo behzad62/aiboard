@@ -58,11 +58,26 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
   const details = normalizeError(error);
   const code = details.code?.toLowerCase() ?? "";
   const message = details.message || "Provider request failed.";
+  // Google Gemini wraps Tier 1 per-minute TPM/RPM 429s in a generic "You exceeded your current quota"
+  // boilerplate. Keep short-window per-minute/per-second 429s as rate_limit (unless the error names
+  // an explicit billing/usage-limit code, limit: 0, a daily/weekly/monthly quota, or exhausted funds).
+  const hasExplicitUsageLimitCode = /usage[_ -]?limit|insufficient[_ -]?quota/.test(code);
+  const isShortWindowRateLimit =
+    details.status === 429 &&
+    !hasExplicitUsageLimitCode &&
+    /\b(?:per[-_ ]?(?:minute|second)|(?:tokens|requests)\s+per\s+(?:minute|second)|tpm|rpm)\b/i.test(
+      message
+    ) &&
+    !/\b(?:limit\s*:\s*0|per[-_ ]?(?:day|week|month)|daily|weekly|monthly|no credits remaining|insufficient (?:credits|balance|funds)|credit balance|requires more credits|can only afford \d+)\b/i.test(
+      message
+    );
   let kind: ProviderFailureKind;
   if (details.name === "AbortError" || code === "aborted" || code === "cancelled") {
     kind = "cancelled";
   } else if (details.status === 401 || details.status === 403) {
     kind = "authentication";
+  } else if (isShortWindowRateLimit) {
+    kind = "rate_limit";
   } else if (
     /usage[_ -]?limit|insufficient[_ -]?quota|quota[_ -]?exceeded/.test(code) ||
     /usage limit(?: has been)? (?:reached|exceeded)|quota (?:has been )?(?:reached|exceeded)|(?:reached|exceeded|hit)\b[^.\n]{0,80}\b(?:usage|quota)\s+limit/i.test(
@@ -98,6 +113,10 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
   } else {
     kind = "transient";
   }
+  const messageRetryAfterMs =
+    kind === "rate_limit" && details.retryAfterMs === undefined
+      ? parseMessageRetryAfterMs(message)
+      : undefined;
   // A key's monthly spend limit does not lift within the hour-long usage-limit cooldown; every expiry
   // re-tried the empty key and suspended the review again (tunnel run).
   const monthlyLimit = kind === "usage_limit" && details.retryAfterMs === undefined &&
@@ -122,12 +141,37 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     message,
     ...(details.retryAfterMs !== undefined
       ? { retryAfterMs: details.retryAfterMs }
-      : monthlyLimit
-        ? { retryAfterMs: 24 * 60 * 60 * 1_000 }
-        : permanentModelUnavailable
-          ? { retryAfterMs: 60 * 60 * 1_000 }
-          : {}),
+      : messageRetryAfterMs !== undefined
+        ? { retryAfterMs: messageRetryAfterMs }
+        : monthlyLimit
+          ? { retryAfterMs: 24 * 60 * 60 * 1_000 }
+          : permanentModelUnavailable
+            ? { retryAfterMs: 60 * 60 * 1_000 }
+            : {}),
   };
+}
+
+const MAX_PARSED_RETRY_AFTER_MS = 24 * 60 * 60 * 1_000;
+
+function parseMessageRetryAfterMs(message: string): number | undefined {
+  const match = /\b(?:please\s+)?retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:onds?)?|m|min(?:utes?)?)\b/i.exec(
+    message
+  );
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  const unit = match[2]!.toLowerCase();
+  const multiplier =
+    unit.startsWith("ms") || unit.startsWith("millisecond")
+      ? 1
+      : unit.startsWith("m")
+        ? 60_000
+        : 1_000;
+  const ms = Math.ceil(amount * multiplier);
+  if (!Number.isSafeInteger(ms) || ms <= 0 || ms > MAX_PARSED_RETRY_AFTER_MS) {
+    return undefined;
+  }
+  return ms;
 }
 
 export class ProviderHealthRegistry {
