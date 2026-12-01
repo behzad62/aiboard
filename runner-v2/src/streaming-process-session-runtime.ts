@@ -1764,6 +1764,45 @@ export function createStreamingProcessSessionRuntime(options: StreamingRuntimeOp
         throw runnerSessionError("cleanup_blocked", "Failed-launch cleanup has not certified exact resource release.");
       return Object.freeze({ released: true as const });
     },
+    async acknowledgeOwnerRecoveryLaunch(input: { readonly launchId: string; readonly reason: string; readonly timeoutMs: number }) {
+      if (!input.launchId || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 3_600_000)
+        throw runnerSessionError("cleanup_blocked", "Exact owner-recovery launch bounds are invalid.");
+      const reason = input.reason.trim();
+      if (!reason || reason.length > 500)
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires a bounded non-empty reason.");
+      if (hostCleanupRuns.has(input.launchId) || unresolvedProviderEffects.has(input.launchId) || lateLaunchResults.has(input.launchId))
+        throw runnerSessionError("cleanup_blocked", "Host launch cleanup or late provider launch settlement is still in flight.");
+      const record = options.kernel.store.readHostLaunch(input.launchId);
+      if (!record || record.state === "released") return Object.freeze({ released: true as const });
+      if (record.state === "handed_off")
+        throw runnerSessionError("cleanup_blocked", "An adopted session requires its session cleanup owner.");
+      if (record.state !== "cleanup_blocked" || !record.leaseBinding || record.backendBinding || record.channelAcquisitionStartedAt || record.outputCheckpointCreatedAt)
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement applies only to isolated unbound blocked launches.");
+      const isolate = record.effects.find((effect) => effect.effectId === `isolate:${record.launchId}`);
+      const launch = record.effects.find((effect) => effect.effectId === `launch:${record.launchId}`);
+      if (isolate?.status !== "acknowledged" || launch?.status !== "pending")
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires an acknowledged isolation and pending launch.");
+      const existingCleanup = cleanupEffect(record);
+      if (!existingCleanup || existingCleanup.status !== "blocked" || existingCleanup.blocker?.code !== "host_outcome_unknown")
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires a host_outcome_unknown blocker.");
+      const resources = existingCleanup.resources ?? [];
+      const hostResource = resources.find((resource) => resource.resource === "host");
+      if (!hostResource || hostResource.status === "succeeded" || resources.some((resource) => resource.resource !== "host" && resource.status !== "succeeded"))
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires all non-host cleanup resources to be settled.");
+      const released = writer.transitionLaunch({
+        type: "acknowledge_owner_recovery_cleanup",
+        launchId: input.launchId,
+        ownerId: record.ownerId,
+        fencingToken: record.fencingToken,
+        expectedRevision: record.revision,
+        reason,
+        at: clock().toISOString(),
+      });
+      hostCleanupFailures.delete(input.launchId);
+      if (released.state !== "released")
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement did not settle the host launch.");
+      return Object.freeze({ released: true as const });
+    },
     async cleanupOwnedSession(input: {
       readonly gracefulShutdownMs?: number;
       readonly gracefulProtocol?: (io: StreamingHandshakeControl & { readonly signal: AbortSignal }) => Promise<void>;

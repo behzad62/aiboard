@@ -1001,8 +1001,11 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
         for (const record of stored) {
           const session = streamingKernel.store.readBySession(record.streamingSessionId);
           const sessionBlocked = session !== undefined && session.state !== "released";
-          if (record.status === "stopped" && !sessionBlocked) continue;
-          const backendBinding = session?.backendBinding;
+          const launchId = record.launchId ?? `managed-launch-${record.processId}`;
+          const launch = session ? undefined : streamingKernel.store.readHostLaunch(launchId);
+          const launchBlocked = launch !== undefined && launch.state !== "released" && launch.state !== "handed_off";
+          if (record.status === "stopped" && !sessionBlocked && !launchBlocked) continue;
+          const backendBinding = session?.backendBinding ?? launch?.backendBinding;
           const backendProcessId = backendBinding?.backendId === "runner-windows-job-v1"
             ? decodeWindowsJobOpaqueProcessId(backendBinding.opaqueIdentity)
             : undefined;
@@ -1039,6 +1042,69 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
               childAlive = pid === null ? true : isPidAliveFailClosed(pid);
               blockReason = "Backing Windows Job record is missing or unreadable; owner dead-supervisor recovery cannot verify process identity.";
             }
+          } else if (launchBlocked && launch && !launch.backendBinding) {
+            const isolateEffect = launch.effects.find((effect) => effect.effectId === `isolate:${launch.launchId}`);
+            const launchEffect = launch.effects.find((effect) => effect.effectId === `launch:${launch.launchId}`);
+            const cleanup = launch.effects.find((effect) => effect.kind === "cleanup");
+            const resources = cleanup?.resources ?? [];
+            const hostResource = resources.find((resource) => resource.resource === "host");
+            const windowsJobEligible =
+              input.platform === "windows" &&
+              input.permissionProfile === "full" &&
+              launch.leaseBinding?.providerId === "runner-unconfined-explicit-full" &&
+              typeof input.windowsJobHost.inspectUnboundSessionRecords === "function";
+            const unboundBlocked =
+              launch.state === "cleanup_blocked" &&
+              Boolean(launch.leaseBinding) &&
+              !launch.channelAcquisitionStartedAt &&
+              !launch.outputCheckpointCreatedAt &&
+              isolateEffect?.status === "acknowledged" &&
+              launchEffect?.status === "pending" &&
+              cleanup?.status === "blocked" &&
+              cleanup.blocker?.code === "host_outcome_unknown" &&
+              Boolean(hostResource && hostResource.status !== "succeeded") &&
+              resources.every((resource) => resource.resource === "host" || resource.status === "succeeded");
+            if (!windowsJobEligible) {
+              childAlive = pid === null ? true : isPidAliveFailClosed(pid);
+              blockReason = "Unbound failed-launch owner recovery requires an inspectable Windows Job host under full-access unconfined execution.";
+            } else if (unboundBlocked) {
+              try {
+                const related = await input.windowsJobHost.inspectUnboundSessionRecords!({
+                  runId: input.runId,
+                  sessionId: record.sessionId,
+                });
+                const withEvidence = related.find((item) => item.memberEvidence);
+                const liveSupervisor = related.find((item) => item.supervisorAlive);
+                const liveChild = related.find((item) => item.childAlive);
+                const pidAlive = pid !== null && isPidAliveFailClosed(pid);
+                if (withEvidence?.memberEvidence) {
+                  supportedForOwnerRecovery = false;
+                  supervisorAlive = Boolean(liveSupervisor);
+                  childAlive = Boolean(liveChild) || pidAlive;
+                  blockReason = `Windows Job held ${withEvidence.memberEvidence.count} packaged or unidentified member(s) (${withEvidence.memberEvidence.entries[0]?.detail ?? "unknown"}); automatic or owner recovery is refused.`;
+                } else {
+                  supportedForOwnerRecovery = true;
+                  supervisorPid = liveSupervisor?.supervisorPid ?? null;
+                  supervisorAlive = Boolean(liveSupervisor);
+                  childAlive = Boolean(liveChild) || pidAlive;
+                  if (liveChild && liveChild.pid > 0) pid = liveChild.pid;
+                  blockReason = supervisorAlive
+                    ? `Supervisor PID ${supervisorPid ?? "unknown"} for this session is still running on this machine.`
+                    : childAlive
+                      ? `Process PID ${pid ?? "unknown"} for this session is still running or unverified on this machine; stop it before confirming recovery.`
+                      : undefined;
+                }
+              } catch (inspectionError) {
+                supportedForOwnerRecovery = false;
+                childAlive = true;
+                blockReason = inspectionError instanceof Error
+                  ? inspectionError.message
+                  : "Windows Job record scan failed; unbound owner recovery is refused fail-closed.";
+              }
+            } else {
+              childAlive = pid === null ? true : isPidAliveFailClosed(pid);
+              blockReason = "This failed launch is not in an owner-recoverable unbound host_outcome_unknown state.";
+            }
           } else {
             childAlive = pid === null ? true : isPidAliveFailClosed(pid);
             blockReason = "This process is not backed by an inspectable Windows Job supervisor record; owner dead-supervisor recovery is unavailable.";
@@ -1049,6 +1115,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
             processId: record.processId,
             ...(backendProcessId ? { backendProcessId } : {}),
             streamingSessionId: record.streamingSessionId,
+            ...(launchBlocked && launch && !launch.backendBinding ? { launchRevision: launch.revision } : {}),
             startedAt,
             pid,
             supervisorPid,
@@ -1127,26 +1194,65 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
             await sweepEscapedProcesses(escapeMarks, escapeSweep, { sessionId: agentSessionId }, input.escapeSweepFault);
           }
         }
+        const storedByProcessId = new Map(
+          input.managedProcesses.listStoredRunRecords(input.runId).map((record) => [record.processId, record]),
+        );
         const acknowledgedProcessIds: string[] = [];
         for (const blocker of selected) {
-          if (!blocker.backendProcessId || !input.windowsJobHost.acknowledgeDeadSupervisor) {
-            throw new Error(`process_cleanup_unverified: Backing Windows Job host is unavailable for ${blocker.processId}.`);
-          }
-          await input.windowsJobHost.acknowledgeDeadSupervisor(
-            blocker.backendProcessId,
-            { runId: input.runId, sessionId: blocker.agentSessionId },
-            blocker.startedAt,
-            { reason },
-          );
-          if (blocker.streamingSessionId) {
-            const session = streamingKernel.store.readBySession(blocker.streamingSessionId);
+          const storedRecord = storedByProcessId.get(blocker.processId);
+          const launchId = storedRecord?.launchId ?? `managed-launch-${blocker.processId}`;
+          const session = blocker.streamingSessionId
+            ? streamingKernel.store.readBySession(blocker.streamingSessionId)
+            : undefined;
+          const launch = session ? undefined : streamingKernel.store.readHostLaunch(launchId);
+          if (blocker.backendProcessId) {
+            if (!input.windowsJobHost.acknowledgeDeadSupervisor) {
+              throw new Error(`process_cleanup_unverified: Backing Windows Job host is unavailable for ${blocker.processId}.`);
+            }
+            await input.windowsJobHost.acknowledgeDeadSupervisor(
+              blocker.backendProcessId,
+              { runId: input.runId, sessionId: blocker.agentSessionId },
+              blocker.startedAt,
+              { reason },
+            );
             if (session && session.state !== "released") {
               // cleanupOwnedSession throws on failure and returns { released: true } on success.
               await streamingRuntime.cleanupOwnedSession({
-                sessionId: blocker.streamingSessionId,
+                sessionId: blocker.streamingSessionId!,
+                timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
+              });
+            } else if (launch && launch.state !== "released" && launch.state !== "handed_off") {
+              await streamingRuntime.cleanupOwnedLaunch({
+                launchId,
                 timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
               });
             }
+          } else if (launch && launch.state === "cleanup_blocked" && !launch.backendBinding) {
+            if (
+              input.platform !== "windows" ||
+              input.permissionProfile !== "full" ||
+              launch.leaseBinding?.providerId !== "runner-unconfined-explicit-full" ||
+              typeof input.windowsJobHost.inspectUnboundSessionRecords !== "function"
+            ) {
+              throw new Error(`process_cleanup_unverified: Unbound failed-launch owner recovery is unavailable for ${blocker.processId}.`);
+            }
+            if (storedRecord && storedRecord.pid > 0 && isPidAliveFailClosed(storedRecord.pid)) {
+              throw new Error(`process_still_alive: Process PID ${storedRecord.pid} is still running on this machine.`);
+            }
+            const related = await input.windowsJobHost.inspectUnboundSessionRecords({
+              runId: input.runId,
+              sessionId: blocker.agentSessionId,
+            });
+            if (related.some((item) => item.memberEvidence || item.supervisorAlive || item.childAlive)) {
+              throw new Error(`process_still_alive: Session ${blocker.agentSessionId} still has a live or unverified Windows Job process.`);
+            }
+            await streamingRuntime.acknowledgeOwnerRecoveryLaunch({
+              launchId,
+              reason,
+              timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
+            });
+          } else {
+            throw new Error(`process_cleanup_unverified: Backing Windows Job host is unavailable for ${blocker.processId}.`);
           }
           acknowledgedProcessIds.push(blocker.processId);
         }

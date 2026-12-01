@@ -1460,6 +1460,9 @@ test("spare pin: a lost claim acknowledgement never runs the call twice", { time
     let failure: unknown;
     try { await launch(); } catch (error) { failure = error; }
     assert.equal((failure as { code?: unknown })?.code, "process_start_failed", "a lost acknowledgement after a landed claim must surface as a launch failure");
+    const startRecord = (failure as { startRecord?: { processId?: unknown; startedAt?: unknown } })?.startRecord;
+    assert.equal(typeof startRecord?.processId, "string", "a lost acknowledgement after a landed claim must carry its exact startRecord for cleanup binding");
+    assert.equal(typeof startRecord?.startedAt, "string", "startRecord must carry startedAt for exact identity verification");
     await sleep(6000);
     assert.equal(countRuns(counter), 1, "the landed command must have run exactly once");
     assert.equal(world.service.spareStats?.().fallbacks ?? 0, fallbacksBefore, "no fallback may follow a claim that landed");

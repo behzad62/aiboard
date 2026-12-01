@@ -494,6 +494,7 @@ export class ManagedProcessService {
     runId: string;
     sessionId: string;
     streamingSessionId: string;
+    launchId?: string;
     command: string;
     args: readonly string[];
     cwd: string;
@@ -509,6 +510,7 @@ export class ManagedProcessService {
         runId: record.runId,
         sessionId: record.sessionId,
         streamingSessionId: record.streamingSessionId,
+        ...(record.launchId ? { launchId: record.launchId } : {}),
         command: record.command,
         args: Object.freeze([...record.args]),
         cwd: record.cwd,

@@ -59,6 +59,7 @@ export function computeOwnerProcessRecoveryFingerprint(input: {
   readonly processId: string;
   readonly backendProcessId?: string;
   readonly streamingSessionId?: string;
+  readonly launchRevision?: number;
   readonly startedAt: string;
   readonly pid: number | null;
   readonly supervisorPid: number | null;
@@ -73,6 +74,7 @@ export function computeOwnerProcessRecoveryFingerprint(input: {
         processId: input.processId,
         backendProcessId: input.backendProcessId ?? null,
         streamingSessionId: input.streamingSessionId ?? null,
+        ...(input.launchRevision !== undefined ? { launchRevision: input.launchRevision } : {}),
         startedAt: input.startedAt,
         pid: input.pid,
         supervisorPid: input.supervisorPid,

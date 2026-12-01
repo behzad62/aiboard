@@ -159,6 +159,12 @@ export interface WindowsJobProcessHost {
    */
   inspectDeadSupervisorRecord?(processId: string, owner: WindowsJobOwnershipKey): Promise<WindowsJobDeadSupervisorInspection | undefined>;
   /**
+   * Read-only owner-recovery inspection for all non-released Job records matching
+   * an exact `(runId, sessionId)` owner, used when a failed streaming launch never
+   * recorded a `backendBinding`. Never mutates state.
+   */
+  inspectUnboundSessionRecords?(owner: WindowsJobOwnershipKey): Promise<readonly WindowsJobDeadSupervisorInspection[]>;
+  /**
    * Audited owner-initiated dead-supervisor recovery. Refuses fail-closed if the
    * supervisor HTTP endpoint responds or if either supervisorPid or childPid is
    * still alive on this machine. Leaves `supervisor.jsonl` untouched and records
@@ -927,7 +933,7 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
 
   /** Startup crash recovery for one previous Runner's record: a no-op unless it is an unclaimed spare (see above). */
   private recoverPreviousSpare(value: HostRecord): void {
-    if (value.spare !== true || value.spareClaimed === true) return;
+    if (value.spare !== true || value.spareClaimed === true || value.backendOwnershipReleasedAt) return;
     const processId = value.processId;
     // Snapshot the durable status BEFORE the files below are dropped: the
     // async identity proof still needs it, and the record must be gone
@@ -1311,9 +1317,10 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       return null;
     };
     let claimStatusPath: string | undefined;
+    let record: HostRecord | null = null;
+    let claimed: HostRecord;
     try {
       if (launcher.exitCode !== null || launcher.signalCode !== null || launcher.killed || !launcher.connected) return fail();
-      let record: HostRecord | null = null;
       try {
         record = this.readRecord(processId);
       } catch {
@@ -1349,13 +1356,17 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
         // call fails like a post-ack failure and keeps its claim-window record, never running twice.
         if (await this.spareClaimProvablyUnlanded(launcher, entry.token, record.supervisor.statusPath)) return fail();
         claimAcked = true;
-        throw new WindowsJobHostError("process_start_failed", "Windows Job spare claim acknowledgement was lost and the claim may have landed; the call is not run again.");
+        throw new WindowsJobStartFailedError(
+          "process_start_failed",
+          "Windows Job spare claim acknowledgement was lost and the claim may have landed; the call is not run again.",
+          { processId, startedAt: record.startedAt },
+        );
       }
       claimAcked = true;
       // The claim landed: adopt the reservation for this call. The spare mark
       // stays (spareClaimed) so a second claim of this pair is impossible.
       const now = this.clock();
-      const claimed: HostRecord = {
+      claimed = {
         ...record, command: input.command, args: [...input.args], cwd: resolve(input.workingDirectory),
         environmentKeys: Object.keys(input.environment).sort(), updatedAt: now,
         ...(input.fence ? { currentFence: { ...input.fence } } : {}),
@@ -1363,37 +1374,45 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       };
       this.records.set(processId, claimed); await this.persist(claimed);
       if (launcher.connected) launcher.disconnect(); launcher.unref(); this.launchers.delete(launcher);
-      try {
-        const live = await waitForSupervisor(claimed.supervisor, processId, this.startDeadlineMs, () => childAlive(launcher), this.startSignal(input));
-        await this.applyStatus(claimed, live);
-        throwIfStartFailed(live);
-      } catch (error) {
-        // PX-2c repair 1 (M2) + N7: the claim was acked, so the Job host holds
-        // the call and may still start its child after any status read (a
-        // slow start). The launcher is already disconnected, so the start is
-        // stopped through the supervisor's authenticated /signal under the
-        // call's fence, which records the host's exit as the stop, exactly as
-        // the normal path's abort does; only a supervisor that cannot be
-        // reached is killed. The error carries the claimed record, so the
-        // caller settles it on that proof (reconcile, verify-empty, release).
-        await this.stopClaimedStart(claimed, launcher, entry.token).catch(() => undefined);
-        if (refusalCodeOf(error) && await this.releaseRefusedStart(claimed, input)) throw error;
-        throw new WindowsJobStartFailedError(error instanceof WindowsJobHostError ? error.code : "process_start_failed",
-          `Windows Job spare claim did not settle: ${error instanceof Error ? error.message : String(error)}`,
-          { processId, startedAt: claimed.startedAt }, error);
-      }
-      this.spareCounts.claims += 1;
-      return this.snapshot(claimed);
     } catch (error) {
       if (claimAcked) {
-        // A claimed start that failed was already stopped through its supervisor (above).
         if (error instanceof WindowsJobStartFailedError) throw error;
         await abortStartingSupervisor(launcher, entry.token, this.stopDeadlineMs, claimStatusPath).catch(() => undefined);
+        const startRecord = record ? { processId, startedAt: record.startedAt } : undefined;
+        if (startRecord) {
+          throw new WindowsJobStartFailedError(
+            error instanceof WindowsJobHostError ? error.code : "process_start_failed",
+            error instanceof Error ? error.message : "Windows Job spare claim did not settle.",
+            startRecord,
+            error,
+          );
+        }
         if (error instanceof WindowsJobHostError) throw error;
         throw new WindowsJobHostError("process_start_failed", `Windows Job spare claim did not settle: ${error instanceof Error ? error.message : String(error)}`);
       }
       return fail();
     }
+    try {
+      const live = await waitForSupervisor(claimed.supervisor, processId, this.startDeadlineMs, () => childAlive(launcher), this.startSignal(input));
+      await this.applyStatus(claimed, live);
+      throwIfStartFailed(live);
+    } catch (error) {
+      // PX-2c repair 1 (M2) + N7: the claim was acked, so the Job host holds
+      // the call and may still start its child after any status read (a
+      // slow start). The launcher is already disconnected, so the start is
+      // stopped through the supervisor's authenticated /signal under the
+      // call's fence, which records the host's exit as the stop, exactly as
+      // the normal path's abort does; only a supervisor that cannot be
+      // reached is killed. The error carries the claimed record, so the
+      // caller settles it on that proof (reconcile, verify-empty, release).
+      await this.stopClaimedStart(claimed, launcher, entry.token).catch(() => undefined);
+      if (refusalCodeOf(error) && await this.releaseRefusedStart(claimed, input)) throw error;
+      throw new WindowsJobStartFailedError(error instanceof WindowsJobHostError ? error.code : "process_start_failed",
+        `Windows Job spare claim did not settle: ${error instanceof Error ? error.message : String(error)}`,
+        { processId, startedAt: claimed.startedAt }, error);
+    }
+    this.spareCounts.claims += 1;
+    return this.snapshot(claimed);
   }
 
   /**
@@ -2032,6 +2051,63 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
     this.assertStatusIdentity(current, status);
   }
 
+  private readStrictSupervisorLines(record: HostRecord): {
+    readonly lines: readonly SupervisorStatus[];
+    readonly last: SupervisorStatus;
+    readonly anyClaimed: boolean;
+    readonly childPids: readonly number[];
+    readonly memberEvidence?: WindowsJobMemberEvidence;
+  } | null {
+    let raw: string;
+    try {
+      raw = readFileSync(record.supervisor.statusPath, "utf8");
+    } catch {
+      return null;
+    }
+    const nonEmpty = raw.split(/\r?\n/).filter((line) => line.trim() !== "");
+    if (nonEmpty.length === 0) return null;
+    const lines: SupervisorStatus[] = [];
+    const childPidSet = new Set<number>();
+    let anyClaimed = false;
+    let memberEvidence: WindowsJobMemberEvidence | undefined = record.memberEvidence;
+    for (const line of nonEmpty) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        // Fail-closed: a torn or malformed line could be a claimed, childPid, or memberEvidence line.
+        return null;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const entry = parsed as Partial<SupervisorStatus>;
+      if (
+        entry.protocol !== PROTOCOL ||
+        entry.processId !== record.processId ||
+        entry.supervisorPid !== record.supervisor.supervisorPid ||
+        typeof entry.status !== "string" ||
+        !["starting", "running", "stopped", "exited_unknown"].includes(entry.status) ||
+        typeof entry.childPid !== "number" ||
+        !Number.isSafeInteger(entry.childPid) ||
+        entry.childPid < 0
+      ) {
+        return null;
+      }
+      const typed = entry as SupervisorStatus;
+      lines.push(typed);
+      if (typed.claimed === true) anyClaimed = true;
+      if (typed.childPid > 0) childPidSet.add(typed.childPid);
+      if (typed.memberEvidence) memberEvidence = typed.memberEvidence;
+    }
+    if (Number.isSafeInteger(record.pid) && record.pid > 0) childPidSet.add(record.pid);
+    return {
+      lines,
+      last: lines[lines.length - 1]!,
+      anyClaimed,
+      childPids: [...childPidSet],
+      ...(memberEvidence ? { memberEvidence } : {}),
+    };
+  }
+
   async inspectDeadSupervisorRecord(
     processId: string,
     owner: WindowsJobOwnershipKey,
@@ -2042,8 +2118,9 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
     } catch {
       return undefined;
     }
-    const durable = readSupervisorStatusQuiet(record.supervisor.statusPath);
-    if (!durable) return undefined;
+    const strict = this.readStrictSupervisorLines(record);
+    if (!strict) return undefined;
+    const durable = strict.last;
     const effectivePort = record.supervisor.port > 0
       ? record.supervisor.port
       : (durable.port > 0 ? durable.port : 0);
@@ -2063,15 +2140,12 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       }
     }
     const supervisorAlive = supervisorResponsive || this.pidAliveProbe(record.supervisor.supervisorPid);
-    const durableChildPid = durable && Number.isSafeInteger(durable.childPid) && durable.childPid > 0 ? durable.childPid : 0;
-    const effectivePid = record.pid > 0 ? record.pid : durableChildPid;
-    // Fail-closed: check both HostRecord.pid and durable supervisor.jsonl childPid;
-    // if neither recorded a child PID while durable status is missing or non-stopped, treat child as unverified/alive.
+    const effectivePid = record.pid > 0 ? record.pid : (strict.childPids.at(-1) ?? 0);
+    // Fail-closed: check every child PID observed in HostRecord or supervisor.jsonl;
+    // if no child PID was recorded while durable status is non-stopped, treat child as unverified/alive.
     const childAlive =
-      (record.pid > 0 && this.pidAliveProbe(record.pid)) ||
-      (durableChildPid > 0 && this.pidAliveProbe(durableChildPid)) ||
-      (effectivePid === 0 && (!durable || durable.status !== "stopped"));
-    const memberEvidence = record.memberEvidence ?? durable?.memberEvidence;
+      strict.childPids.some((candidate) => this.pidAliveProbe(candidate)) ||
+      (strict.childPids.length === 0 && durable.status !== "stopped");
     return Object.freeze({
       processId: record.processId,
       pid: effectivePid,
@@ -2080,8 +2154,78 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       childAlive,
       startedAt: record.startedAt,
       ...(record.backendOwnershipReleasedAt ? { backendOwnershipReleasedAt: record.backendOwnershipReleasedAt } : {}),
-      ...(memberEvidence ? { memberEvidence } : {}),
+      ...(strict.memberEvidence ? { memberEvidence: strict.memberEvidence } : {}),
     });
+  }
+
+  async inspectUnboundSessionRecords(
+    owner: WindowsJobOwnershipKey,
+  ): Promise<readonly WindowsJobDeadSupervisorInspection[]> {
+    const results: WindowsJobDeadSupervisorInspection[] = [];
+    for (const name of listRecordNames(this.stateDirectory)) {
+      const processId = name.slice(0, -".json".length);
+      let rawText: string;
+      try {
+        rawText = readFileSync(join(this.stateDirectory, name), "utf8");
+      } catch (error) {
+        // Concurrent deletion of an unrelated retired/reaped record is harmless; any other I/O error fails closed.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw new WindowsJobHostError(
+          "process_control_unavailable",
+          `Windows Job record ${name} could not be read during unbound owner recovery inspection.`,
+        );
+      }
+      let parsed: Partial<HostRecord>;
+      try {
+        parsed = JSON.parse(rawText) as Partial<HostRecord>;
+      } catch {
+        throw new WindowsJobHostError(
+          "process_control_unavailable",
+          `Windows Job record ${name} is corrupt; unbound owner recovery cannot rule out a live process.`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !isHostRecord(parsed)) {
+        throw new WindowsJobHostError(
+          "process_control_unavailable",
+          `Windows Job record ${name} failed schema validation; unbound owner recovery cannot rule out a live process.`,
+        );
+      }
+      this.assertEmbeddedProcessId(processId, parsed);
+      const record = parsed;
+      if (record.runId !== owner.runId || record.sessionId !== owner.sessionId) continue;
+      if (record.backendOwnershipReleasedAt || record.retentionRemovingAt) continue;
+      const strict = this.readStrictSupervisorLines(record);
+      if (
+        record.spare === true &&
+        record.spareClaimed !== true &&
+        record.spareClaimInFlight !== true &&
+        !record.memberEvidence &&
+        strict !== null &&
+        !strict.anyClaimed &&
+        strict.childPids.length === 0 &&
+        !strict.memberEvidence &&
+        !this.pidAliveProbe(record.supervisor.supervisorPid)
+      ) {
+        continue;
+      }
+      const inspected = strict ? await this.inspectDeadSupervisorRecord(processId, owner) : undefined;
+      if (inspected) {
+        results.push(inspected);
+      } else {
+        // Fail-closed: a matching non-released Job record whose durable supervisor status is
+        // missing, torn, unreadable, or mismatched cannot be proven dead.
+        results.push(Object.freeze({
+          processId: record.processId,
+          pid: record.pid,
+          supervisorPid: record.supervisor.supervisorPid,
+          supervisorAlive: this.pidAliveProbe(record.supervisor.supervisorPid),
+          childAlive: true,
+          startedAt: record.startedAt,
+          ...(record.memberEvidence ? { memberEvidence: record.memberEvidence } : {}),
+        }));
+      }
+    }
+    return Object.freeze(results);
   }
 
   async acknowledgeDeadSupervisor(

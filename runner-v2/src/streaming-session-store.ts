@@ -350,6 +350,7 @@ export interface HostLaunchEffect {
   readonly originFencingToken?: number;
   readonly takeovers?: readonly Readonly<{ fromOwnerId: string; fromFencingToken: number; toOwnerId: string; toFencingToken: number; at: string }>[];
   readonly resources?: readonly HostCleanupResourceFact[];
+  readonly ownerRecovery?: Readonly<{ acknowledgedAt: string; reason: string }>;
 }
 export interface HostLaunchRecord {
   readonly recordKind: typeof HOST_LAUNCH_RECORD_KIND;
@@ -2345,6 +2346,7 @@ function assertHostLaunchLifecycle(record: Readonly<HostLaunchRecord>): void {
   ]);
   if (record.history[0]?.state !== "prepared") throw new StreamingSessionStoreError("invalid_state", "Host launch history must begin prepared.");
   const pendingTakeovers = [...(record.effects.find((effect) => effect.kind === "cleanup")?.takeovers ?? [])];
+  const cleanupForHistory = record.effects.find((effect) => effect.kind === "cleanup");
   const markerRepeatIndexes: number[] = [];
   // History entries a takeover produced: a late binding's reopening of blocked cleanup is never one of them.
   const takeoverIndexes = new Set<number>();
@@ -2359,8 +2361,15 @@ function assertHostLaunchLifecycle(record: Readonly<HostLaunchRecord>): void {
       (entry.at === record.channelAcquisitionStartedAt || entry.at === record.outputCheckpointCreatedAt)) ||
       (!takeover && prior.state === "cleanup_pending" && entry.state === "cleanup_pending" &&
         entry.at === record.outputCheckpointCreatedAt);
+    const ownerRecoveryRelease = Boolean(
+      cleanupForHistory?.ownerRecovery &&
+      prior.state === "cleanup_blocked" &&
+      entry.state === "released" &&
+      index === record.history.length - 1 &&
+      entry.at === cleanupForHistory.ownerRecovery.acknowledgedAt,
+    );
     if (markerRepeat) markerRepeatIndexes.push(index);
-    if ((!takeover && !markerRepeat && !(allowed.get(prior.state) ?? []).includes(entry.state)) || Date.parse(entry.at) < Date.parse(prior.at)) throw new StreamingSessionStoreError("invalid_state", "Host launch history transition is impossible.");
+    if ((!takeover && !markerRepeat && !ownerRecoveryRelease && !(allowed.get(prior.state) ?? []).includes(entry.state)) || Date.parse(entry.at) < Date.parse(prior.at)) throw new StreamingSessionStoreError("invalid_state", "Host launch history transition is impossible.");
     if (takeover) { takeoverIndexes.add(index); pendingTakeovers.shift(); }
   }
   if (pendingTakeovers.length) throw new StreamingSessionStoreError("invalid_effect", "Host cleanup takeover history is incomplete or out of order.");
@@ -2400,6 +2409,21 @@ function assertHostLaunchLifecycle(record: Readonly<HostLaunchRecord>): void {
   if (cleanup && record.state === "cleanup_pending" && cleanup.status !== "pending") throw new StreamingSessionStoreError("invalid_effect", "Cleanup pending state/effect mismatch.");
   if (cleanup && record.state === "cleanup_blocked" && cleanup.status !== "blocked") throw new StreamingSessionStoreError("invalid_effect", "Cleanup blocked state/effect mismatch.");
   if (cleanup && record.state === "released" && cleanup.status !== "acknowledged") throw new StreamingSessionStoreError("invalid_effect", "Released cleanup state/effect mismatch.");
+  if (cleanup?.ownerRecovery) {
+    if (
+      record.state !== "released" ||
+      cleanup.status !== "acknowledged" ||
+      cleanup.ownerRecovery.acknowledgedAt !== cleanup.acknowledgedAt ||
+      !record.leaseBinding ||
+      record.backendBinding ||
+      record.channelAcquisitionStartedAt ||
+      record.outputCheckpointCreatedAt ||
+      isolate.status !== "acknowledged" ||
+      launch?.status !== "pending"
+    ) {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery cleanup audit metadata violates unbound launch release invariants.");
+    }
+  }
   if (cleanup && !sameCleanupDefinitions(cleanup.resources ?? [], derivedHostCleanupDefinitions(record))) throw new StreamingSessionStoreError("invalid_effect", "Cleanup resource facts do not equal the kernel-derived obligation set.");
   if (cleanup?.resources?.some((resource) => resource.status === "pending") && record.state !== "cleanup_pending") throw new StreamingSessionStoreError("invalid_effect", "Pending cleanup resources require pending cleanup ownership.");
   if (record.state === "cleanup_blocked" && cleanup?.resources?.every((resource) => resource.status === "succeeded")) throw new StreamingSessionStoreError("invalid_effect", "Blocked cleanup must retain an unresolved resource.");
@@ -3028,14 +3052,14 @@ function assertHostOutputCheckpointLink(record: Readonly<HostLaunchRecord>, chec
 
 function applyHostLaunchCommand(current: Readonly<HostLaunchRecord>, input: Record<string, unknown>): Readonly<HostLaunchRecord> {
   assertNoForbiddenDurableValues(input);
-  const extraKeys: Record<string, readonly string[]> = { bind_isolation: ["lease"], bind_cleanup_isolation: ["lease", "resources"], begin_launch: [], bind_backend: ["backendBinding"], bind_cleanup_backend: ["backendBinding"], begin_channel: [], verify_handshake: ["handshakeDigest"], begin_cleanup: ["resources"], settle_cleanup_blocked: ["blocker", "results"], settle_cleanup_cleaned: ["results"], takeover_cleanup: ["newOwnerId", "newFencingToken", "ownerExpiresAt"] };
+  const extraKeys: Record<string, readonly string[]> = { bind_isolation: ["lease"], bind_cleanup_isolation: ["lease", "resources"], begin_launch: [], bind_backend: ["backendBinding"], bind_cleanup_backend: ["backendBinding"], begin_channel: [], verify_handshake: ["handshakeDigest"], begin_cleanup: ["resources"], settle_cleanup_blocked: ["blocker", "results"], settle_cleanup_cleaned: ["results"], acknowledge_owner_recovery_cleanup: ["reason"], takeover_cleanup: ["newOwnerId", "newFencingToken", "ownerExpiresAt"] };
   assertExactKeys(input, new Set(["type", "launchId", "ownerId", "fencingToken", "expectedRevision", "at", ...(extraKeys[String(input.type)] ?? [])]), "host launch command");
   const ownerId = requiredText(input.ownerId, "ownerId");
   const fence = requiredPositiveInteger(input.fencingToken, "fencingToken");
   const expectedRevision = requiredNonNegativeInteger(input.expectedRevision, "expectedRevision");
   if (ownerId !== current.ownerId || fence !== current.fencingToken) throw new StreamingSessionStoreError("stale_fence", "Host launch owner/fence is stale.");
   const at = requiredTimestamp(input.at, "at");
-  if (input.type !== "takeover_cleanup" && Date.parse(at) >= Date.parse(current.ownerExpiresAt)) throw new StreamingSessionStoreError("lease_expired", "Host launch owner lease is expired.");
+  if (input.type !== "takeover_cleanup" && input.type !== "acknowledge_owner_recovery_cleanup" && Date.parse(at) >= Date.parse(current.ownerExpiresAt)) throw new StreamingSessionStoreError("lease_expired", "Host launch owner lease is expired.");
   let state: HostLaunchState;
   const additions: {
     leaseBinding?: HostLaunchRecord["leaseBinding"];
@@ -3132,6 +3156,47 @@ function applyHostLaunchCommand(current: Readonly<HostLaunchRecord>, input: Reco
     const resources = settleCleanupResources(effect.resources ?? [], input.results);
     if (resources.some((resource) => resource.status !== "succeeded")) throw new StreamingSessionStoreError("invalid_effect", "Cleanup cannot release with unresolved resources.");
     effects[index] = { ...effect, status: "acknowledged", acknowledgedAt: at, resources };
+  } else if (input.type === "acknowledge_owner_recovery_cleanup") {
+    if (current.state !== "cleanup_blocked") throw new StreamingSessionStoreError("invalid_state", "Owner recovery cleanup requires a blocked host launch.");
+    if (!current.leaseBinding || current.backendBinding || current.channelAcquisitionStartedAt || current.outputCheckpointCreatedAt) {
+      throw new StreamingSessionStoreError("invalid_state", "Owner recovery host launch cleanup applies only to isolated unbound failed launches.");
+    }
+    const isolateEffect = effects.find((effect) => effect.effectId === `isolate:${current.launchId}`);
+    const launchEffect = effects.find((effect) => effect.effectId === `launch:${current.launchId}`);
+    if (isolateEffect?.status !== "acknowledged" || launchEffect?.status !== "pending") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires an acknowledged isolation and pending launch.");
+    }
+    const reason = requiredText(input.reason, "reason").trim();
+    if (!reason || reason.length > 500) throw new StreamingSessionStoreError("invalid_effect", "Owner recovery reason is invalid.");
+    state = "released"; additions.ownerId = "none"; additions.cleanupOwner = "none";
+    const index = effects.findIndex((effect) => effect.kind === "cleanup" && effect.status === "blocked" && effect.ownerId === ownerId && effect.fencingToken === fence);
+    if (index < 0) throw new StreamingSessionStoreError("invalid_effect", "Exact blocked cleanup effect is missing.");
+    const effect = effects[index]!;
+    if (effect.blocker?.code !== "host_outcome_unknown") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires a host_outcome_unknown blocker.");
+    }
+    const existingResources = effect.resources ?? [];
+    const hostResource = existingResources.find((resource) => resource.resource === "host");
+    if (!hostResource || hostResource.status === "succeeded") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires an unresolved host resource.");
+    }
+    if (existingResources.some((resource) => resource.resource !== "host" && resource.status !== "succeeded")) {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires all non-host cleanup resources to be settled.");
+    }
+    const resources = existingResources.map((resource) =>
+      resource.resource === "host"
+        ? Object.freeze({ resource: resource.resource, identity: resource.identity, status: "succeeded" as const, ownerId, fencingToken: fence, attempts: resource.attempts })
+        : resource,
+    );
+    effects[index] = {
+      ...effect,
+      status: "acknowledged",
+      acknowledgedAt: at,
+      blocker: undefined,
+      blockedAt: undefined,
+      resources,
+      ownerRecovery: Object.freeze({ acknowledgedAt: at, reason }),
+    };
   } else if (input.type === "takeover_cleanup") {
     if (current.state === "handed_off" || current.state === "released") throw new StreamingSessionStoreError("invalid_state", "Inert host ownership cannot be taken over.");
     if (Date.parse(at) < Date.parse(current.ownerExpiresAt)) throw new StreamingSessionStoreError("lease_not_expired", "Host cleanup owner has not expired.");
@@ -3202,7 +3267,7 @@ function acknowledgeHostEffect(effects: HostLaunchEffect[], effectId: string, at
 }
 
 function parseHostLaunchEffect(value: unknown): HostLaunchEffect {
-  assertExactKeys(value, new Set(["effectId", "kind", "status", "ownerId", "fencingToken", "createdAt", "acknowledgedAt", "blockedAt", "blocker", "originOwnerId", "originFencingToken", "takeovers", "resources"]), "host launch effect");
+  assertExactKeys(value, new Set(["effectId", "kind", "status", "ownerId", "fencingToken", "createdAt", "acknowledgedAt", "blockedAt", "blocker", "originOwnerId", "originFencingToken", "takeovers", "resources", "ownerRecovery"]), "host launch effect");
   const entry = value as Record<string, unknown>;
   for (const key of ["effectId", "ownerId"] as const) requiredText(entry[key], key);
   if (!["isolate", "launch", "handoff", "cleanup"].includes(entry.kind as string) || !["pending", "acknowledged", "blocked"].includes(entry.status as string)) throw new StreamingSessionStoreError("invalid_effect", "Host launch effect is invalid.");
@@ -3210,6 +3275,17 @@ function parseHostLaunchEffect(value: unknown): HostLaunchEffect {
   if (entry.acknowledgedAt !== undefined) requiredTimestamp(entry.acknowledgedAt, "acknowledgedAt");
   if (entry.blockedAt !== undefined) requiredTimestamp(entry.blockedAt, "blockedAt");
   if (entry.blocker !== undefined) parseHostCleanupFailure(entry.blocker);
+  if (entry.ownerRecovery !== undefined) {
+    if (entry.kind !== "cleanup" || entry.status !== "acknowledged") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery audit metadata requires an acknowledged cleanup effect.");
+    }
+    if (!isObjectRecord(entry.ownerRecovery)) throw new StreamingSessionStoreError("invalid_effect", "Owner recovery audit metadata must be an object.");
+    assertExactKeys(entry.ownerRecovery, new Set(["acknowledgedAt", "reason"]), "host launch owner recovery");
+    const acknowledgedAt = requiredTimestamp(entry.ownerRecovery.acknowledgedAt, "ownerRecovery.acknowledgedAt");
+    const reason = requiredText(entry.ownerRecovery.reason, "ownerRecovery.reason").trim();
+    if (!reason || reason.length > 500) throw new StreamingSessionStoreError("invalid_effect", "Owner recovery reason is invalid.");
+    parsed = { ...parsed, ownerRecovery: Object.freeze({ acknowledgedAt, reason }) };
+  }
   if (entry.kind === "cleanup") {
     let priorOwner = requiredText(entry.originOwnerId, "originOwnerId"); let priorFence = requiredPositiveInteger(entry.originFencingToken, "originFencingToken");
     if (!Array.isArray(entry.takeovers) || entry.takeovers.length > 32) throw new StreamingSessionStoreError("invalid_effect", "Cleanup takeover provenance is invalid.");
