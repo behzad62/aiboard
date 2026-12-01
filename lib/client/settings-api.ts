@@ -594,6 +594,9 @@ export interface ChatGPTAccountStatus {
   email?: string | null;
   accountId?: string | null;
   accounts: Array<{ clientId: string; email?: string | null; active: boolean }>;
+  loginPending?: boolean;
+  lastCallbackError?: string | null;
+  updatedAt?: string | null;
 }
 
 export async function fetchChatGPTAccountStatus(baseURL: string, runnerToken: string, signal?: AbortSignal): Promise<ChatGPTAccountStatus> {
@@ -604,6 +607,32 @@ export async function fetchChatGPTAccountStatus(baseURL: string, runnerToken: st
   if (!response.ok) throw new Error(payload.error ?? `Account runner status failed (${response.status})`);
   if (!(payload.runnerVersion >= 25)) {
     throw new Error("This account runner is too old for ChatGPT public API sign-in. Download and restart account runner v25 or newer, then Continue with ChatGPT again.");
+  }
+  return payload as ChatGPTAccountStatus;
+}
+
+export async function switchChatGPTAccount(
+  baseURL: string,
+  runnerToken: string,
+  clientId: string,
+): Promise<ChatGPTAccountStatus> {
+  const response = await fetch(`${baseURL.replace(/\/$/, "")}/providers/chatgpt/switch`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-runner-token": runnerToken,
+    },
+    body: JSON.stringify({ clientId }),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Partial<ChatGPTAccountStatus> & {
+    error?: string;
+    requiresSignIn?: boolean;
+  };
+  if (response.status === 404 && payload.error === "Not found") {
+    throw new Error("This account runner does not support direct account switching yet. Restart `aiboard` to update it, or click Continue with ChatGPT.");
+  }
+  if (!response.ok) {
+    throw new Error(payload.error ?? `Could not switch ChatGPT account (${response.status})`);
   }
   return payload as ChatGPTAccountStatus;
 }
