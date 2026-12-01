@@ -1243,12 +1243,13 @@ function trailingUnproductiveTurns(
 
 function hasCurrentProgressReminder(
   messages: readonly AgentMessage[],
-  registry: AgentToolRuntime
+  registry: AgentToolRuntime,
+  prefix = "progress-reminder:"
 ): boolean {
   const results = toolResults(messages);
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message.id.startsWith("progress-reminder:")) return true;
+    if (message.id.startsWith(prefix)) return true;
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     const calls = message.content.filter(
       (block): block is ToolCallBlock => block.type === "tool_call"
@@ -1314,6 +1315,8 @@ async function remindTurnBudget(
 
 const TURN_BUDGET_MIN_TURNS = 8;
 
+const FINAL_READ_ONLY_STALL_WARNING_TURNS = 3;
+
 async function enforceReadOnlyStall(
   options: RunAgentLoopOptions,
   messages: AgentMessage[],
@@ -1327,6 +1330,15 @@ async function enforceReadOnlyStall(
   );
   if (!limits) return null;
   const streak = trailingUnproductiveTurns(messages, options.registry);
+  if (streak >= limits.suspendTurns) {
+    return suspended(
+      "read_only_stall",
+      turns,
+      messages,
+      `${streak} consecutive model turns made no successful progress-producing tool call.`
+    );
+  }
+  const remaining = limits.suspendTurns - streak;
   if (streak >= limits.warnTurns && !hasCurrentProgressReminder(messages, options.registry)) {
     messages.push({
       id: `progress-reminder:${turns}`,
@@ -1334,7 +1346,8 @@ async function enforceReadOnlyStall(
       content: [
         "MECHANICAL_PROGRESS_REMINDER",
         `The last ${streak} model turns made no successful progress-producing tool call (read-only shell commands like sed/grep/cat/git log count as inspection, not progress).`,
-        "Avoid repeating inspection that is already represented in durable history.",
+        `This session will be forcibly suspended as read_only_stall after ${remaining} more read-only turn${remaining === 1 ? "" : "s"} (at ${limits.suspendTurns} consecutive turns).`,
+        "Avoid repeating inspection that is already represented in durable history, and batch parallel fs.read calls instead of spending one turn per shell command.",
         options.coordination === "solo"
           ? "Use the available tools to complete the requested task, correct failed calls using their returned errors, or submit if ready. You are the only model in this task."
           : "Make a scoped change, run task-relevant verification, submit if ready, or ask the Architect if the intended resolution is unclear.",
@@ -1343,14 +1356,25 @@ async function enforceReadOnlyStall(
     });
     const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
     if (checkpointError) return checkpointError;
-  }
-  if (streak >= limits.suspendTurns) {
-    return suspended(
-      "read_only_stall",
-      turns,
-      messages,
-      `${streak} consecutive model turns made no successful progress-producing tool call.`
-    );
+  } else if (
+    streak > limits.warnTurns &&
+    remaining <= FINAL_READ_ONLY_STALL_WARNING_TURNS &&
+    !hasCurrentProgressReminder(messages, options.registry, "progress-reminder:final:")
+  ) {
+    messages.push({
+      id: `progress-reminder:final:${turns}`,
+      role: "user",
+      content: [
+        "MECHANICAL_PROGRESS_REMINDER (FINAL WARNING)",
+        `Only ${remaining} read-only turn${remaining === 1 ? "" : "s"} remain before this session is forcibly suspended as read_only_stall (at ${limits.suspendTurns} consecutive turns).`,
+        options.coordination === "solo"
+          ? "Stop read-only exploration now: apply a scoped edit, run a verification command, or submit immediately. You are the only model in this task."
+          : "Stop read-only exploration now: apply a scoped edit (fs.patch/fs.write), run a non-read-only build/test command, submit if ready, or ask the Architect immediately.",
+        "This reminder does not decide whether the task is complete.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
   }
   return null;
 }

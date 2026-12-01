@@ -2024,3 +2024,52 @@ test("architectExecutionCompactionEpoch advances across settled reviews, accepte
   assert.equal(epoch.total, 5);
   assert.equal(epoch.markerId, "phase-compaction:execution:r1:a1:b2:g1");
 });
+
+test("read_only_stall warning states exact suspension cutoff and emits one final warning with 3 turns left", async () => {
+  const registry = new ToolRegistry();
+  registry.register(textTool("read_file", "content"));
+  registry.register(mutationTool());
+  registry.register(submitTool());
+  const model = new ScriptedModel(
+    Array.from({ length: 10 }, (_, index) => ({
+      blocks: [{
+        type: "tool_call" as const,
+        callId: `cutoff_read_${index}`,
+        name: "read_file",
+        arguments: { offset: index },
+      }],
+      stopReason: "tool_calls" as const,
+    })),
+  );
+  const result = await runAgentLoop({
+    model,
+    registry,
+    context: context(),
+    initialMessages,
+    readOnlyStall: { warnTurns: 4, suspendTurns: 10 },
+  });
+  assert.equal(result.status, "suspended");
+  assert.equal(result.reason, "read_only_stall");
+  assert.equal(model.requests.length, 10);
+
+  // Initial warning after turn 4 states exact remaining turns (6) and cutoff (10).
+  const initial = model.requests[4]!.messages.find((m) => m.id === "progress-reminder:4");
+  assert.ok(initial, "expected initial progress reminder after warnTurns=4");
+  assert.match(String(initial.content), /after 6 more read-only turns \(at 10 consecutive turns\)/);
+
+  // Final warning appears once after turn 7 (3 remaining) and does not repeat on turns 8-9.
+  assert.equal(
+    model.requests[6]!.messages.some((m) => m.id.startsWith("progress-reminder:final:")),
+    false,
+    "final warning should not fire with 4 turns remaining"
+  );
+  const finalWarn = model.requests[7]!.messages.find((m) => m.id === "progress-reminder:final:7");
+  assert.ok(finalWarn, "expected final warning with 3 turns remaining");
+  assert.match(String(finalWarn.content), /FINAL WARNING/);
+  assert.match(String(finalWarn.content), /Only 3 read-only turns remain/);
+  assert.equal(
+    model.requests[9]!.messages.filter((m) => m.id.startsWith("progress-reminder:final:")).length,
+    1,
+    "final warning fires once per streak"
+  );
+});
