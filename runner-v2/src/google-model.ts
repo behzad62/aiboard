@@ -88,9 +88,11 @@ export class GoogleModel implements AgentModel {
           }
         : {}),
       ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-      contents: withVisualMedia(request.messages
-        .filter((message) => message.role !== "system")
-        .map((message) => toGoogleContent(message, toolNames, request.toolVisuals)), request.attachments, "gemini"),
+      contents: withVisualMedia(
+        toGoogleContents(request.messages, toolNames, request.toolVisuals),
+        request.attachments,
+        "gemini",
+      ),
       ...(request.tools.length > 0
         ? { tools: [{ functionDeclarations: request.tools.map((tool) => toGoogleTool(tool, toolNames)) }] }
         : {}),
@@ -163,11 +165,43 @@ function messageText(message: AgentMessage): string {
     .join("\n");
 }
 
+interface GoogleContent extends Record<string, unknown> {
+  role: "user" | "model";
+  parts: unknown[];
+}
+
+function toGoogleContents(
+  messages: readonly AgentMessage[],
+  toolNames: ToolNameCodec,
+  toolVisuals?: AgentModelRequest["toolVisuals"],
+): GoogleContent[] {
+  const contents: GoogleContent[] = [];
+  for (const message of messages) {
+    if (message.role === "system") continue;
+    const entry = toGoogleContent(message, toolNames, toolVisuals);
+    if (entry.parts.length === 0) continue;
+    const previous = contents.at(-1);
+    // Gemini requires strict role alternation (user <-> model) and requires all parallel
+    // functionResponse parts answering a model functionCall turn to live in a single user turn.
+    if (previous && previous.role === entry.role) {
+      previous.parts.push(...entry.parts);
+    } else {
+      contents.push(entry);
+    }
+  }
+  // Gemini rejects a functionCall turn that does not immediately follow a user or functionResponse
+  // turn; if history begins with a model turn, anchor it with a leading user turn.
+  if (contents[0]?.role === "model") {
+    contents.unshift({ role: "user", parts: [{ text: "Continue." }] });
+  }
+  return contents;
+}
+
 function toGoogleContent(
   message: AgentMessage,
   toolNames: ToolNameCodec,
   toolVisuals?: AgentModelRequest["toolVisuals"],
-): Record<string, unknown> {
+): GoogleContent {
   if (message.role === "tool") {
     const result = message.content as ToolResult;
     return {
