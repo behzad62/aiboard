@@ -1134,6 +1134,16 @@ export async function validateProvider(input: {
     return { valid: false, usedImage: false, error: error instanceof Error ? error.message : String(error), modelId };
   }
   const capabilities = resolveModelCapabilities(formatModelId(input.providerId, modelId));
+  const allowImage = capabilities?.image !== false;
+  // Pass resolved/probe capabilities explicitly so models outside the static catalog (e.g.
+  // discovered Anthropic/Google models) actually include the test image block instead of falling
+  // back to static DEFAULT_CAPABILITIES ({ image: false }) and having the image silently dropped.
+  const probeCapabilities = capabilities ?? {
+    image: allowImage,
+    document: false,
+    audio: false,
+    video: false,
+  };
   const result = await runModelTest(
     (prompt, attachments, signal) =>
       provider.streamChat({
@@ -1144,11 +1154,12 @@ export async function validateProvider(input: {
           { role: "user", content: prompt },
         ],
         attachments,
+        capabilities: probeCapabilities,
         maxTokens: TEST_MAX_TOKENS,
         temperature: 0.2,
         signal,
       }),
-    { allowImage: capabilities?.image !== false, timeoutMs: options?.timeoutMs }
+    { allowImage, timeoutMs: options?.timeoutMs }
   );
 
   if (saved) {
