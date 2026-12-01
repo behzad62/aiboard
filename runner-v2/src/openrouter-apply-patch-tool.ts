@@ -183,8 +183,10 @@ async function executeApplyPatch(
       }
       const diff = input.operation.diff;
       try {
+        let previousText: string | undefined;
         const patched = fencedPatch(context, target, undefined, (originalBytes) => {
           const currentText = originalBytes.toString("utf8");
+          previousText = currentText;
           let nextText: string;
           try {
             nextText = applyUpdateDiff(currentText, diff);
@@ -196,7 +198,7 @@ async function executeApplyPatch(
           }
           return Buffer.from(nextText);
         });
-        return success(`Updated ${displayPath}`, submissionSecretNotice(displayPath, patched.toString("utf8")));
+        return success(`Updated ${displayPath}`, submissionSecretNotice(displayPath, patched.toString("utf8"), previousText));
       } catch (error) {
         const refusal = filesystemMutationFailure(error, workspace);
         if (refusal) return refusal;

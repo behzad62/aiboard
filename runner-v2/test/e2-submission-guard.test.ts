@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { assertSubmissionHasNoSecrets, inspectSubmissionScope } from "../src/submission-guard.js";
+import { assertSubmissionHasNoSecrets, inspectSubmissionScope, submissionSecretNotice } from "../src/submission-guard.js";
 import { inspectSubmissionTree } from "../src/submission-guard-git.js";
 import { WorkspaceManager } from "../src/workspace-manager.js";
 import { runGit } from "./support/git-fixture.js";
@@ -208,4 +208,46 @@ test("E2 real Git guarded commit refuses unsettled operations and parent replace
     }), /escaped its baseline|parent changed/);
     await runGit({ cwd: workspace.path, args: ["update-ref", workspace.branch, baseline, foreign] });
   } finally { await manager?.cleanup(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("submissionSecretNotice scans only newly added or modified lines when updating an existing file", () => {
+  const existing = [
+    'const preExisting = { secret: "stub-key-holder-0001" };',
+    "export const ok = 1;",
+    "",
+  ].join("\r\n");
+  const cleanEdit = [
+    'const preExisting = { secret: "stub-key-holder-0001" };',
+    "export const ok = 2;",
+    "",
+  ].join("\n");
+  assert.equal(
+    submissionSecretNotice("runner-v2/test/home-cli.test.ts", cleanEdit, existing),
+    undefined,
+    "untouched pre-existing lines must not emit false submit_task refusal notices",
+  );
+  const duplicatedSecretEdit = [
+    'const preExisting = { secret: "stub-key-holder-0001" };',
+    'const preExisting = { secret: "stub-key-holder-0001" };',
+    "export const ok = 2;",
+  ].join("\n");
+  assert.match(
+    submissionSecretNotice("runner-v2/test/home-cli.test.ts", duplicatedSecretEdit, existing) ?? "",
+    /value assigned to secret/,
+    "duplicating a secret-like line still triggers the immediate notice",
+  );
+  const addedSecretEdit = [
+    'const preExisting = { secret: "stub-key-holder-0001" };',
+    `const fresh = { apiKey: "sk-proj-${"Ab3x".repeat(8)}" };`,
+  ].join("\n");
+  assert.match(
+    submissionSecretNotice("runner-v2/test/home-cli.test.ts", addedSecretEdit, existing) ?? "",
+    /secret or key material detected \[REDACTED\]/,
+    "newly added secret lines still trigger the immediate notice",
+  );
+  assert.match(
+    submissionSecretNotice(".env", "API_KEY=123\n") ?? "",
+    /cannot be submitted/,
+    "creating a secret filename still triggers the immediate notice",
+  );
 });

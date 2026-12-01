@@ -560,13 +560,17 @@ export function createFilesystemTools(
           if (hasPolicyPaths(options.protectedPaths) && await matchesCanonicalPolicyTarget(context, path, options.protectedPaths)) {
             return protectedPathError(context, path);
           }
-          const bytes = fencedWrite(context, path, (original) => preserveUtf8Bom(original, Buffer.from(keepLineEndings(original, input.content as string))),
+          let previousText: string | undefined;
+          const bytes = fencedWrite(context, path, (original) => {
+            if (original !== undefined) previousText = original.toString("utf8");
+            return preserveUtf8Bom(original, Buffer.from(keepLineEndings(original, input.content as string)));
+          },
             // Missing parents are created by default (the same fenced creation as the explicit flag):
             // the opt-in only made workers regenerate and resend whole files (tunnel run).
             expectedRevision(input, context, path), input.createDirectories !== false);
           if (guard) { const recheck = await guardDeny(context, path, "write"); if (recheck) return recheck; }
           rememberRevision(context, path, sha256(bytes));
-          return await successRevision(context, path, bytes, options.diagnostics);
+          return await successRevision(context, path, bytes, options.diagnostics, undefined, previousText);
         }),
     },
     {
@@ -590,8 +594,10 @@ export function createFilesystemTools(
             return protectedPathError(context, path);
           }
           let noOpEdits: number[] = [];
+          let previousText: string | undefined;
           const next = fencedPatch(context, path, expectedRevision(input, context, path), (bytes) => {
             const original = decodeText(bytes);
+            previousText = original;
             if (isObject(input._insert)) {
               return preserveUtf8Bom(bytes, Buffer.from(insertAfterLine(original, input._insert.afterLine as number, input._insert.text as string)));
             }
@@ -633,7 +639,7 @@ export function createFilesystemTools(
           rememberRevision(context, path, sha256(next));
           return await successRevision(context, path, next, options.diagnostics, noOpEdits.length > 0
             ? `Edit ${noOpEdits.join(", ")} changed nothing: its replace is identical to its search.`
-            : undefined);
+            : undefined, previousText);
         }),
     },
     {
@@ -1334,10 +1340,11 @@ async function successRevision(
   bytes: Buffer,
   diagnostics?: Pick<LanguageIntelligenceProvider, "diagnostics">,
   notice?: string,
+  previousText?: string,
 ): Promise<ToolExecutionOutput> {
   // Only Build's own agents submit their work. A remote or local MCP client has no submit_task to warn about.
   const external = context.actor?.role === "remote" || context.actor?.role === "local_mcp";
-  const secretNotice = external ? undefined : submissionSecretNotice(displayPath(context, path), bytes.toString("utf8"));
+  const secretNotice = external ? undefined : submissionSecretNotice(displayPath(context, path), bytes.toString("utf8"), previousText);
   const notices = [notice, secretNotice].filter((value): value is string => value !== undefined);
   const metadata: Record<string, unknown> = {
     path: displayPath(context, path),

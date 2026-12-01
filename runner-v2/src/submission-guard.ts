@@ -42,19 +42,43 @@ export function assertSubmissionHasNoSecrets(files: readonly SubmissionFile[]): 
 /**
  * The refusal submit_task would give for this file's content, or undefined. Writes report it at once:
  * a worker found out only at submission, after every build and test run, and had to redo them all
- * (tunnel run).
+ * (tunnel run). When updating an existing file, only newly added or modified lines are scanned,
+ * matching submit_task's diff-based check so untouched pre-existing test fixtures do not trigger
+ * false alarms.
  */
-export function submissionSecretNotice(path: string, text: string): string | undefined {
+export function submissionSecretNotice(path: string, text: string, baselineText?: string): string | undefined {
   const normalized = submissionPath(path);
-  if (secretFilePath(normalized)) return `submit_task will refuse ${normalized}: secret or key material files cannot be submitted.`;
+  if (baselineText === undefined && secretFilePath(normalized)) {
+    return `submit_task will refuse ${normalized}: secret or key material files cannot be submitted.`;
+  }
   const code = sourceCodePath(normalized);
-  for (const line of text.split("\n")) {
+  const lines = baselineText === undefined ? text.split("\n") : addedNoticeLines(baselineText, text);
+  for (const line of lines) {
     const hit = secretLine(line, code);
     if (hit === false) continue;
     return `submit_task will refuse ${normalized}: secret or key material detected [REDACTED]` +
       `${hit === true ? "" : ` (value assigned to ${hit})`}. Use an obviously fake placeholder or build test values at runtime.`;
   }
   return undefined;
+}
+
+function addedNoticeLines(baselineText: string, nextText: string): string[] {
+  const baselineCounts = new Map<string, number>();
+  for (const raw of baselineText.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    baselineCounts.set(line, (baselineCounts.get(line) ?? 0) + 1);
+  }
+  const added: string[] = [];
+  for (const raw of nextText.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    const count = baselineCounts.get(line) ?? 0;
+    if (count > 0) {
+      baselineCounts.set(line, count - 1);
+    } else {
+      added.push(raw);
+    }
+  }
+  return added;
 }
 
 function secretFilePath(path: string): boolean {
