@@ -68,7 +68,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     /\b(?:per[-_ ]?(?:minute|second)|(?:tokens|requests)\s+per\s+(?:minute|second)|tpm|rpm)\b/i.test(
       message
     ) &&
-    !/\b(?:limit\s*:\s*0|per[-_ ]?(?:day|week|month)|daily|weekly|monthly|no credits remaining|insufficient (?:credits|balance|funds)|credit balance|requires more credits|can only afford \d+)\b/i.test(
+    !/\b(?:limit\s*:\s*0|per[-_ ]?(?:day|week|month)|daily|weekly|monthly|no credits remaining|credits (?:are )?depleted|prepayment credits|insufficient (?:credits|balance|funds)|credit balance|requires more credits|can only afford \d+)\b/i.test(
       message
     );
   let kind: ProviderFailureKind;
@@ -83,7 +83,9 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     /usage limit(?: has been)? (?:reached|exceeded)|quota (?:has been )?(?:reached|exceeded)|(?:reached|exceeded|hit)\b[^.\n]{0,80}\b(?:usage|quota)\s+limit/i.test(
       message
     ) ||
-    /no credits remaining|insufficient (?:credits|balance|funds)|credit balance is too low/i.test(message) ||
+    /no credits remaining|credits (?:are )?depleted|insufficient (?:credits|balance|funds)|credit balance is too low/i.test(
+      message
+    ) ||
     // OpenRouter's key-limit refusal (HTTP 402): the key cannot cover the model's maximum output, so
     // the provider cools down and reviewer selection moves on instead of retrying into the same wall.
     details.status === 402 || /requires more credits|can only afford \d+/i.test(message) ||
@@ -117,10 +119,14 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     kind === "rate_limit" && details.retryAfterMs === undefined
       ? parseMessageRetryAfterMs(message)
       : undefined;
-  // A key's monthly spend limit does not lift within the hour-long usage-limit cooldown; every expiry
-  // re-tried the empty key and suspended the review again (tunnel run).
-  const monthlyLimit = kind === "usage_limit" && details.retryAfterMs === undefined &&
-    /monthly limit|requires more credits|can only afford \d+/i.test(message);
+  // A key's monthly spend limit or depleted credit balance does not refill within the hour-long
+  // usage-limit cooldown; every expiry re-tried the empty account and forced another failover.
+  const depletedOrMonthlyLimit =
+    kind === "usage_limit" &&
+    details.retryAfterMs === undefined &&
+    /monthly limit|requires more credits|can only afford \d+|credits (?:are )?depleted|no credits remaining|insufficient (?:credits|balance|funds)|credit balance is too low/i.test(
+      message
+    );
   // Distinguish permanent/config-level model refusals (model not found / unsupported / no access ->
   // 1 hour cooldown) from transient routing/capacity blips like "no model endpoints available"
   // (falls through to provider_unavailable's 5m -> 15m -> 30m backoff so healthy models return fast).
@@ -143,7 +149,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
       ? { retryAfterMs: details.retryAfterMs }
       : messageRetryAfterMs !== undefined
         ? { retryAfterMs: messageRetryAfterMs }
-        : monthlyLimit
+        : depletedOrMonthlyLimit
           ? { retryAfterMs: 24 * 60 * 60 * 1_000 }
           : permanentModelUnavailable
             ? { retryAfterMs: 60 * 60 * 1_000 }

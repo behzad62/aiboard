@@ -366,7 +366,7 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       inputSchema: {
         type: "object",
         properties: {
-          taskId: { type: "string", minLength: 1, description: "Task ID whose evidence to inspect; defaults to the current task. Pass the producing task's ID explicitly to inspect evidence from an earlier or dependency task in this run." },
+          taskId: { type: "string", minLength: 1, description: "Optional task ID whose evidence to inspect; omit to inspect the current task. Pass an explicit task ID only to inspect evidence from an earlier or dependency task in this run." },
           evidenceId: { type: "string", minLength: 1, description: "Optional singular evidence ID to read exactly; scoped to this run and the requested task." },
         },
         additionalProperties: false,
@@ -402,7 +402,16 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       };
     },
     execute: async (input, context) => {
-      const taskId = input.taskId ?? options.taskId;
+      const requestedTaskId = input.taskId?.trim();
+      // Models occasionally read "defaults to the current task" literally and pass taskId: "current".
+      // Fall back to options.taskId unless the run actually has evidence recorded under a task named "current".
+      const taskId =
+        !requestedTaskId ||
+        (requestedTaskId.toLowerCase() === "current" &&
+          options.taskId !== requestedTaskId &&
+          options.store.list({ runId: context.runId, taskId: requestedTaskId, limit: 1 }).length === 0)
+          ? options.taskId
+          : requestedTaskId;
       if (input.evidenceId === undefined) {
         return {
           content: [

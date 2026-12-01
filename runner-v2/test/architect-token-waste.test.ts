@@ -738,6 +738,21 @@ test("inspect_evidence resolves unique prefixes past 100 records, accepts bare h
   assert.equal(byBareHex.isError, false);
   assert.match(JSON.stringify(byBareHex.content), new RegExp(`evidence_${targetHex}`));
 
+  // Models occasionally pass literal taskId: "current"; resolve it to the active task scope (and its paired delivery/worker scope).
+  const byCurrentAlias = await inspect.execute({ taskId: "current", evidenceId: `evidence_${targetHex}` }, ctx);
+  assert.equal(byCurrentAlias.isError, false);
+  assert.match(JSON.stringify(byCurrentAlias.content), new RegExp(`evidence_${targetHex}`));
+
+  const reviewTools = createEvidenceTools({
+    store,
+    artifacts: { get: async () => Buffer.alloc(0) } as never,
+    taskId: "delivery:T-SB4a",
+  });
+  const reviewInspect = reviewTools.find((tool) => tool.definition.name === "inspect_evidence")!;
+  const reviewCurrentAlias = await reviewInspect.execute({ taskId: "current", evidenceId: `evidence_${targetHex}` }, ctx);
+  assert.equal(reviewCurrentAlias.isError, false, "delivery reviewer passing taskId: 'current' resolves paired worker evidence");
+  assert.match(JSON.stringify(reviewCurrentAlias.content), new RegExp(`evidence_${targetHex}`));
+
   // A 64-hex artifact hash miss gives an artifact.read hint and lists only the latest 8 IDs (bounded error size).
   const artifactMiss = await inspect.execute({ taskId: "T-SB4a", evidenceId: "f".repeat(64) }, ctx);
   assert.equal(artifactMiss.isError, true);

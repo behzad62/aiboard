@@ -471,6 +471,23 @@ test("provider failures are classified from transport metadata before routing", 
     "usage_limit",
     "explicit insufficient_quota code stays a usage_limit"
   );
+  const googleDepleted = classifyProviderFailure({
+    status: 429,
+    message:
+      "Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.",
+  });
+  assert.equal(googleDepleted.kind, "usage_limit");
+  assert.equal(
+    googleDepleted.retryAfterMs,
+    24 * 60 * 60 * 1_000,
+    "depleted prepayment credits cool down for 24h instead of retrying every hour"
+  );
+  const noCredits = classifyProviderFailure({
+    status: 429,
+    message: "You have no credits remaining. Add credits to continue using the API.",
+  });
+  assert.equal(noCredits.kind, "usage_limit");
+  assert.equal(noCredits.retryAfterMs, 24 * 60 * 60 * 1_000);
   assert.equal(
     classifyProviderFailure({ status: 401, message: "expired" }).kind,
     "authentication"
