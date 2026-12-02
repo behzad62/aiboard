@@ -59,6 +59,7 @@ import { WindowsJobHostError } from "./windows-job-process-host.js";
 import { ManagedProcessError } from "./managed-process-contracts.js";
 import type { OwnerProcessRecoveryAcknowledgeRequest } from "./owner-process-recovery-contracts.js";
 import { activeLiveModelOutput, recentLiveModelOutput, subscribeLiveModelOutput } from "./live-model-output.js";
+import { activeLiveEvidenceCommands, recentLiveEvidenceOutput, subscribeLiveEvidenceOutput, type LiveEvidenceEvent } from "./live-evidence-output.js";
 import type { LocalPairing } from "./local-pairing.js";
 import { LocalAgentsUnavailableError } from "./local-agents-availability.js";
 import { assertCliCrewRules, CLI_RUNTIME_ROLE_REFUSED, CliCrewRuleError } from "./cli-worker-crew.js";
@@ -1443,6 +1444,15 @@ export class ControlServer {
       if (
         segments.length === 5 &&
         segments[3] === "build" &&
+        segments[4] === "live-evidence" &&
+        request.method === "GET"
+      ) {
+        this.openLiveEvidenceOutputStream(response, request, runId, readAfterSequence(url));
+        return;
+      }
+      if (
+        segments.length === 5 &&
+        segments[3] === "build" &&
         segments[4] === "stream" &&
         request.method === "GET"
       ) {
@@ -2098,6 +2108,46 @@ export class ControlServer {
     }
     for (const event of activeLiveModelOutput(runId)) {
       response.write(`event: snapshot\ndata: ${JSON.stringify(event)}\n\n`);
+    }
+    const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), this.heartbeatMs);
+    heartbeat.unref();
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      this.streams.delete(response);
+    };
+    request.once("close", cleanup);
+    response.once("close", cleanup);
+  }
+
+  private openLiveEvidenceOutputStream(
+    response: ServerResponse,
+    request: IncomingMessage,
+    runId: string,
+    afterSequence: number
+  ): void {
+    // Existing bearer authorization and run ownership checks apply before any transient live output.
+    this.requireBuilds().projection(runId);
+    response.statusCode = 200;
+    response.setHeader("Content-Type", "text/event-stream");
+    response.setHeader("Cache-Control", "no-cache");
+    response.setHeader("Connection", "keep-alive");
+    response.setHeader("X-Accel-Buffering", "no");
+    response.flushHeaders();
+    this.streams.add(response);
+    let cursor = afterSequence;
+    const send = (event: LiveEvidenceEvent) => {
+      if (event.sequence <= cursor) return;
+      cursor = event.sequence;
+      response.write(`id: ${event.sequence}\nevent: ${event.phase}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    // Transient, process-local evidence stream only; never alters durable evidence artifacts.
+    const unsubscribe = subscribeLiveEvidenceOutput(runId, send);
+    if (afterSequence > 0) {
+      for (const event of recentLiveEvidenceOutput(runId, cursor)) send(event);
+    }
+    for (const active of activeLiveEvidenceCommands(runId)) {
+      response.write(`event: snapshot\ndata: ${JSON.stringify({ runId, ...active })}\n\n`);
     }
     const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), this.heartbeatMs);
     heartbeat.unref();

@@ -3453,6 +3453,9 @@ function DiscussionPageInner() {
             <RunnerV2ObservabilityPanel
               snapshot={nativeObservability}
               projection={nativeProjection}
+              connection={discussion.runnerUrl && discussion.runnerToken
+                ? { url: discussion.runnerUrl, token: discussion.runnerToken }
+                : undefined}
               onDownloadAudit={discussion.nativeBuildRunId ? () => void downloadNativeAudit() : undefined}
               onExtendRepairCycles={discussion.nativeBuildRunId ? handleExtendRepairCycles : undefined}
             />

@@ -1443,6 +1443,123 @@ export interface NativeBuildObservability {
   finalVerification?: NativeFinalVerificationObservability;
   independentVerifier?: NativeIndependentVerifierObservability;
   contextManifestCount?: number;
+  performance?: NativeBuildPerformanceObservability;
+}
+
+export interface NativeLiveEvidenceCommandState {
+  callId: string;
+  sessionId: string;
+  taskId?: string;
+  actor: { role: string; id: string };
+  label: string;
+  startedAt: string;
+  tail: string;
+  totalBytes: number;
+  hangDetected: boolean;
+}
+
+export interface NativeBuildPerformanceTaskBreakdown {
+  taskId: string;
+  status: string;
+  attempts: number;
+  modelCalls: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+  toolErrors: number;
+  toolUnionDurationMs: number;
+  evidenceCommands: number;
+  reusedCommands: number;
+  evidenceDurationMs: number;
+  timedOutCommands: number;
+  reviewCount: number;
+  rejectionCount: number;
+  rejectionReasons: string[];
+  boundaryRuns: number;
+  boundaryDurationMs: number;
+  stallCount: number;
+  pauseMs: number;
+}
+
+export interface NativeBuildPerformanceObservability {
+  wallClock: {
+    startedAt?: string;
+    latestEventAt?: string;
+    totalWallMs: number;
+    pausedMs: number;
+    activeMs: number;
+  };
+  evidence: {
+    totalCommands: number;
+    reusedCommands: number;
+    reuseRate: number;
+    timedOutCommands: number;
+    totalCommandDurationMs: number;
+    timedOutDurationMs: number;
+    slowestCommands: Array<{
+      id: string;
+      taskId: string;
+      label: string;
+      command: string;
+      durationMs: number;
+      timedOut: boolean;
+      reused: boolean;
+    }>;
+  };
+  model: {
+    modelCalls: number;
+    estimatedCostUsd: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+    modelActiveMs: number;
+  };
+  tools: {
+    totalCalls: number;
+    errorCalls: number;
+    totalUnionDurationMs: number;
+    topTools: Array<{ toolName: string; count: number; errorCount: number }>;
+  };
+  perTask: NativeBuildPerformanceTaskBreakdown[];
+  capacity: {
+    configuredMaxConcurrency?: number;
+    configuredWorkerRuntimes?: number;
+    activeWorkersCount: number;
+    readyTasksCount: number;
+    healthyProvidersCount: number;
+    cooledDownProviders: Array<{
+      providerId: string;
+      status: "cooldown";
+      consecutiveFailures: number;
+      failureKind?: string;
+      failureMessage?: string;
+      cooldownUntil?: number;
+      recoveryHint: string;
+    }>;
+    blockedTasksCount: number;
+    blockedTasks: Array<{ taskId: string; reason: string }>;
+  };
+  stalls: {
+    readOnlyStallCount: number;
+    preEditBudgetSuspensionCount: number;
+    postTestHangCount: number;
+    providerCooldownEventCount: number;
+  };
+  parallelism?: {
+    totalTasks: number;
+    maxWidth: number;
+    averageWidth: number;
+    serialChainTasks: string[];
+    broadWildcardTasks: string[];
+    concurrentClaimConflicts?: Array<{ leftTaskId: string; rightTaskId: string; overlap: string }>;
+    hints: string[];
+    configuredMaxConcurrency?: number;
+    configuredWorkerRuntimes?: number;
+  };
+  liveEvidence: NativeLiveEvidenceCommandState[];
 }
 
 export interface NativeContextManifestSection {

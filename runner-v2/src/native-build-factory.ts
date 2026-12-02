@@ -2800,6 +2800,18 @@ export class NativeBuildFactory {
             })
           : undefined;
         const observedBudget = budgetLedger.snapshot(spec.runId);
+        const agents = agentSessions.map((session) => ({
+          sessionId: session.sessionId,
+          actor: { ...session.actor },
+          status: session.status,
+          turns: session.checkpoint?.turns ?? 0,
+          ...(session.suspensionReason
+            ? { suspensionReason: session.suspensionReason }
+            : {}),
+          ...(session.error ? { error: session.error } : {}),
+          ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
+          lastSequence: session.lastSequence,
+        }));
         return {
           runId: spec.runId,
           taskDecomposition: projectTaskDecompositionObservability(
@@ -2807,18 +2819,7 @@ export class NativeBuildFactory {
           ),
           budget: observedBudget,
           toolCallCount: toolCalls.length,
-          agents: agentSessions.map((session) => ({
-            sessionId: session.sessionId,
-            actor: { ...session.actor },
-            status: session.status,
-            turns: session.checkpoint?.turns ?? 0,
-            ...(session.suspensionReason
-              ? { suspensionReason: session.suspensionReason }
-              : {}),
-            ...(session.error ? { error: session.error } : {}),
-            ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
-            lastSequence: session.lastSequence,
-          })),
+          agents,
           tools: toolCalls.slice(-1_000),
           evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
           memories: [...rebuildProjectMemories(
@@ -2862,6 +2863,7 @@ export class NativeBuildFactory {
             evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
             budget: observedBudget,
             tools: toolCalls,
+            agents,
             projection: schedulerProjection,
             maxConcurrency: spec.maxConcurrency,
             workerRuntimeCount: spec.workerRuntimeIds.length,
@@ -3323,6 +3325,18 @@ export class NativeBuildFactory {
           const integrationRevision = schedulerProjection.projectHandoff?.integrationRevision
             ?? schedulerProjection.integrationRevision;
           const observedBudget = historicalUsage();
+          const agents = agentSessions.map((session) => ({
+            sessionId: session.sessionId,
+            actor: { ...session.actor },
+            status: session.status,
+            turns: session.checkpoint?.turns ?? 0,
+            ...(session.suspensionReason
+              ? { suspensionReason: session.suspensionReason }
+              : {}),
+            ...(session.error ? { error: session.error } : {}),
+            ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
+            lastSequence: session.lastSequence,
+          }));
           return {
             runId: spec.runId,
             ...(schedulerStore ? {
@@ -3332,18 +3346,7 @@ export class NativeBuildFactory {
             } : {}),
             budget: observedBudget,
             toolCallCount: toolCalls.length,
-            agents: agentSessions.map((session) => ({
-              sessionId: session.sessionId,
-              actor: { ...session.actor },
-              status: session.status,
-              turns: session.checkpoint?.turns ?? 0,
-              ...(session.suspensionReason
-                ? { suspensionReason: session.suspensionReason }
-                : {}),
-              ...(session.error ? { error: session.error } : {}),
-              ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
-              lastSequence: session.lastSequence,
-            })),
+            agents,
             tools: toolCalls.slice(-1_000),
             evidence: evidenceProvenance() === "unavailable"
               ? []
@@ -3411,6 +3414,7 @@ export class NativeBuildFactory {
               evidence: evidenceStore ? evidenceStore.list({ runId: spec.runId, limit: 1_000 }) : [],
               budget: historicalUsage(),
               tools: toolCalls,
+              agents,
               projection: schedulerProjection,
               maxConcurrency: spec.maxConcurrency,
               workerRuntimeCount: spec.workerRuntimeIds.length,
