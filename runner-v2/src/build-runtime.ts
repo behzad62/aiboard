@@ -2080,6 +2080,28 @@ export class BuildRuntime {
       return this.afterArchitect("completion_decision_required");
     }
 
+    const staleCandidate = firstStaleBaselineCandidate(projection);
+    if (staleCandidate && projection.integrationRevision) {
+      this.store.append({
+        runId: this.runId,
+        type: "task.transitioned",
+        occurredAt: this.clock(),
+        actor: { role: "runner", id: "build-runtime" },
+        idempotencyKey: `rebase:${staleCandidate.id}:${staleCandidate.attempt}:${projection.integrationRevision}`,
+        payload: {
+          taskId: staleCandidate.id,
+          status: "planned",
+          patch: {
+            attemptLimit: Math.max(
+              staleCandidate.attemptLimit ?? this.maxTaskAttempts,
+              staleCandidate.attempt + 1,
+            ),
+          },
+        },
+      });
+      return { status: "progressed", action: "task_rebase_planned" };
+    }
+
     const submitted = firstTask(projection, "submitted");
     if (submitted?.changeSetId) {
       // T6a: a new-policy submission reaches the Architect only after its
@@ -6385,6 +6407,23 @@ function firstIntegrationEligibleTask(
       (task) =>
         task.status === status &&
         integrationDependencyBlockReason(allTasks, task.id) === undefined
+    )
+    .sort((left, right) => left.id.localeCompare(right.id))[0];
+}
+
+function firstStaleBaselineCandidate(
+  projection: SchedulerProjection,
+): BuildTask | undefined {
+  const currentIntegrationRevision = projection.integrationRevision;
+  if (!currentIntegrationRevision) return undefined;
+  const allTasks = Object.values(projection.tasks);
+  return allTasks
+    .filter(
+      (task) =>
+        (task.status === "submitted" || task.status === "approved") &&
+        task.workspaceBaselineRevision !== undefined &&
+        task.workspaceBaselineRevision !== currentIntegrationRevision &&
+        integrationDependencyBlockReason(allTasks, task.id) === undefined,
     )
     .sort((left, right) => left.id.localeCompare(right.id))[0];
 }

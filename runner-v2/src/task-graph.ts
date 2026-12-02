@@ -13,9 +13,9 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
   assigned: ["running", "planned", "cancelled"],
   running: ["waiting_guidance", "submitted", "failed", "cancelled"],
   waiting_guidance: ["running", "planned", "cancelled"],
-  submitted: ["architect_review"],
+  submitted: ["architect_review", "planned"],
   architect_review: ["approved", "rejected"],
-  approved: ["integrating", "cancelled"],
+  approved: ["integrating", "planned", "cancelled"],
   rejected: ["planned", "cancelled"],
   integrating: ["integrated", "integration_resolution"],
   integration_resolution: ["integrating", "cancelled"],
@@ -315,9 +315,12 @@ export function applyTaskTransition(
   if (Object.hasOwn(patch, "criterionEvidenceLinks") && status !== "submitted") {
     throw new Error("Criterion evidence links may only be recorded when submitting a task.");
   }
+  const isStaleBaselineRebase =
+    status === "planned" &&
+    (task.status === "submitted" || task.status === "approved");
   const startsRetry =
     status === "planned" &&
-    (task.status === "rejected" || task.status === "failed" || task.status === "waiting_guidance");
+    (task.status === "rejected" || task.status === "failed" || task.status === "waiting_guidance" || isStaleBaselineRebase);
   return {
     ...task,
     ...patch,
@@ -350,6 +353,13 @@ export function applyTaskTransition(
           ...(task.encodingSubmission ? { encodingSubmission: undefined } : {}),
           ...(task.validationScope ? { validationScope: undefined } : {}),
           ...(task.validationBudget ? { validationBudget: undefined } : {}),
+          ...(isStaleBaselineRebase
+            ? {
+                workspaceId: undefined,
+                workspacePath: undefined,
+                workspaceBaselineRevision: undefined,
+              }
+            : {}),
           failureReason: undefined,
         }
       : {}),

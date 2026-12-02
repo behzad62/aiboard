@@ -72,7 +72,7 @@ import {
   type ReplanReason,
   type ReplanRequest,
 } from "./task-contracts.js";
-import { applyTaskTransition, validateTaskGraph } from "./task-graph.js";
+import { applyTaskTransition, integrationDependencyBlockReason, validateTaskGraph } from "./task-graph.js";
 import { validateSubmissionScopeRecord } from "./submission-scope-capture.js";
 import { PROCESS_STOP_PAUSE_PREFIXES } from "./process-stop-proof.js";
 import { cloneValidationScope, parseValidationScope, type ValidationScope } from "./validation-scope.js";
@@ -5675,7 +5675,39 @@ function reduceSchedulerEventInternal(
       if (!task) throw new Error(`Unknown task ${taskId}.`);
       const status = requiredString(event.payload, "status") as BuildTask["status"];
       assertTransitionAuthority(status, event.actor);
-      if (status === "integrating") assertDeliveryReviewAllowsTask(current, task);
+      if (status === "integrating") {
+        assertDeliveryReviewAllowsTask(current, task);
+        const intDepBlock = integrationDependencyBlockReason(Object.values(current.tasks), taskId);
+        if (intDepBlock) {
+          throw new Error(intDepBlock);
+        }
+        if (
+          task.status === "approved" &&
+          task.workspaceBaselineRevision !== undefined &&
+          current.integrationRevision !== undefined &&
+          task.workspaceBaselineRevision !== current.integrationRevision
+        ) {
+          throw new Error(
+            `Task ${taskId} candidate baseline (${task.workspaceBaselineRevision}) is stale against current integration revision (${current.integrationRevision}); rebase with fresh evidence and independent review is required before integration.`,
+          );
+        }
+      }
+      const isStaleBaselineRebase =
+        status === "planned" && (task.status === "submitted" || task.status === "approved");
+      if (isStaleBaselineRebase) {
+        if (event.actor.role !== "runner" || event.actor.id !== "build-runtime") {
+          throw new Error("Only build-runtime may reset a stale-baseline candidate to planned for rebase.");
+        }
+        if (
+          task.workspaceBaselineRevision === undefined ||
+          current.integrationRevision === undefined ||
+          task.workspaceBaselineRevision === current.integrationRevision
+        ) {
+          throw new Error(
+            `Task ${taskId} cannot be reset from ${task.status} to planned without a stale integration baseline.`,
+          );
+        }
+      }
       if (
         current.planningPolicyVersion === 1 &&
         (status === "assigned" || status === "running")
@@ -5750,7 +5782,8 @@ function reduceSchedulerEventInternal(
         requiredAssignedWorkerId(transitionPatch.assignedWorkerId, "Task assignment");
       }
       const startsRetry =
-        status === "planned" && (task.status === "rejected" || task.status === "failed");
+        status === "planned" &&
+        (task.status === "rejected" || task.status === "failed" || isStaleBaselineRebase);
       const submittedEvidenceLinks =
         status === "submitted" && task.acceptanceCriteria
           ? boundCriterionEvidenceLinks(task, transitionPatch)

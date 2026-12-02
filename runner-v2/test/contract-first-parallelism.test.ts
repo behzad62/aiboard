@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { ArtifactStore } from "../src/artifact-store.js";
+import { BuildRuntime } from "../src/build-runtime.js";
 import { SqliteEvidenceStore } from "../src/sqlite-evidence-store.js";
 import {
   analyzePlanParallelism,
@@ -425,6 +426,387 @@ test("P1-1 / Gap 2 end-to-end: real TaskScheduler dispatches 2 concurrent worker
     ];
     assert.deepEqual(readyTaskIds(legacyTasks), ["L-1"]);
     assert.match(integrationDependencyBlockReason(legacyTasks, "L-2") ?? "", /L-1/);
+  } finally {
+    store.close();
+    evidenceStore.close();
+  }
+});
+
+test("Finding 2 (P1 parallel lifecycle proof): real BuildRuntime dispatches disjoint workers concurrently, blocks B before A integrates, invalidates stale pre-rebase evidence/approval on R0->R1 drift, requires fresh post-rebase evidence & independent review on final tree, refuses rejected candidates, and survives SQLite reopen", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-finding2-runtime-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(state, { recursive: true });
+  await runGit({ cwd: project, args: ["init"] });
+  await runGit({ cwd: project, args: ["config", "user.email", "test@aiboard.local"] });
+  await runGit({ cwd: project, args: ["config", "user.name", "Test"] });
+  mkdirSync(join(project, "src"), { recursive: true });
+  writeFileSync(join(project, "src/contract.ts"), "export interface Contract { a: number; b: number; }\n");
+  await runGit({ cwd: project, args: ["add", "-A"] });
+  await runGit({ cwd: project, args: ["commit", "-m", "base"] });
+  const r0 = (await runGit({ cwd: project, args: ["rev-parse", "HEAD"] })).stdout.trim();
+
+  const dbPath = join(state, "scheduler.sqlite");
+  const evidenceStore = new SqliteEvidenceStore(join(state, "evidence.sqlite"));
+  let store = new SqliteSchedulerStore(dbPath, { evidenceStore });
+  const artifacts = new ArtifactStore(join(state, "artifacts"));
+  const workspaces = new WorkspaceManager({
+    runId: "run_finding2",
+    repositoryRoot: project,
+    stateDirectory: state,
+    baselineRevision: r0,
+  });
+  const integrator = new IntegrationManager({
+    runId: "run_finding2",
+    repositoryRoot: project,
+    stateDirectory: state,
+    baselineRevision: r0,
+  });
+
+  // Track real execution metrics & independent reviews
+  let activeWorkers = 0;
+  let peakWorkers = 0;
+  let markConsumerSubmitted!: () => void;
+  const consumerSubmitted = new Promise<void>((resolve) => { markConsumerSubmitted = resolve; });
+  const changeSets = new Map<string, Awaited<ReturnType<typeof createChangeSet>>>();
+  const workspaceByKey = new Map<string, Awaited<ReturnType<WorkspaceManager["createTaskWorkspace"]>>>();
+  const independentReviews: Array<{ taskId: string; attempt: number; changeSetId: string; baselineRevision: string; treeId: string }> = [];
+  const integratedOrder: string[] = [];
+  let consumerRejectedOnceAfterRebase = false;
+  let clockSeq = 0;
+  const nextIso = () => new Date(Date.parse("2026-12-02T12:00:00.000Z") + (++clockSeq) * 1000).toISOString();
+
+  const projOf = (s: SqliteSchedulerStore) => rebuildSchedulerProjection(s.readRun("run_finding2"));
+  const makeRuntime = (activeStore: SqliteSchedulerStore) =>
+    new BuildRuntime({
+      runId: "run_finding2",
+      store: activeStore,
+      evidenceStore,
+      maxConcurrency: 2,
+      maxTaskAttempts: 3,
+      clock: nextIso,
+      workspaceFor: async (taskValue, attempt) => {
+        // Real production behavior: allocate each fresh task attempt from the CURRENT integration revision!
+        const currentBase = projOf(activeStore).integrationRevision ?? r0;
+        const ws = await workspaces.createTaskWorkspace(`${taskValue.id}-a${attempt}`, { baselineRevision: currentBase });
+        workspaceByKey.set(`${taskValue.id}:${attempt}`, ws);
+        return { path: ws.path, workspaceId: ws.workspaceId, baselineRevision: ws.baselineRevision };
+      },
+      workerDriver: {
+        run: async (assignment) => {
+          activeWorkers += 1;
+          peakWorkers = Math.max(peakWorkers, activeWorkers);
+          try {
+            if (assignment.task.id === "T-2-provider") {
+              // Wait until T-1-consumer has finished its R0 work so both run simultaneously and consumer submits first!
+              await consumerSubmitted;
+              writeFileSync(join(assignment.workspacePath, "src/a.ts"), "export const a = 1;\n");
+            } else {
+              // T-1-consumer writes src/b.ts; attempt 2 intentionally triggers Architect rejection, attempt 3 fixes it!
+              const content =
+                assignment.attempt === 2
+                  ? "export const b = 0; // needs fix\n"
+                  : "export const b = 2;\n";
+              writeFileSync(join(assignment.workspacePath, "src/b.ts"), content);
+            }
+            const ws = workspaceByKey.get(`${assignment.task.id}:${assignment.attempt}`)!;
+            const commit = await workspaces.commitWorkspace(ws, `deliver ${assignment.task.id} attempt ${assignment.attempt}`);
+            const treeId = (await runGit({ cwd: assignment.workspacePath, args: ["rev-parse", `${commit.revision}^{tree}`] })).stdout.trim();
+            const evArtifact = await artifacts.put(Buffer.from(`${assignment.task.id} att ${assignment.attempt} ok\n`), "text/plain");
+            const errArtifact = await artifacts.put(Buffer.alloc(0), "text/plain");
+            const evRec = evidenceStore.record({
+              runId: "run_finding2",
+              taskId: assignment.task.id,
+              attempt: assignment.attempt,
+              actor: { role: "worker", id: assignment.workerId },
+              createdAt: nextIso(),
+              idempotencyKey: `ev-${assignment.task.id}-${assignment.attempt}`,
+              fact: {
+                kind: "command",
+                label: `unit-${assignment.task.id}-a${assignment.attempt}`,
+                command: "node",
+                args: ["--test"],
+                cwd: assignment.workspacePath,
+                startedAt: nextIso(),
+                finishedAt: nextIso(),
+                exitCode: 0,
+                signal: null,
+                timedOut: false,
+                cancelled: false,
+                outputTruncated: false,
+                workingTreeIdentity: { status: "known", treeId },
+                stdoutArtifactHash: evArtifact.hash,
+                stderrArtifactHash: errArtifact.hash,
+              },
+            });
+            const cs = await createChangeSet({
+              workspacePath: assignment.workspacePath,
+              artifacts,
+              taskCommit: commit,
+              evidenceArtifactHashes: [evArtifact.hash],
+              attempt: assignment.attempt,
+              assignedWorkerId: assignment.workerId,
+            });
+            changeSets.set(cs.id, cs);
+            if (assignment.task.id === "T-1-consumer" && assignment.attempt === 1) {
+              markConsumerSubmitted();
+            }
+            return {
+              type: "submitted",
+              changeSetId: cs.id,
+              criterionEvidenceLinks: [{
+                criterionId: "c1",
+                evidenceId: evRec.id,
+                artifactHashes: [evArtifact.hash],
+              }],
+            };
+          } finally {
+            activeWorkers -= 1;
+          }
+        },
+      },
+      architectDriver: {
+        run: async (request) => {
+          const { reason, projection } = request;
+          if (reason.type === "review_required") {
+            const task = projection.tasks[reason.taskId]!;
+            const cs = changeSets.get(reason.changeSetId)!;
+            // Independent review check: verify fresh evidence matches this exact candidate tree
+            const treeId = (await runGit({ cwd: project, args: ["rev-parse", `${cs.taskRevision}^{tree}`] })).stdout.trim();
+            const evId = task.criterionEvidenceLinks?.[0]?.evidenceId;
+            const evRec = evidenceStore.list({ runId: "run_finding2", taskId: task.id }).find((r) => r.id === evId);
+            assert.equal(evRec?.fact.kind, "command");
+            if (evRec?.fact.kind === "command") {
+              assert.equal(evRec.fact.workingTreeIdentity?.status, "known");
+              if (evRec.fact.workingTreeIdentity?.status === "known") {
+                assert.equal(evRec.fact.workingTreeIdentity.treeId, treeId, "independent review verifies fresh evidence bound to exact candidate tree");
+              }
+            }
+            independentReviews.push({
+              taskId: task.id,
+              attempt: task.attempt,
+              changeSetId: cs.id,
+              baselineRevision: cs.baselineRevision,
+              treeId,
+            });
+            activeStore.append({
+              runId: "run_finding2",
+              type: "task.transitioned",
+              occurredAt: nextIso(),
+              actor: { role: "architect", id: "arch" },
+              idempotencyKey: `arch-rev:${task.id}:${task.attempt}`,
+              payload: { taskId: task.id, status: "architect_review" },
+            });
+            // Reject T-1-consumer attempt 2 (first rebased submission) to prove a rejected candidate CANNOT integrate!
+            if (task.id === "T-1-consumer" && task.attempt === 2 && !consumerRejectedOnceAfterRebase) {
+              consumerRejectedOnceAfterRebase = true;
+              activeStore.append({
+                runId: "run_finding2",
+                type: "task.transitioned",
+                occurredAt: nextIso(),
+                actor: { role: "architect", id: "arch" },
+                idempotencyKey: `arch-rej:${task.id}:${task.attempt}`,
+                payload: { taskId: task.id, status: "rejected" },
+              });
+              return;
+            }
+            activeStore.append({
+              runId: "run_finding2",
+              type: "task.transitioned",
+              occurredAt: nextIso(),
+              actor: { role: "architect", id: "arch" },
+              idempotencyKey: `arch-app:${task.id}:${task.attempt}`,
+              payload: { taskId: task.id, status: "approved" },
+            });
+            return;
+          }
+          if (reason.type === "integration_approval_required") {
+            const task = projection.tasks[reason.taskId]!;
+            activeStore.append({
+              runId: "run_finding2",
+              type: "task.transitioned",
+              occurredAt: nextIso(),
+              actor: { role: "architect", id: "arch" },
+              idempotencyKey: `arch-int:${task.id}:${task.attempt}:${reason.changeSetId}`,
+              payload: { taskId: task.id, status: "integrating" },
+            });
+            return;
+          }
+          if (reason.type === "completion_decision_required") {
+            activeStore.append({
+              runId: "run_finding2",
+              type: "run.completed",
+              occurredAt: nextIso(),
+              actor: { role: "architect", id: "arch" },
+              idempotencyKey: "arch-done",
+              payload: { summary: "all integrated" },
+            });
+          }
+        },
+      },
+      integrationDriver: {
+        integrate: async ({ taskId, changeSetId }) => {
+          const cs = changeSets.get(changeSetId)!;
+          const res = await integrator.integrate(cs);
+          if (res.status === "integrated") {
+            integratedOrder.push(taskId);
+            return { status: "integrated", integrationRevision: res.integrationRevision };
+          }
+          return {
+            status: "conflict",
+            integrationRevision: res.integrationRevision,
+            conflictPaths: res.conflictPaths,
+          };
+        },
+      },
+    });
+
+  try {
+    store.append({
+      runId: "run_finding2",
+      type: "run.initialized",
+      occurredAt: nextIso(),
+      actor: { role: "runner", id: "runner" },
+      idempotencyKey: "init",
+      payload: { objective: "parallel runtime lifecycle proof", baselineRevision: r0 },
+    });
+    store.append({
+      runId: "run_finding2",
+      type: "plan.created",
+      occurredAt: nextIso(),
+      actor: { role: "architect", id: "arch" },
+      idempotencyKey: "plan",
+      payload: {
+        revision: 1,
+        tasks: [
+          {
+            id: "T-1-consumer",
+            objective: "implement B depending on A at integration only",
+            dependencies: [],
+            implementationDependencies: [],
+            integrationDependencies: ["T-2-provider"],
+            status: "planned",
+            attempt: 0,
+            requiredCapabilities: [],
+            acceptanceCriteria: [{ id: "c1", text: "b exported" }],
+          },
+          {
+            id: "T-2-provider",
+            objective: "implement A",
+            dependencies: [],
+            status: "planned",
+            attempt: 0,
+            requiredCapabilities: [],
+            acceptanceCriteria: [{ id: "c1", text: "a exported" }],
+          },
+        ],
+      },
+    });
+
+    let runtime = makeRuntime(store);
+
+    // 1. Dispatch BOTH disjoint workers concurrently from R0; T-1-consumer submits first while T-2-provider runs alongside!
+    const step1 = await runtime.step();
+    assert.equal(step1.status, "progressed");
+    assert.equal(peakWorkers, 2, "real BuildRuntime must dispatch both disjoint workers concurrently");
+    assert.equal(projOf(store).tasks["T-1-consumer"]?.status, "submitted");
+    assert.equal(projOf(store).tasks["T-2-provider"]?.status, "submitted");
+
+    // 2. BuildRuntime reviews & approves T-1-consumer FIRST (on R0) BEFORE T-2-provider integrates!
+    await runtime.step(); // reviews & approves T-1-consumer (attempt 1, base R0)
+    assert.equal(projOf(store).tasks["T-1-consumer"]?.status, "approved");
+    assert.equal(projOf(store).tasks["T-1-consumer"]?.workspaceBaselineRevision, r0);
+    // Kernel itself MUST refuse integrating T-1-consumer while T-2-provider is not yet integrated!
+    assert.throws(
+      () =>
+        store.append({
+          runId: "run_finding2",
+          type: "task.transitioned",
+          occurredAt: nextIso(),
+          actor: { role: "architect", id: "arch" },
+          idempotencyKey: "illegal-early-int-b",
+          payload: { taskId: "T-1-consumer", status: "integrating" },
+        }),
+      /integrate/i,
+      "kernel must refuse integrating T-1-consumer while integrationDependency T-2-provider is not integrated",
+    );
+
+    // 3. Drive BuildRuntime so T-2-provider gets reviewed, approved, and integrated -> advances integrationRevision to R1 !== R0!
+    for (let i = 0; i < 10; i += 1) {
+      if (projOf(store).tasks["T-2-provider"]?.status === "integrated") break;
+      await runtime.step();
+    }
+    const r1 = projOf(store).integrationRevision!;
+    assert.equal(projOf(store).tasks["T-2-provider"]?.status, "integrated");
+    assert.ok(r1 && r1 !== r0, "T-2-provider integration must advance integrationRevision from R0 to R1");
+
+    // 4. Durable pause/reopen SQLite store right after T-2-provider integrates while T-1-consumer holds stale R0 approval!
+    store.close();
+    store = new SqliteSchedulerStore(dbPath, { evidenceStore });
+    runtime = makeRuntime(store);
+    assert.equal(projOf(store).tasks["T-1-consumer"]?.status, "approved");
+    assert.equal(projOf(store).tasks["T-1-consumer"]?.workspaceBaselineRevision, r0);
+
+    // 5. CRITICAL GATE: Stale prior approval/evidence from R0 MUST NOT authorize integration onto R1!
+    assert.throws(
+      () =>
+        store.append({
+          runId: "run_finding2",
+          type: "task.transitioned",
+          occurredAt: nextIso(),
+          actor: { role: "architect", id: "arch" },
+          idempotencyKey: "illegal-stale-base-int-b",
+          payload: { taskId: "T-1-consumer", status: "integrating" },
+        }),
+      /stale|rebase|baseline/i,
+      "kernel must refuse integrating stale-baseline T-1-consumer candidate from R0 after integrationRevision moved to R1",
+    );
+
+    // 6. Drive BuildRuntime through automatic rebase (attempt 2 -> rejected -> attempt 3 -> fresh review on R1 -> integrate onto R1 -> R2)!
+    let sawRebaseAction = false;
+    let sawRejectedIntegrationRefusal = false;
+    for (let i = 0; i < 30; i += 1) {
+      const proj = projOf(store);
+      if (proj.tasks["T-1-consumer"]?.status === "rejected" && !sawRejectedIntegrationRefusal) {
+        sawRejectedIntegrationRefusal = true;
+        assert.throws(
+          () =>
+            store.append({
+              runId: "run_finding2",
+              type: "task.transitioned",
+              occurredAt: nextIso(),
+              actor: { role: "architect", id: "arch" },
+              idempotencyKey: "illegal-rejected-int-b",
+              payload: { taskId: "T-1-consumer", status: "integrating" },
+            }),
+          /transition|rejected/i,
+          "rejected rebased candidate must never integrate",
+        );
+      }
+      if (proj.tasks["T-1-consumer"]?.status === "integrated") break;
+      const stepRes = await runtime.step();
+      if (stepRes.action === "task_rebase_planned") sawRebaseAction = true;
+    }
+
+    assert.equal(sawRebaseAction, true, "BuildRuntime must automatically plan rebase for stale-baseline T-1-consumer");
+    assert.equal(sawRejectedIntegrationRefusal, true, "rebased attempt 2 rejection must be enforced");
+    assert.equal(projOf(store).tasks["T-1-consumer"]?.status, "integrated");
+    assert.deepEqual(integratedOrder, ["T-2-provider", "T-1-consumer"], "integration order must strictly be T-2-provider then T-1-consumer");
+
+    // Verify independent review ran fresh on the final R1-based candidate (attempt 3)!
+    const finalBReview = independentReviews.filter((r) => r.taskId === "T-1-consumer").at(-1)!;
+    assert.equal(finalBReview.attempt, 3, "final accepted T-1-consumer must be attempt 3 after rebase + rejection fix");
+    assert.equal(finalBReview.baselineRevision, r1, "final T-1-consumer independent review must bind to post-provider baseline R1");
+
+    // Verify final integrated tree R2 contains BOTH src/a.ts and final fixed src/b.ts (export const b = 2)
+    const r2 = projOf(store).integrationRevision!;
+    assert.notEqual(r2, r1);
+    const finalA = await runGit({ cwd: project, args: ["show", `${r2}:src/a.ts`] });
+    const finalB = await runGit({ cwd: project, args: ["show", `${r2}:src/b.ts`] });
+    assert.match(finalA.stdout, /export const a = 1/);
+    assert.match(finalB.stdout, /export const b = 2/);
   } finally {
     store.close();
     evidenceStore.close();
