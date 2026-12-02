@@ -67,9 +67,9 @@ export interface EvidenceToolsOptions {
   validationAccounting?: EvidenceValidationAccounting;
   /** Hidden-path policy (benchmark hidden tests): output files there are refused, never read. */
   hiddenPaths?: readonly string[];
-  /** Optional fail-closed post-test hang grace window in ms (defaults to 15s for detected test-runner commands). */
+  /** Optional fail-closed post-test hang grace window in ms (defaults to 15s for direct single test-runner commands). */
   postTestHangGraceMs?: number;
-  /** Optional fail-closed post-activity idle silence threshold in ms (defaults to 3m for detected test-runner commands). */
+  /** Optional explicit opt-in post-activity idle silence threshold in ms (disabled by default so silent tests finish normally). */
   postTestIdleHangMs?: number;
   /**
    * CW6: stamped on every command fact this tool set records. Only the Runner's own instance for re-running a CLI

@@ -2116,16 +2116,6 @@ export class BuildRuntime {
       return this.afterArchitect("review_required");
     }
 
-    const approved = firstIntegrationEligibleTask(projection, "approved");
-    if (approved?.changeSetId) {
-      await this.runArchitect({
-        type: "integration_approval_required",
-        taskId: approved.id,
-        changeSetId: approved.changeSetId,
-      }, projection);
-      return this.afterArchitect("integration_approval_required");
-    }
-
     const integrating = firstIntegrationEligibleTask(projection, "integrating");
     if (integrating?.changeSetId) {
       const result = await this.integrationDriver.integrate({
@@ -2173,6 +2163,16 @@ export class BuildRuntime {
         },
       });
       return { status: "progressed", action: `integration_${result.status}` };
+    }
+
+    const approved = firstIntegrationEligibleTask(projection, "approved");
+    if (approved?.changeSetId) {
+      await this.runArchitect({
+        type: "integration_approval_required",
+        taskId: approved.id,
+        changeSetId: approved.changeSetId,
+      }, projection);
+      return this.afterArchitect("integration_approval_required");
     }
 
     const acceptance = await this.advanceDeliveryAcceptance(projection);

@@ -408,7 +408,7 @@ export async function verifyDeterministicCrossWorktreeCommand(
       if (typeof body !== "string" || !body.trim()) {
         return { eligible: false, reason: "npm_script_missing" };
       }
-      if (/[&|;><`$\r\n"'()]/.test(body)) {
+      if (/[&|;><`$\r\n"'()%]/.test(body)) {
         return { eligible: false, reason: "npm_script_contains_shell_syntax" };
       }
       const tokens = body.trim().split(/\s+/);

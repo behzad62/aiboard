@@ -294,6 +294,10 @@ test("Finding 3 (P2 hang watchdog conservative policy): legitimate long silent t
     await new Promise((r) => setTimeout(r, 140));
     assert.equal(falseTriggers, 0, "bare duration_ms without top-level tests count must not latch post_summary");
 
+    wdGuard.observe("  Duration 120ms\n");
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(falseTriggers, 0, "bare Vitest-like Duration log line without Test Files/Tests header must not latch post_summary");
+
     // Proven suite 1 summary followed by suite 2 banner (non-test-activity line) must unlatch summary!
     wdGuard.observe("ℹ tests 1\nℹ pass 1\nℹ duration_ms 5.0\nStarting integration suite 2...\n");
     await new Promise((r) => setTimeout(r, 140));

@@ -70,19 +70,20 @@ export function isLikelyTestRunnerCommand(
 
 const SPEC_TESTS_HEADER_RE = /^[ℹi]\s+tests\s+\d+$/;
 const TAP_TESTS_HEADER_RE = /^#\s+tests\s+\d+$/;
+const VITEST_TESTS_HEADER_RE = /^\s{0,4}(?:Test Files|Tests)\s+\d+/;
 const SPEC_SUMMARY_CONTINUATION_RE = /^(?:[ℹi#]\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|[✖×]\s+|test at\s+|\s+)/;
 
 const COMPLETION_MARKER_PATTERNS: ReadonlyArray<{
   readonly label: string;
   readonly re: RegExp;
-  readonly requires?: "spec_tests" | "tap_tests";
+  readonly requires?: "spec_tests" | "tap_tests" | "vitest_tests";
 }> = [
   // Node.js `node --test` default spec reporter top-level final summary line (unindented, requires preceding `ℹ tests N`)
   { label: "node:test spec duration_ms", re: /^[ℹi]\s+duration_ms\s+\d+(?:\.\d+)?$/, requires: "spec_tests" },
   // Node.js `node --test` TAP reporter top-level final summary line (unindented, requires preceding `# tests N`)
   { label: "node:test TAP duration_ms", re: /^#\s+duration_ms\s+\d+(?:\.\d+)?$/, requires: "tap_tests" },
-  // Vitest final summary line (Vitest prints 1-2 leading spaces before `Duration`)
-  { label: "vitest Duration summary", re: /^\s{0,4}Duration\s+\d+(?:\.\d+)?m?s\b/ },
+  // Vitest final summary line (requires preceding Vitest `Test Files` / `Tests` summary header)
+  { label: "vitest Duration summary", re: /^\s{0,4}Duration\s+\d+(?:\.\d+)?m?s\b/, requires: "vitest_tests" },
   // Jest final summary line (unindented)
   { label: "jest Ran all test suites", re: /^Ran all test suites(?:\s|\.)/ },
 ];
@@ -123,6 +124,7 @@ export function createPostTestHangWatchdog(input: {
   let summaryMarkerAtMs: number | undefined;
   let sawTopLevelSpecTests = false;
   let sawTopLevelTapTests = false;
+  let sawVitestTestsHeader = false;
   let lastActivityMarker: string | undefined;
   let lastOutputAtMs: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -174,9 +176,14 @@ export function createPostTestHangWatchdog(input: {
       sawTopLevelTapTests = true;
       return;
     }
+    if (VITEST_TESTS_HEADER_RE.test(cleanNoTrailing)) {
+      sawVitestTestsHeader = true;
+      return;
+    }
     for (const candidate of COMPLETION_MARKER_PATTERNS) {
       if (candidate.requires === "spec_tests" && !sawTopLevelSpecTests) continue;
       if (candidate.requires === "tap_tests" && !sawTopLevelTapTests) continue;
+      if (candidate.requires === "vitest_tests" && !sawVitestTestsHeader) continue;
       if (candidate.re.test(cleanNoTrailing)) {
         matchedSummaryMarker = `${candidate.label} (${cleanNoTrailing.trim().slice(0, 80)})`;
         summaryMarkerAtMs = now();
@@ -192,6 +199,7 @@ export function createPostTestHangWatchdog(input: {
         summaryMarkerAtMs = undefined;
         sawTopLevelSpecTests = false;
         sawTopLevelTapTests = false;
+        sawVitestTestsHeader = false;
         return;
       }
     }
@@ -202,6 +210,7 @@ export function createPostTestHangWatchdog(input: {
       summaryMarkerAtMs = undefined;
       sawTopLevelSpecTests = false;
       sawTopLevelTapTests = false;
+      sawVitestTestsHeader = false;
     }
   };
 

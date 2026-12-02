@@ -5681,6 +5681,16 @@ function reduceSchedulerEventInternal(
         if (intDepBlock) {
           throw new Error(intDepBlock);
         }
+        const concurrentIntegrator = Object.values(current.tasks).find(
+          (other) =>
+            other.id !== taskId &&
+            (other.status === "integrating" || other.status === "integration_resolution"),
+        );
+        if (concurrentIntegrator) {
+          throw new Error(
+            `Task ${taskId} cannot enter integrating while ${concurrentIntegrator.id} is already in ${concurrentIntegrator.status}.`,
+          );
+        }
         if (
           task.status === "approved" &&
           task.workspaceBaselineRevision !== undefined &&
@@ -5691,6 +5701,17 @@ function reduceSchedulerEventInternal(
             `Task ${taskId} candidate baseline (${task.workspaceBaselineRevision}) is stale against current integration revision (${current.integrationRevision}); rebase with fresh evidence and independent review is required before integration.`,
           );
         }
+      }
+      if (
+        status === "integrated" &&
+        !task.conflictPaths?.length &&
+        task.workspaceBaselineRevision !== undefined &&
+        current.integrationRevision !== undefined &&
+        task.workspaceBaselineRevision !== current.integrationRevision
+      ) {
+        throw new Error(
+          `Task ${taskId} cannot complete integration from stale baseline (${task.workspaceBaselineRevision}) against current integration revision (${current.integrationRevision}).`,
+        );
       }
       const isStaleBaselineRebase =
         status === "planned" && (task.status === "submitted" || task.status === "approved");

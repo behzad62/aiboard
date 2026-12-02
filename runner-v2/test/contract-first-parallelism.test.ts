@@ -812,3 +812,165 @@ test("Finding 2 (P1 parallel lifecycle proof): real BuildRuntime dispatches disj
     evidenceStore.close();
   }
 });
+
+test("Finding 2 (dual-integrating guard): two independent parallel tasks (no integrationDependencies) cannot enter integrating concurrently, and the second must rebase onto R1 with fresh evidence & review", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-finding2-dual-int-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(state, { recursive: true });
+  await runGit({ cwd: project, args: ["init"] });
+  await runGit({ cwd: project, args: ["config", "user.email", "test@aiboard.local"] });
+  await runGit({ cwd: project, args: ["config", "user.name", "Test"] });
+  mkdirSync(join(project, "src"), { recursive: true });
+  writeFileSync(join(project, "src/base.ts"), "export const base = 0;\n");
+  await runGit({ cwd: project, args: ["add", "-A"] });
+  await runGit({ cwd: project, args: ["commit", "-m", "base"] });
+  const r0 = (await runGit({ cwd: project, args: ["rev-parse", "HEAD"] })).stdout.trim();
+
+  const evidenceStore = new SqliteEvidenceStore(join(state, "evidence.sqlite"));
+  const store = new SqliteSchedulerStore(join(state, "scheduler.sqlite"), { evidenceStore });
+  const artifacts = new ArtifactStore(join(state, "artifacts"));
+  const workspaces = new WorkspaceManager({ runId: "run_dual_int", repositoryRoot: project, stateDirectory: state, baselineRevision: r0 });
+  const integrator = new IntegrationManager({ runId: "run_dual_int", repositoryRoot: project, stateDirectory: state, baselineRevision: r0 });
+  const changeSets = new Map<string, Awaited<ReturnType<typeof createChangeSet>>>();
+  const wsMap = new Map<string, Awaited<ReturnType<WorkspaceManager["createTaskWorkspace"]>>>();
+  const reviewsByTask = new Map<string, Array<{ attempt: number; baselineRevision: string }>>();
+  let seq = 0;
+  const iso = () => new Date(Date.parse("2026-12-02T14:00:00.000Z") + (++seq) * 1000).toISOString();
+  const proj = () => rebuildSchedulerProjection(store.readRun("run_dual_int"));
+
+  try {
+    store.append({ runId: "run_dual_int", type: "run.initialized", occurredAt: iso(), actor: { role: "runner", id: "runner" }, idempotencyKey: "init", payload: { objective: "dual int guard", baselineRevision: r0 } });
+    store.append({
+      runId: "run_dual_int",
+      type: "plan.created",
+      occurredAt: iso(),
+      actor: { role: "architect", id: "arch" },
+      idempotencyKey: "plan",
+      payload: {
+        revision: 1,
+        tasks: [
+          { id: "T-Ind-1", objective: "ind 1", dependencies: [], status: "planned", attempt: 0, requiredCapabilities: [], acceptanceCriteria: [{ id: "c1", text: "ok" }] },
+          { id: "T-Ind-2", objective: "ind 2", dependencies: [], status: "planned", attempt: 0, requiredCapabilities: [], acceptanceCriteria: [{ id: "c1", text: "ok" }] },
+        ],
+      },
+    });
+
+    const runtime = new BuildRuntime({
+      runId: "run_dual_int",
+      store,
+      evidenceStore,
+      maxConcurrency: 2,
+      maxTaskAttempts: 3,
+      clock: iso,
+      workspaceFor: async (taskValue, attempt) => {
+        const base = proj().integrationRevision ?? r0;
+        const ws = await workspaces.createTaskWorkspace(`${taskValue.id}-a${attempt}`, { baselineRevision: base });
+        wsMap.set(`${taskValue.id}:${attempt}`, ws);
+        return { path: ws.path, workspaceId: ws.workspaceId, baselineRevision: ws.baselineRevision };
+      },
+      workerDriver: {
+        run: async (assignment) => {
+          writeFileSync(join(assignment.workspacePath, `src/${assignment.task.id}.ts`), `export const v = "${assignment.task.id}-${assignment.attempt}";\n`);
+          const ws = wsMap.get(`${assignment.task.id}:${assignment.attempt}`)!;
+          const commit = await workspaces.commitWorkspace(ws, `deliver ${assignment.task.id} a${assignment.attempt}`);
+          const treeId = (await runGit({ cwd: assignment.workspacePath, args: ["rev-parse", `${commit.revision}^{tree}`] })).stdout.trim();
+          const evArt = await artifacts.put(Buffer.from("ok\n"), "text/plain");
+          const errArt = await artifacts.put(Buffer.alloc(0), "text/plain");
+          const ev = evidenceStore.record({
+            runId: "run_dual_int",
+            taskId: assignment.task.id,
+            attempt: assignment.attempt,
+            actor: { role: "worker", id: assignment.workerId },
+            createdAt: iso(),
+            idempotencyKey: `ev:${assignment.task.id}:${assignment.attempt}`,
+            fact: {
+              kind: "command",
+              label: "unit",
+              command: "node",
+              args: ["--test"],
+              cwd: assignment.workspacePath,
+              startedAt: iso(),
+              finishedAt: iso(),
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              cancelled: false,
+              outputTruncated: false,
+              workingTreeIdentity: { status: "known", treeId },
+              stdoutArtifactHash: evArt.hash,
+              stderrArtifactHash: errArt.hash,
+            },
+          });
+          const cs = await createChangeSet({ workspacePath: assignment.workspacePath, artifacts, taskCommit: commit, evidenceArtifactHashes: [evArt.hash], attempt: assignment.attempt, assignedWorkerId: assignment.workerId });
+          changeSets.set(cs.id, cs);
+          return { type: "submitted", changeSetId: cs.id, criterionEvidenceLinks: [{ criterionId: "c1", evidenceId: ev.id, artifactHashes: [evArt.hash] }] };
+        },
+      },
+      architectDriver: {
+        run: async ({ reason, projection }) => {
+          if (reason.type === "review_required") {
+            const task = projection.tasks[reason.taskId]!;
+            const cs = changeSets.get(reason.changeSetId)!;
+            reviewsByTask.set(task.id, [...(reviewsByTask.get(task.id) ?? []), { attempt: task.attempt, baselineRevision: cs.baselineRevision }]);
+            store.append({ runId: "run_dual_int", type: "task.transitioned", occurredAt: iso(), actor: { role: "architect", id: "arch" }, idempotencyKey: `r:${task.id}:${task.attempt}`, payload: { taskId: task.id, status: "architect_review" } });
+            store.append({ runId: "run_dual_int", type: "task.transitioned", occurredAt: iso(), actor: { role: "architect", id: "arch" }, idempotencyKey: `a:${task.id}:${task.attempt}`, payload: { taskId: task.id, status: "approved" } });
+          } else if (reason.type === "integration_approval_required") {
+            const task = projection.tasks[reason.taskId]!;
+            store.append({ runId: "run_dual_int", type: "task.transitioned", occurredAt: iso(), actor: { role: "architect", id: "arch" }, idempotencyKey: `i:${task.id}:${task.attempt}:${reason.changeSetId}`, payload: { taskId: task.id, status: "integrating" } });
+          }
+        },
+      },
+      integrationDriver: {
+        integrate: async ({ changeSetId }) => {
+          const res = await integrator.integrate(changeSets.get(changeSetId)!);
+          return res.status === "integrated"
+            ? { status: "integrated", integrationRevision: res.integrationRevision }
+            : { status: "conflict", integrationRevision: res.integrationRevision, conflictPaths: res.conflictPaths };
+        },
+      },
+    });
+
+    await runtime.step(); // dispatches both concurrently from R0
+    await runtime.step(); // approves T-Ind-1 on R0
+    await runtime.step(); // approves T-Ind-2 on R0
+    assert.equal(proj().tasks["T-Ind-1"]?.status, "approved");
+    assert.equal(proj().tasks["T-Ind-2"]?.status, "approved");
+
+    // Next step transitions T-Ind-1 -> integrating
+    await runtime.step();
+    assert.equal(proj().tasks["T-Ind-1"]?.status, "integrating");
+
+    // Kernel MUST refuse concurrent T-Ind-2 -> integrating while T-Ind-1 is in integrating!
+    assert.throws(
+      () => store.append({ runId: "run_dual_int", type: "task.transitioned", occurredAt: iso(), actor: { role: "architect", id: "arch" }, idempotencyKey: "dual-int-illegal", payload: { taskId: "T-Ind-2", status: "integrating" } }),
+      /cannot enter integrating while T-Ind-1 is already in integrating/i,
+    );
+
+    // Next step MUST execute integrating (T-Ind-1) BEFORE approved (T-Ind-2), advancing R0 -> R1!
+    const intStep = await runtime.step();
+    assert.equal(intStep.action, "integration_integrated");
+    const r1 = proj().integrationRevision!;
+    assert.notEqual(r1, r0);
+    assert.equal(proj().tasks["T-Ind-1"]?.status, "integrated");
+    assert.equal(proj().tasks["T-Ind-2"]?.status, "approved");
+
+    // Now T-Ind-2 MUST rebase onto R1 (cannot integrate stale R0 candidate), run fresh evidence + review on R1, and integrate onto R1 -> R2!
+    let sawRebase = false;
+    for (let i = 0; i < 15; i += 1) {
+      if (proj().tasks["T-Ind-2"]?.status === "integrated") break;
+      const stepRes = await runtime.step();
+      if (stepRes.action === "task_rebase_planned") sawRebase = true;
+    }
+    assert.equal(sawRebase, true, "second independent parallel task must automatically rebase onto R1");
+    assert.equal(proj().tasks["T-Ind-2"]?.status, "integrated");
+    const lastRev2 = (reviewsByTask.get("T-Ind-2") ?? []).at(-1)!;
+    assert.equal(lastRev2.attempt, 2);
+    assert.equal(lastRev2.baselineRevision, r1, "T-Ind-2 final review must bind to post-T-Ind-1 baseline R1");
+  } finally {
+    store.close();
+    evidenceStore.close();
+  }
+});
