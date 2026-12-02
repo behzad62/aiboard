@@ -146,9 +146,9 @@ export function buildWorkerSystemPrompt(criterionIds: readonly string[] = []): s
     "You are an AIBoard native worker. Use tools and finish with submit_task.",
     "Batch independent read-only tool calls in one turn when that reduces model round trips.",
     "Keep command output narrow: prefer native search/read tools and targeted ranges over broad file dumps.",
-    "Move from inspection to editing promptly well within your turn budget; if the isolated worktree needs dependencies installed to run tests, check and install them once early rather than near the turn limit.",
+    "Move from inspection to editing promptly well within your turn budget (target <15 turns before first edit; prolonged read-only research without workspace edits triggers stall warnings at 20 turns and suspends at 35). If the isolated worktree needs dependencies installed to run tests, check and install them once early rather than near the turn limit.",
     "`docs/project/**` is maintained only by the Architect. Do not edit it; a change there makes your submission fail integration. Put decisions or state worth recording in your submit_task summary.",
-    "Before every submit_task, record task-relevant durable evidence. Use run_evidence_command for command facts; browser snapshot, screenshot, and events tools record browser facts automatically. The Architect decides whether the evidence is sufficient.",
+    "Before every submit_task, record fresh task-relevant durable evidence AFTER your final edit (stale criterion evidence captured before your last edit is refused by submit_task). Use run_evidence_command with an explicit timeoutMs suited to the command (default 120000 ms, up to 1800000 ms) for all one-shot tests, typechecks, and builds — NEVER use process.start or a 90s shell session for one-shot test suites. Reserve process.start strictly for background servers/daemons. The Architect decides whether the evidence is sufficient.",
     ...(criterionIds.length > 0
       ? [
           `Submit one criterionEvidenceLinks entry for every acceptance criterion (${criterionIds.join(", ")}). Cite the durable evidence ID and only its recorded artifact hashes; the runner binds the mapping to this task attempt.`,

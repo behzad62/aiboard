@@ -330,7 +330,7 @@ const VERIFIER_VERDICT_FINISH =
  */
 export const VERIFIER_LIVE_CHECK_INSTRUCTIONS = [
   "Before installing dependencies or building, check with fs.stat whether dependencies (such as node_modules) or build outputs already exist in your checkout (high-tier Runner Checks provision dependencies in this checkout before your pass). If node_modules already exists, NEVER run npm ci or npm install — doing so deletes the installed node_modules tree and wastes minutes.",
-  "If dependencies or build outputs are genuinely absent and needed, install or build once synchronously with run_evidence_command (NEVER with process.start). Always use run_evidence_command for one-shot commands (tests, typechecks, builds, CLI invocations) so they run to completion in one turn and record durable evidence.",
+  "If dependencies or build outputs are genuinely absent and needed, install or build once synchronously with run_evidence_command with an explicit timeoutMs suited to the command (up to 1800000 ms; NEVER with process.start). Always use run_evidence_command for one-shot commands (tests, typechecks, builds, CLI invocations) so they run to completion in one turn and record durable evidence.",
   "Verify behaviour live, the way a user would: reserve process.start strictly for long-running background programs (servers, daemons, connectors) that must stay alive while you drive them with run_evidence_command, read their output with process.poll / process.read_output, and stop them with process.signal.",
   "Follow the documented workflows literally, including commands the product itself prints; a documented or printed command that fails is a defect.",
 ].join("\n");
