@@ -187,6 +187,17 @@ export function validateTaskGraph(
   return { valid: issues.length === 0, issues };
 }
 
+export function taskImplementationDependencies(task: Pick<BuildTask, "dependencies" | "implementationDependencies">): readonly string[] {
+  return task.implementationDependencies ?? task.dependencies;
+}
+
+export function taskIntegrationDependencies(task: Pick<BuildTask, "dependencies" | "integrationDependencies">): readonly string[] {
+  if (!task.integrationDependencies || task.integrationDependencies.length === 0) {
+    return task.dependencies;
+  }
+  return [...new Set([...task.dependencies, ...task.integrationDependencies])];
+}
+
 export function readyTaskIds(tasks: readonly BuildTask[]): string[] {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   return tasks
@@ -194,7 +205,7 @@ export function readyTaskIds(tasks: readonly BuildTask[]): string[] {
       (task) =>
         !isFinalVerificationTask(task) &&
         task.status === "planned" &&
-        task.dependencies.every(
+        taskImplementationDependencies(task).every(
           (dependency) => byId.get(dependency)?.status === "integrated"
         )
     )
@@ -203,7 +214,7 @@ export function readyTaskIds(tasks: readonly BuildTask[]): string[] {
 
 /**
  * T4 (EP08/EP13): why a task is not dependency-eligible, or undefined when
- * its dependencies are complete. A missing reference and an incomplete
+ * its implementation dependencies are complete. A missing reference and an incomplete
  * dependency both block; phase labels never do — two unrelated complete
  * tasks need no phase-order dependency, and eligibility never follows
  * from unconditional phase completion.
@@ -215,7 +226,7 @@ export function dependencyBlockReason(
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const task = byId.get(taskId);
   if (!task) return `Unknown task ${taskId}.`;
-  for (const dependency of task.dependencies) {
+  for (const dependency of taskImplementationDependencies(task)) {
     const parent = byId.get(dependency);
     if (!parent) {
       return `Task ${taskId} depends on missing task ${dependency}.`;
@@ -223,6 +234,32 @@ export function dependencyBlockReason(
     if (parent.status !== "integrated") {
       return (
         `Task ${taskId} waits for dependency ${dependency} ` +
+        `(status ${parent.status}).`
+      );
+    }
+  }
+  return undefined;
+}
+
+/**
+ * P1-1: why an approved/integrating task cannot yet integrate into the integration
+ * branch, or undefined when all `dependencies` + `integrationDependencies` are integrated.
+ */
+export function integrationDependencyBlockReason(
+  tasks: readonly BuildTask[],
+  taskId: string,
+): string | undefined {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const task = byId.get(taskId);
+  if (!task) return `Unknown task ${taskId}.`;
+  for (const dependency of taskIntegrationDependencies(task)) {
+    const parent = byId.get(dependency);
+    if (!parent) {
+      return `Task ${taskId} cannot integrate: missing integration dependency ${dependency}.`;
+    }
+    if (parent.status !== "integrated") {
+      return (
+        `Task ${taskId} waits to integrate after ${dependency} ` +
         `(status ${parent.status}).`
       );
     }

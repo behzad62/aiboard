@@ -50,6 +50,7 @@ import {
   V2_AGENTS_SECTION_BODY,
   V2_CLAUDE_POINTER_LINE,
 } from "./project-docs.js";
+import { integrationDependencyBlockReason } from "./task-graph.js";
 import {
   clearContextRecordingSuspension,
   ContextManifestRecordingError,
@@ -2093,7 +2094,7 @@ export class BuildRuntime {
       return this.afterArchitect("review_required");
     }
 
-    const approved = firstTask(projection, "approved");
+    const approved = firstIntegrationEligibleTask(projection, "approved");
     if (approved?.changeSetId) {
       await this.runArchitect({
         type: "integration_approval_required",
@@ -2103,7 +2104,7 @@ export class BuildRuntime {
       return this.afterArchitect("integration_approval_required");
     }
 
-    const integrating = firstTask(projection, "integrating");
+    const integrating = firstIntegrationEligibleTask(projection, "integrating");
     if (integrating?.changeSetId) {
       const result = await this.integrationDriver.integrate({
         runId: this.runId,
@@ -6371,6 +6372,20 @@ function firstTask(
 ): BuildTask | undefined {
   return Object.values(projection.tasks)
     .filter((task) => task.status === status)
+    .sort((left, right) => left.id.localeCompare(right.id))[0];
+}
+
+function firstIntegrationEligibleTask(
+  projection: SchedulerProjection,
+  status: "approved" | "integrating"
+): BuildTask | undefined {
+  const allTasks = Object.values(projection.tasks);
+  return allTasks
+    .filter(
+      (task) =>
+        task.status === status &&
+        integrationDependencyBlockReason(allTasks, task.id) === undefined
+    )
     .sort((left, right) => left.id.localeCompare(right.id))[0];
 }
 

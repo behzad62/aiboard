@@ -23,9 +23,10 @@ import {
 import { isFinalVerificationTask, type BuildTask } from "./task-contracts.js";
 import { readyTaskIds } from "./task-graph.js";
 import type { NativePlanningSchedule } from "./planning-view-contracts.js";
-import type {
-  AssignmentClaim,
-  ExecutionTaskContract,
+import {
+  effectiveImplementationDependencies,
+  type AssignmentClaim,
+  type ExecutionTaskContract,
 } from "./planning-contracts.js";
 import {
   assignmentPacketIdFor,
@@ -232,7 +233,19 @@ export class TaskScheduler {
       if (ownership) reasons.push(ownership);
       const conflict = this.claimConflictFor(projection, task, task.workspacePath ?? task.workspaceId ?? "");
       if (conflict) reasons.push(conflict);
-      return { taskId: task.id, status: task.status, eligible: reasons.length === 0, active, reasons, dependencies: [...(contract?.dependencies ?? task.dependencies)], ...(contract ? { contractId: contract.id } : {}) };
+      return {
+        taskId: task.id,
+        status: task.status,
+        eligible: reasons.length === 0,
+        active,
+        reasons,
+        dependencies: [
+          ...(contract
+            ? effectiveImplementationDependencies(contract)
+            : (task.implementationDependencies ?? task.dependencies)),
+        ],
+        ...(contract ? { contractId: contract.id } : {}),
+      };
     });
     const candidates = tasks.filter((task) => task.eligible).map((row) => projection.tasks[row.taskId]);
     const conflicts: NativePlanningSchedule["conflicts"] = [];
@@ -976,7 +989,9 @@ export class TaskScheduler {
   ): string | undefined {
     if (!task) return undefined;
     const contract = this.readyContractFor(projection, task.id);
-    const dependencies = contract?.dependencies ?? task.dependencies;
+    const dependencies = contract
+      ? effectiveImplementationDependencies(contract)
+      : (task.implementationDependencies ?? task.dependencies);
     for (const dependency of dependencies) {
       const parent = projection.tasks[dependency];
       if (!parent || parent.status !== "integrated") {

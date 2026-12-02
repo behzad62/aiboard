@@ -2043,6 +2043,12 @@ function schedulerTaskFromContract(
     id: contract.id,
     objective: contract.outcome.user,
     dependencies: [...contract.dependencies],
+    ...(contract.implementationDependencies
+      ? { implementationDependencies: [...contract.implementationDependencies] }
+      : {}),
+    ...(contract.integrationDependencies
+      ? { integrationDependencies: [...contract.integrationDependencies] }
+      : {}),
     status: "planned",
     requiredCapabilities: [],
     acceptanceCriteria: contract.acceptance.criteria.map((criterion) => ({
@@ -2075,7 +2081,14 @@ function materializeReadyPlanTasks(projection: SchedulerProjection): void {
   const bindings = { ...(projection.readyPlanTaskBindings ?? {}) };
   const knownIds = new Set(Object.keys(projection.tasks));
   for (const contract of revision.tasks) {
-    const missing = contract.dependencies.filter(
+    const allContractDeps = [
+      ...new Set([
+        ...contract.dependencies,
+        ...(contract.implementationDependencies ?? []),
+        ...(contract.integrationDependencies ?? []),
+      ]),
+    ];
+    const missing = allContractDeps.filter(
       (dependency) =>
         !knownIds.has(dependency) &&
         !revision.tasks.some((candidate) => candidate.id === dependency),
@@ -2106,6 +2119,12 @@ function materializeReadyPlanTasks(projection: SchedulerProjection): void {
         ...existing,
         objective: contract.outcome.user,
         dependencies: [...contract.dependencies],
+        ...(contract.implementationDependencies
+          ? { implementationDependencies: [...contract.implementationDependencies] }
+          : { implementationDependencies: undefined }),
+        ...(contract.integrationDependencies
+          ? { integrationDependencies: [...contract.integrationDependencies] }
+          : { integrationDependencies: undefined }),
         acceptanceCriteria: contract.acceptance.criteria.map((criterion) => ({
           id: criterion.id,
           text: criterion.text,
@@ -13048,6 +13067,12 @@ function cloneBuildTask(task: BuildTask): BuildTask {
     ...(task.validationScope ? { validationScope: cloneValidationScope(task.validationScope) } : {}),
     ...(task.validationBudget ? { validationBudget: cloneValidationBudgetSubmission(task.validationBudget) } : {}),
     dependencies: [...task.dependencies],
+    ...(task.implementationDependencies
+      ? { implementationDependencies: [...task.implementationDependencies] }
+      : {}),
+    ...(task.integrationDependencies
+      ? { integrationDependencies: [...task.integrationDependencies] }
+      : {}),
     requiredCapabilities: [...task.requiredCapabilities],
     ...(task.acceptanceCriteria
       ? { acceptanceCriteria: task.acceptanceCriteria.map((criterion) => ({ ...criterion })) }
