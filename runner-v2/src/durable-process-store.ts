@@ -433,6 +433,27 @@ export interface DurableProcessRuntimeWriter {
   claim(record: PreparedSubprocessClaim): DurableClaimResult;
   apply(command: OwnedDurableProcessCommand): DurableSubprocessRecord;
 }
+export interface CompactSettledRecordsOptions {
+  /** Number of newest rows (by rowid) to leave untouched. Defaults to 100. */
+  readonly keepRecentCount?: number;
+  /** Minimum record_json byte length to consider for compaction. Defaults to 8192. */
+  readonly minRecordBytes?: number;
+  /** Maximum rows to compact in one call. Defaults to 1000. */
+  readonly maxRows?: number;
+  /** Reclaim freed SQLite pages via VACUUM when >= 1 row was compacted. Defaults to false. */
+  readonly vacuum?: boolean;
+}
+
+export interface CompactSettledRecordsResult {
+  readonly scannedRows: number;
+  readonly compactedRows: number;
+  readonly skippedInvalidOrUnsettled: number;
+  readonly bytesBefore: number;
+  readonly bytesAfter: number;
+  readonly bytesSaved: number;
+  readonly vacuumed: boolean;
+}
+
 export interface DurableProcessStore {
   readonly coordinationId: string;
   readByInvocation(invocationId: string): DurableSubprocessRecord | undefined;
@@ -456,6 +477,13 @@ export interface DurableProcessStore {
       readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
     }[];
   };
+  /**
+   * P2-2: Safely compacts bulky output tails on older, HMAC-verified, strictly settled
+   * (`cleaned` + `verified_empty` + zero pending effects) rows while preserving schema v2
+   * rollback compatibility, mutation-log derivation parity, cleanup proofs, and HMAC integrity.
+   * Never touches active, unsettled, or corrupt/tampered rows.
+   */
+  compactSettledRecords?(options?: CompactSettledRecordsOptions): CompactSettledRecordsResult;
   close(): void;
 }
 
@@ -549,6 +577,9 @@ abstract class AuthorityStore implements DurableProcessStore {
       readonly binding: NonNullable<DurableSubprocessRecord["backendBinding"]>;
     }[];
   };
+  compactSettledRecords?(
+    options?: CompactSettledRecordsOptions,
+  ): CompactSettledRecordsResult;
   abstract close(): void;
 }
 
@@ -920,6 +951,196 @@ class SqliteDurableProcessStore extends AuthorityStore {
       throw error;
     }
   }
+  compactSettledRecords(
+    options: CompactSettledRecordsOptions = {},
+  ): CompactSettledRecordsResult {
+    this.assertWritable();
+    const keepRecentCount =
+      typeof options.keepRecentCount === "number" && Number.isFinite(options.keepRecentCount)
+        ? Math.max(0, Math.floor(options.keepRecentCount))
+        : 100;
+    const minRecordBytes =
+      typeof options.minRecordBytes === "number" && Number.isFinite(options.minRecordBytes)
+        ? Math.max(0, Math.floor(options.minRecordBytes))
+        : 8_192;
+    const maxRows =
+      typeof options.maxRows === "number" && Number.isFinite(options.maxRows)
+        ? Math.max(1, Math.floor(options.maxRows))
+        : 1_000;
+    let scannedRows = 0;
+    let compactedRows = 0;
+    let skippedInvalidOrUnsettled = 0;
+    let bytesBefore = 0;
+    let bytesAfter = 0;
+    const committedCacheUpdates: Array<{
+      readonly invocationId: string;
+      readonly entry: VerifiedSettledEntry;
+    }> = [];
+
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const cutoffRow = keepRecentCount > 0
+        ? (this.database
+            .prepare(
+              "SELECT rowid FROM durable_processes ORDER BY rowid DESC LIMIT 1 OFFSET ?",
+            )
+            .get(keepRecentCount) as { readonly rowid?: number } | undefined)
+        : undefined;
+      const maxEligibleRowId = keepRecentCount > 0 ? cutoffRow?.rowid : undefined;
+      if (keepRecentCount > 0 && maxEligibleRowId === undefined) {
+        this.database.exec("COMMIT");
+        return {
+          scannedRows: 0,
+          compactedRows: 0,
+          skippedInvalidOrUnsettled: 0,
+          bytesBefore: 0,
+          bytesAfter: 0,
+          bytesSaved: 0,
+          vacuumed: false,
+        };
+      }
+
+      const candidates = (
+        maxEligibleRowId !== undefined
+          ? this.database
+              .prepare(
+                "SELECT invocation_id, revision, record_json, integrity FROM durable_processes WHERE rowid <= ? AND length(record_json) >= ? ORDER BY rowid ASC LIMIT ?",
+              )
+              .all(maxEligibleRowId, minRecordBytes, maxRows)
+          : this.database
+              .prepare(
+                "SELECT invocation_id, revision, record_json, integrity FROM durable_processes WHERE length(record_json) >= ? ORDER BY rowid ASC LIMIT ?",
+              )
+              .all(minRecordBytes, maxRows)
+      ) as unknown as ProcessRow[];
+
+      const updateStmt = this.database.prepare(
+        "UPDATE durable_processes SET record_json = ?, integrity = ? WHERE invocation_id = ? AND revision = ? AND integrity = ?",
+      );
+
+      for (const row of candidates) {
+        scannedRows += 1;
+        // 1. Fail-closed HMAC verification BEFORE touching anything — never mask tampering.
+        if (
+          typeof row.integrity !== "string" ||
+          !safeEqual(this.sign(row.invocation_id, row.revision, row.record_json), row.integrity)
+        ) {
+          skippedInvalidOrUnsettled += 1;
+          continue;
+        }
+        let parsed: DurableSubprocessRecord;
+        try {
+          parsed = parseDurableSubprocessRecord(JSON.parse(row.record_json));
+          if (parsed.invocationId !== row.invocation_id || parsed.revision !== row.revision) {
+            skippedInvalidOrUnsettled += 1;
+            continue;
+          }
+        } catch {
+          skippedInvalidOrUnsettled += 1;
+          continue;
+        }
+        // 2. Strictly settled cleaned + verified_empty rows only.
+        const settled = extractStrictSettled(parsed);
+        if (
+          !settled.settled ||
+          parsed.state !== "cleaned" ||
+          parsed.cleanup.state !== "verified_empty" ||
+          parsed.pendingEffects.length > 0 ||
+          !parsed.output ||
+          parsed.output.length === 0
+        ) {
+          skippedInvalidOrUnsettled += 1;
+          continue;
+        }
+
+        // 3. Strip bulky output tails inside output-bearing mutations (begin_verify / fail) and re-derive the exact v2 record.
+        let anyChanged = false;
+        const compactedMutations = parsed.mutations.map((mutation) => {
+          if (
+            (mutation.kind !== "begin_verify" && mutation.kind !== "fail") ||
+            !Array.isArray(mutation.data.output)
+          ) {
+            return mutation;
+          }
+          let mutationChanged = false;
+          const nextOutput = (mutation.data.output as readonly ProcessOutputDisposition[]).map((entry) => {
+            if (entry.tail.length === 0 && entry.tailBytesBase64 === undefined && entry.tailByteLength === undefined) {
+              return entry;
+            }
+            mutationChanged = true;
+            anyChanged = true;
+            const {
+              tailBytesBase64: _dropB64,
+              tailByteLength: _dropLen,
+              ...rest
+            } = entry;
+            return {
+              ...rest,
+              tail: "",
+              truncated: entry.totalBytes > 0,
+            };
+          });
+          return mutationChanged
+            ? { ...mutation, data: { ...mutation.data, output: nextOutput } }
+            : mutation;
+        });
+        if (!anyChanged) continue;
+
+        const compacted = parseDurableSubprocessRecord(deriveRecord(compactedMutations));
+        const nextJson = canonicalJson(compacted);
+        if (nextJson.length >= row.record_json.length) continue;
+
+        const nextIntegrity = this.sign(compacted.invocationId, compacted.revision, nextJson);
+        const res = updateStmt.run(
+          nextJson,
+          nextIntegrity,
+          row.invocation_id,
+          row.revision,
+          row.integrity,
+        );
+        if (res.changes !== 1) continue;
+
+        compactedRows += 1;
+        bytesBefore += row.record_json.length;
+        bytesAfter += nextJson.length;
+        if (settled.cleanedBinding) {
+          committedCacheUpdates.push({
+            invocationId: compacted.invocationId,
+            entry: {
+              revision: compacted.revision,
+              integrity: nextIntegrity,
+              cleanedBinding: structuredClone(settled.cleanedBinding),
+            },
+          });
+        }
+      }
+      this.database.exec("COMMIT");
+      for (const update of committedCacheUpdates) {
+        this.verifiedSettled.set(update.invocationId, update.entry);
+      }
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {}
+      throw error;
+    }
+
+    let vacuumed = false;
+    if (options.vacuum === true && compactedRows > 0) {
+      this.database.exec("VACUUM");
+      vacuumed = true;
+    }
+
+    return {
+      scannedRows,
+      compactedRows,
+      skippedInvalidOrUnsettled,
+      bytesBefore,
+      bytesAfter,
+      bytesSaved: Math.max(0, bytesBefore - bytesAfter),
+      vacuumed,
+    };
+  }
   close(): void {
     this.verifiedSettled.clear();
     this.verifiedDataVersion = undefined;
@@ -982,6 +1203,9 @@ function kernelFor(store: AuthorityStore): DurableProcessStoreKernel {
     listRowRevisions: store.listRowRevisions.bind(store),
     listUnsettledRowIds: store.listUnsettledRowIds.bind(store),
     listUnsettledAndCleanedBindings: store.listUnsettledAndCleanedBindings.bind(store),
+    ...(store.compactSettledRecords
+      ? { compactSettledRecords: store.compactSettledRecords.bind(store) }
+      : {}),
     close: store.close.bind(store),
   });
   const kernel = { store: publicStore };
