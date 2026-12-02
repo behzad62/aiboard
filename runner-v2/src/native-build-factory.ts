@@ -70,6 +70,7 @@ import type {
 } from "./build-observability.js";
 import {
   loadFinalVerificationDiagnostics,
+  projectBuildPerformanceObservability,
   projectExecutionSafetyObservability,
   projectFinalVerificationObservability,
   projectIndependentVerifierObservability,
@@ -2855,6 +2856,17 @@ export class NativeBuildFactory {
             projectIndependentVerifierObservability(schedulerProjection),
           contextManifestCount: contextManifests.listRun(spec.runId).length,
           planning: projectPlanningObservability(schedulerProjection),
+          performance: projectBuildPerformanceObservability({
+            runId: spec.runId,
+            events: schedulerEvents,
+            evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
+            budget: observedBudget,
+            tools: toolCalls,
+            projection: schedulerProjection,
+            maxConcurrency: spec.maxConcurrency,
+            workerRuntimeCount: spec.workerRuntimeIds.length,
+            includeLiveEvidence: true,
+          }),
         };
       },
       contextManifests: () => contextManifests.listRun(spec.runId),
@@ -3393,6 +3405,17 @@ export class NativeBuildFactory {
             independentVerifier:
               projectIndependentVerifierObservability(schedulerProjection),
             contextManifestCount: contextManifestStore?.listRun(spec.runId).length ?? 0,
+            performance: projectBuildPerformanceObservability({
+              runId: spec.runId,
+              events: schedulerEvents,
+              evidence: evidenceStore ? evidenceStore.list({ runId: spec.runId, limit: 1_000 }) : [],
+              budget: historicalUsage(),
+              tools: toolCalls,
+              projection: schedulerProjection,
+              maxConcurrency: spec.maxConcurrency,
+              workerRuntimeCount: spec.workerRuntimeIds.length,
+              includeLiveEvidence: false,
+            }),
           };
         },
         contextManifests: () => contextManifestStore?.listRun(spec.runId) ?? [],

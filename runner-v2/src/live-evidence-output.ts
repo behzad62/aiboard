@@ -23,7 +23,7 @@ export interface LiveEvidenceEvent {
   readonly occurredAt: string;
 }
 
-interface ActiveEvidenceState {
+export interface ActiveEvidenceState {
   readonly callId: string;
   readonly sessionId: string;
   readonly taskId?: string;

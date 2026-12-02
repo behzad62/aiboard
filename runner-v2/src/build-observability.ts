@@ -1,5 +1,7 @@
 import { explicitStartBlocked, finalVerificationReviewAccepted } from "./scheduler-store.js";
 import { handoffNotVerifiedItems, type HandoffSnapshotNotVerifiedItem } from "./handoff-snapshot.js";
+import { analyzePlanParallelism, type PlanParallelismReport } from "./planning-contracts.js";
+import { activeLiveEvidenceCommands, type ActiveEvidenceState } from "./live-evidence-output.js";
 import { readFile, realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 
@@ -415,10 +417,210 @@ export interface BuildObservabilitySnapshot {
    * coverage) and on snapshots reduced before T7b.
    */
   planning?: PlanningObservability;
+  /** P2-1: Read-only build performance inspector rollup (wall-clock, evidence reuse/timeouts, model/tool usage, DAG width, live commands). */
+  performance?: BuildPerformanceObservability;
   /** Terminal-reader provenance so absent legacy stores are never shown as live empty state. */
   historical?: {
     terminalState: "completed" | "failed" | "stopped";
     provenance: HistoricalReadProvenanceBySurface;
+  };
+}
+
+export interface BuildPerformanceSlowCommand {
+  readonly id: string;
+  readonly taskId: string;
+  readonly label: string;
+  readonly command: string;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+  readonly reused: boolean;
+}
+
+export interface BuildPerformanceObservability {
+  readonly wallClock: {
+    readonly startedAt?: string;
+    readonly latestEventAt?: string;
+    readonly totalWallMs: number;
+    readonly pausedMs: number;
+    readonly activeMs: number;
+  };
+  readonly evidence: {
+    readonly totalCommands: number;
+    readonly reusedCommands: number;
+    readonly reuseRate: number;
+    readonly timedOutCommands: number;
+    readonly totalCommandDurationMs: number;
+    readonly timedOutDurationMs: number;
+    readonly slowestCommands: readonly BuildPerformanceSlowCommand[];
+  };
+  readonly model: {
+    readonly modelCalls: number;
+    readonly estimatedCostUsd: number;
+    readonly inputTokens: number;
+    readonly cachedInputTokens: number;
+    readonly outputTokens: number;
+    readonly cacheHitRate: number;
+    readonly modelActiveMs: number;
+  };
+  readonly tools: {
+    readonly totalCalls: number;
+    readonly errorCalls: number;
+    readonly topTools: ReadonlyArray<{ readonly toolName: string; readonly count: number; readonly errorCount: number }>;
+  };
+  readonly parallelism?: PlanParallelismReport & {
+    readonly configuredMaxConcurrency?: number;
+    readonly configuredWorkerRuntimes?: number;
+  };
+  readonly liveEvidence: readonly ActiveEvidenceState[];
+}
+
+const READ_ONLY_OBSERVE_EVENT_PAUSE = new Set(["build.paused", "architect.handoff_required"]);
+const READ_ONLY_OBSERVE_EVENT_RESUME = new Set(["build.resumed", "architect.handoff_completed"]);
+
+/**
+ * P2-1: Pure, single-pass read-only performance inspector rollup derived strictly from
+ * durable run telemetry plus process-local transient live-evidence activity.
+ */
+export function projectBuildPerformanceObservability(input: {
+  readonly runId: string;
+  readonly events: readonly SchedulerEvent[];
+  readonly evidence: readonly EvidenceRecord[];
+  readonly budget: BudgetProjection;
+  readonly tools: readonly BuildToolObservation[];
+  readonly projection: SchedulerProjection;
+  readonly maxConcurrency?: number;
+  readonly workerRuntimeCount?: number;
+  readonly includeLiveEvidence?: boolean;
+}): BuildPerformanceObservability {
+  let startedMs: number | undefined;
+  let latestMs: number | undefined;
+  let startedAt: string | undefined;
+  let latestEventAt: string | undefined;
+  let pausedSinceMs: number | undefined;
+  let pausedMs = 0;
+
+  for (const event of input.events) {
+    const ts = Date.parse(event.occurredAt);
+    if (!Number.isFinite(ts)) continue;
+    if (startedMs === undefined || ts < startedMs) {
+      startedMs = ts;
+      startedAt = event.occurredAt;
+    }
+    if (latestMs === undefined || ts >= latestMs) {
+      latestMs = ts;
+      latestEventAt = event.occurredAt;
+    }
+    if (READ_ONLY_OBSERVE_EVENT_PAUSE.has(event.type)) {
+      if (pausedSinceMs === undefined) pausedSinceMs = ts;
+    } else if (READ_ONLY_OBSERVE_EVENT_RESUME.has(event.type)) {
+      if (pausedSinceMs !== undefined && ts >= pausedSinceMs) {
+        pausedMs += ts - pausedSinceMs;
+      }
+      pausedSinceMs = undefined;
+    }
+  }
+  const totalWallMs = startedMs !== undefined && latestMs !== undefined && latestMs >= startedMs ? latestMs - startedMs : 0;
+  if (pausedSinceMs !== undefined && latestMs !== undefined && latestMs >= pausedSinceMs) {
+    pausedMs += latestMs - pausedSinceMs;
+  }
+  const activeMs = Math.max(0, totalWallMs - pausedMs);
+
+  let totalCommands = 0;
+  let reusedCommands = 0;
+  let timedOutCommands = 0;
+  let totalCommandDurationMs = 0;
+  let timedOutDurationMs = 0;
+  const cmdDurations: BuildPerformanceSlowCommand[] = [];
+
+  for (const record of input.evidence) {
+    if (record.fact.kind !== "command") continue;
+    totalCommands += 1;
+    const reused = Boolean(record.fact.reused_from);
+    if (reused) reusedCommands += 1;
+    const s = Date.parse(record.fact.startedAt);
+    const f = Date.parse(record.fact.finishedAt);
+    const durationMs = Number.isFinite(s) && Number.isFinite(f) && f >= s ? f - s : 0;
+    if (!reused) totalCommandDurationMs += durationMs;
+    if (record.fact.timedOut) {
+      timedOutCommands += 1;
+      timedOutDurationMs += durationMs;
+    }
+    cmdDurations.push({
+      id: record.id,
+      taskId: record.taskId,
+      label: record.fact.label,
+      command: record.fact.command,
+      durationMs,
+      timedOut: Boolean(record.fact.timedOut),
+      reused,
+    });
+  }
+  cmdDurations.sort((a, b) => b.durationMs - a.durationMs);
+
+  const usage = input.budget.lifetime;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const totalInput = usage.inputTokens + cachedInputTokens;
+  const cacheHitRate = totalInput > 0 ? Number((cachedInputTokens / totalInput).toFixed(4)) : 0;
+
+  let totalToolCalls = 0;
+  let errorToolCalls = 0;
+  const toolCounts = new Map<string, { count: number; errorCount: number }>();
+  for (const tool of input.tools) {
+    totalToolCalls += 1;
+    if (tool.isError) errorToolCalls += 1;
+    const entry = toolCounts.get(tool.toolName) ?? { count: 0, errorCount: 0 };
+    entry.count += 1;
+    if (tool.isError) entry.errorCount += 1;
+    toolCounts.set(tool.toolName, entry);
+  }
+  const topTools = [...toolCounts.entries()]
+    .map(([toolName, stats]) => ({ toolName, ...stats }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  const plan = input.projection.planning?.plan;
+  const currentRevision = plan ? plan.revisionsById[plan.currentRevisionId] : undefined;
+  const parallelism = currentRevision
+    ? {
+        ...analyzePlanParallelism(currentRevision.tasks),
+        ...(input.maxConcurrency !== undefined ? { configuredMaxConcurrency: input.maxConcurrency } : {}),
+        ...(input.workerRuntimeCount !== undefined ? { configuredWorkerRuntimes: input.workerRuntimeCount } : {}),
+      }
+    : undefined;
+
+  return {
+    wallClock: {
+      ...(startedAt ? { startedAt } : {}),
+      ...(latestEventAt ? { latestEventAt } : {}),
+      totalWallMs,
+      pausedMs,
+      activeMs,
+    },
+    evidence: {
+      totalCommands,
+      reusedCommands,
+      reuseRate: totalCommands > 0 ? Number((reusedCommands / totalCommands).toFixed(4)) : 0,
+      timedOutCommands,
+      totalCommandDurationMs,
+      timedOutDurationMs,
+      slowestCommands: cmdDurations.slice(0, 5),
+    },
+    model: {
+      modelCalls: usage.modelCalls,
+      estimatedCostUsd: Number((usage.estimatedCostMicros / 1_000_000).toFixed(6)),
+      inputTokens: usage.inputTokens,
+      cachedInputTokens,
+      outputTokens: usage.outputTokens,
+      cacheHitRate,
+      modelActiveMs: usage.activeMs,
+    },
+    tools: {
+      totalCalls: totalToolCalls,
+      errorCalls: errorToolCalls,
+      topTools,
+    },
+    ...(parallelism ? { parallelism } : {}),
+    liveEvidence: input.includeLiveEvidence === false ? [] : activeLiveEvidenceCommands(input.runId),
   };
 }
 
