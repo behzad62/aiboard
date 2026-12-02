@@ -851,12 +851,19 @@ export interface PlanParallelismWildcard {
   readonly surface: string;
 }
 
+export interface PlanParallelismConflict {
+  readonly taskA: string;
+  readonly taskB: string;
+  readonly overlap: string;
+}
+
 export interface PlanParallelismReport {
   readonly taskCount: number;
   readonly criticalPathLength: number;
   readonly maxWidth: number;
   readonly parallelismRatio: number;
   readonly wildcardSurfaces: readonly PlanParallelismWildcard[];
+  readonly concurrentClaimConflicts: readonly PlanParallelismConflict[];
   readonly hints: readonly string[];
 }
 
@@ -865,14 +872,30 @@ function isWildcardOrRootSurface(surface: string): boolean {
   return s === "." || s === "./" || s === "*" || s === "**" || s.endsWith("/**") || s.endsWith("/*");
 }
 
+function surfacesCouldOverlap(a: string, b: string): boolean {
+  const na = a.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  const nb = b.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na === "." || nb === "." || na === "*" || nb === "*" || na === "**" || nb === "**") return true;
+  const prefixA = na.endsWith("/**") ? na.slice(0, -3) : na.endsWith("/*") ? na.slice(0, -2) : undefined;
+  const prefixB = nb.endsWith("/**") ? nb.slice(0, -3) : nb.endsWith("/*") ? nb.slice(0, -2) : undefined;
+  if (prefixA !== undefined && (nb === prefixA || nb.startsWith(`${prefixA}/`))) return true;
+  if (prefixB !== undefined && (na === prefixB || na.startsWith(`${prefixB}/`))) return true;
+  if (prefixA !== undefined && prefixB !== undefined && (prefixA.startsWith(`${prefixB}/`) || prefixB.startsWith(`${prefixA}/`))) return true;
+  return false;
+}
+
 /**
- * Advisory critical-path & surface-width diagnostic for a plan's task contracts (P1-1).
- * Uses `effectiveImplementationDependencies` so contract-first parallel lanes show their true width.
+ * Advisory critical-path & surface-width diagnostic for a plan's task contracts (P1-1 / Gap 2).
+ * Uses `effectiveImplementationDependencies` so contract-first parallel lanes show their true width,
+ * and flags concurrent claim/surface overlaps that would serialize otherwise independent tasks at dispatch.
  */
 export function analyzePlanParallelism(tasks: readonly ExecutionTaskContract[]): PlanParallelismReport {
   const validTasks = tasks.filter(isObj) as ExecutionTaskContract[];
   const byId = new Map(validTasks.map((task) => [task.id, task]));
   const depthMemo = new Map<string, number>();
+  const ancestorsMemo = new Map<string, Set<string>>();
   const visiting = new Set<string>();
   const depthOf = (id: string): number => {
     const cached = depthMemo.get(id);
@@ -890,6 +913,24 @@ export function analyzePlanParallelism(tasks: readonly ExecutionTaskContract[]):
     depthMemo.set(id, depth);
     return depth;
   };
+  const ancestorsOf = (id: string): Set<string> => {
+    const cached = ancestorsMemo.get(id);
+    if (cached) return cached;
+    const set = new Set<string>();
+    if (visiting.has(id)) return set;
+    const task = byId.get(id);
+    if (!task) return set;
+    visiting.add(id);
+    for (const dep of effectiveImplementationDependencies(task)) {
+      if (byId.has(dep)) {
+        set.add(dep);
+        for (const anc of ancestorsOf(dep)) set.add(anc);
+      }
+    }
+    visiting.delete(id);
+    ancestorsMemo.set(id, set);
+    return set;
+  };
   const layerCounts = new Map<number, number>();
   let criticalPathLength = 0;
   const wildcardSurfaces: PlanParallelismWildcard[] = [];
@@ -901,6 +942,29 @@ export function analyzePlanParallelism(tasks: readonly ExecutionTaskContract[]):
       for (const surface of task.writableSurfaces) {
         if (isWildcardOrRootSurface(surface)) {
           wildcardSurfaces.push({ taskId: task.id, surface });
+        }
+      }
+    }
+  }
+  const concurrentClaimConflicts: PlanParallelismConflict[] = [];
+  for (let i = 0; i < validTasks.length; i += 1) {
+    const a = validTasks[i]!;
+    const ancA = ancestorsOf(a.id);
+    const claimsA = [
+      ...(isNonBlankStringArray(a.writableSurfaces) ? a.writableSurfaces : []),
+      ...(isNonBlankStringArray(a.sharedResourceClaims) ? a.sharedResourceClaims.map((r) => `resource:${r}`) : []),
+    ];
+    for (let j = i + 1; j < validTasks.length; j += 1) {
+      const b = validTasks[j]!;
+      if (ancA.has(b.id) || ancestorsOf(b.id).has(a.id)) continue;
+      const claimsB = [
+        ...(isNonBlankStringArray(b.writableSurfaces) ? b.writableSurfaces : []),
+        ...(isNonBlankStringArray(b.sharedResourceClaims) ? b.sharedResourceClaims.map((r) => `resource:${r}`) : []),
+      ];
+      for (const ca of claimsA) {
+        if (claimsB.some((cb) => surfacesCouldOverlap(ca, cb))) {
+          concurrentClaimConflicts.push({ taskA: a.id, taskB: b.id, overlap: ca });
+          break;
         }
       }
     }
@@ -919,12 +983,18 @@ export function analyzePlanParallelism(tasks: readonly ExecutionTaskContract[]):
       `${wildcardSurfaces.length} task writable surface(s) use broad root/wildcard patterns (${wildcardSurfaces.slice(0, 4).map((w) => `${w.taskId}:${w.surface}`).join(", ")}). Narrow file-level surfaces prevent false concurrent-worker claim conflicts.`,
     );
   }
+  if (concurrentClaimConflicts.length > 0) {
+    hints.push(
+      `${concurrentClaimConflicts.length} independent task pair(s) overlap on writable surfaces/shared resources (${concurrentClaimConflicts.slice(0, 3).map((c) => `${c.taskA}/${c.taskB} on ${c.overlap}`).join(", ")}), which will serialize them at dispatch; narrow surfaces to disjoint files to unlock parallel execution.`,
+    );
+  }
   return {
     taskCount: validTasks.length,
     criticalPathLength,
     maxWidth,
     parallelismRatio,
     wildcardSurfaces,
+    concurrentClaimConflicts,
     hints,
   };
 }

@@ -6,6 +6,7 @@ import type {
 } from "./agent-contracts.js";
 import type { ArtifactStore } from "./artifact-store.js";
 import {
+  analyzePlanParallelism,
   buildExecutionPlanRevision,
   normalizePlanSubmission,
   validateExecutionPlanRevision,
@@ -560,7 +561,7 @@ function draftPlanTool(
           validation.issues.map((issue) => issue.message),
         );
       }
-      return appendEvent(store, {
+      const drafted = appendEvent(store, {
         runId: context.runId,
         type: "planning.plan_drafted",
         occurredAt: clock(),
@@ -574,6 +575,20 @@ function draftPlanTool(
         action: "plan_created",
         referenceId: revision.revisionId,
       });
+      const parallelism = analyzePlanParallelism(revision.tasks);
+      if (parallelism.hints.length > 0 && !drafted.isError) {
+        return {
+          ...drafted,
+          content: [
+            ...drafted.content,
+            {
+              type: "text",
+              text: `Advisory parallelism diagnostics: ${parallelism.hints.join(" ")}`,
+            },
+          ],
+        };
+      }
+      return drafted;
     },
   });
 }
@@ -705,7 +720,21 @@ function revisePlanTool(
         action: "plan_reconciled",
         referenceId: revision.revisionId,
       });
-      return revisedDuringCritiqueResolution(revised, projection, revision);
+      const parallelism = analyzePlanParallelism(revision.tasks);
+      const withHints =
+        parallelism.hints.length > 0 && !revised.isError
+          ? {
+              ...revised,
+              content: [
+                ...revised.content,
+                {
+                  type: "text" as const,
+                  text: `Advisory parallelism diagnostics: ${parallelism.hints.join(" ")}`,
+                },
+              ],
+            }
+          : revised;
+      return revisedDuringCritiqueResolution(withHints, projection, revision);
     },
   });
 }
