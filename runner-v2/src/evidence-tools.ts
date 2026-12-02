@@ -77,6 +77,8 @@ export interface EvidenceToolsOptions {
    * worker's checks sets it; no tool input can.
    */
   factSource?: CommandEvidenceSource;
+  /** Gap 3: force fresh execution (disables all command reuse, e.g. for independent reviews/boundary verification). */
+  freshExecution?: boolean;
 }
 
 export function createEvidenceTools(options: EvidenceToolsOptions): NativeTool<unknown>[] {
@@ -247,8 +249,11 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
           workingDirectory: cwd,
           timeoutMs: input.timeoutMs,
           // Kept files must come from this execution, never from a reused earlier result; a re-run of a CLI's claim
-          // (CW6) is a run of its own, never an earlier result.
-          ...(input.outputs || options.factSource ? { freshExecution: true as const } : {}),
+          // (CW6) is a run of its own, never an earlier result. Independent verifiers and explicit
+          // freshExecution callers also never reuse cached command evidence.
+          ...(input.outputs || options.factSource || options.freshExecution || context.actor.role === "verifier"
+            ? { freshExecution: true as const }
+            : {}),
           onLiveOutput: (stream, chunk) => {
             publishLiveEvidenceOutput({
               ...liveBase,

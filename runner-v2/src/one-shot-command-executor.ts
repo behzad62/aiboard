@@ -2,7 +2,7 @@ import {
   assertCurrentConsumedExecutionGrantClaims,
   MAX_EXECUTION_GRANT_TTL_MS,
 } from "./execution-grants.js";
-import { commandReuseKey, findReusableCommand, type CommandExecutionSnapshot } from "./command-evidence-reuse.js";
+import { captureInstalledWorkspaceStateDigest, commandReuseKey, crossWorktreeCommandReuseKey, findReusableCommand, type CommandExecutionSnapshot } from "./command-evidence-reuse.js";
 import type { EvidenceRecord, EvidenceStore } from "./evidence-store.js";
 import type { WorkingTreeIdentity } from "./command-evidence-identity.js";
 import { fingerprintChildEnvironment, unknownChildEnvironment, type ChildEnvironmentIdentity } from "./command-evidence-identity.js";
@@ -268,6 +268,7 @@ export function createRuntimeBackedOneShotCommandExecutor(
       let effectiveEnvironment: Readonly<Record<string, string>> = {};
       let reuseSource: EvidenceRecord | undefined;
       let reuseKey: string | undefined;
+      let crossWorktreeKey: string | undefined;
       let childEnvironmentAudit: import("./child-environment.js").ChildEnvironmentAudit | undefined;
       try {
         const prepared = options.environments.prepare({ workingDirectory: request.workingDirectory, ambient: options.ambientEnvironment, explicitOverrides: request.explicitEnvironment, runId: originalIntent.runId, ...(originalIntent.sessionId ? { sessionId: originalIntent.sessionId } : {}), invocationId });
@@ -346,7 +347,10 @@ export function createRuntimeBackedOneShotCommandExecutor(
         let resolvedProcess: GenericProcessResult;
         try {
           let invoked = await options.runtime.invoke({
-            ...(selection.enforcement === "unconfined_explicit_full" && evidenceReuse && request.captureOutputBytes === undefined && request.freshExecution !== true && ["run_evidence_command", "final-verification.command"].includes(request.context.toolName) ? {
+            // Gap 3 (Blocking #1): independent verifiers (`actor.role === "verifier"`) NEVER reuse cached evidence.
+            // Cross-worktree reuse is additionally restricted strictly to worker/subagent `run_evidence_command`
+            // so FinalVerificationRuntime, delivery boundary checks, flaky-test reruns, and Architect checks always execute fresh across worktrees.
+            ...(selection.enforcement === "unconfined_explicit_full" && evidenceReuse && request.captureOutputBytes === undefined && request.freshExecution !== true && request.context.actor.role !== "verifier" && ["run_evidence_command", "final-verification.command"].includes(request.context.toolName) ? {
               assertReuseAuthority: () => assertCurrentConsumedExecutionGrantClaims(claims),
               reusePreparedEnvironment: async (environment: Readonly<Record<string, string>>, executionContext: {requiredLifecycleScope: string; implementationDigest: string; configDigest: string}) => {
                 assertCurrentConsumedExecutionGrantClaims(claims);
@@ -359,13 +363,30 @@ export function createRuntimeBackedOneShotCommandExecutor(
                   ? preCaptured.tree
                   : await reuse.captureTree(launchIntent.workingDirectory, request);
                 reuseKey = commandReuseKey({...request, executable: launchIntent.executable, arguments: launchIntent.arguments, workingDirectory: launchIntent.workingDirectory}, tree, childEnvironmentIdentity, executionContext);
+                const allowCrossWorktree =
+                  request.context.toolName === "run_evidence_command" &&
+                  (request.context.actor.role === "worker" || request.context.actor.role === "subagent");
+                if (allowCrossWorktree && tree.status === "known") {
+                  const installedStateDigest = await captureInstalledWorkspaceStateDigest(launchIntent.workingDirectory);
+                  crossWorktreeKey = crossWorktreeCommandReuseKey(
+                    {...request, executable: launchIntent.executable, arguments: launchIntent.arguments},
+                    tree,
+                    childEnvironmentIdentity,
+                    executionContext,
+                    installedStateDigest,
+                  );
+                }
                 if (!reuseKey) return undefined;
-                const source = await findReusableCommand(reuse.store, reuse.artifacts, request.context.runId, reuseKey);
+                const source = await findReusableCommand(reuse.store, reuse.artifacts, request.context.runId, reuseKey, {
+                  ...(crossWorktreeKey ? { crossWorktreeKey } : {}),
+                  requestTimeoutMs: request.timeoutMs,
+                });
                 assertCurrentConsumedExecutionGrantClaims(claims);
                 if (!source) return undefined;
                 const settledTree = await reuse.captureTree(launchIntent.workingDirectory, request);
                 if (settledTree.status !== "known" || tree.status !== "known" || settledTree.treeId !== tree.treeId) {
                   reuseKey = undefined;
+                  crossWorktreeKey = undefined;
                   return undefined;
                 }
                 reuseSource = source;
@@ -405,7 +426,7 @@ export function createRuntimeBackedOneShotCommandExecutor(
           childEnvironmentIdentity,
           childEnvironmentAudit,
           ...(postTestHang ? { postTestHang } : {}),
-          ...(reuseKey ? {executionSnapshot: {key: reuseKey, process: structuredClone(resolvedProcess)}} : {}),
+          ...(reuseKey ? {executionSnapshot: {key: reuseKey, ...(crossWorktreeKey ? {crossWorktreeKey} : {}), process: structuredClone(resolvedProcess)}} : {}),
           ...(reuseSource ? {reuseSource} : {}),
           ...(capture ? { capturedOutput: capture.result(resolvedProcess) } : {}),
           enforcement: selection.enforcement,
