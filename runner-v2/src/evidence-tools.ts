@@ -35,7 +35,6 @@ import { isHiddenWorkspacePath } from "./filesystem-tools.js";
 import { publishLiveEvidenceOutput } from "./live-evidence-output.js";
 import {
   DEFAULT_POST_TEST_HANG_GRACE_MS,
-  DEFAULT_POST_TEST_IDLE_HANG_MS,
   isLikelyTestRunnerCommand,
 } from "./post-test-hang-watchdog.js";
 
@@ -229,12 +228,9 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
             : isTestRunner
               ? DEFAULT_POST_TEST_HANG_GRACE_MS
               : undefined;
-        const idleHangMs =
-          options.postTestIdleHangMs !== undefined
-            ? options.postTestIdleHangMs
-            : isTestRunner
-              ? DEFAULT_POST_TEST_IDLE_HANG_MS
-              : undefined;
+        // Finding 3: activity-only idle termination is strictly explicit opt-in per caller;
+        // ordinary silent tests within their declared timeoutMs must finish normally.
+        const idleHangMs = options.postTestIdleHangMs;
         const liveBase = {
           runId: context.runId,
           sessionId: context.sessionId,

@@ -274,3 +274,143 @@ test("P0-3: run_evidence_command streams live stdout/stderr before exit and fail
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Finding 3 (P2 hang watchdog conservative policy): legitimate long silent test after earlier test activity completes normally without opt-in, nested/multi-suite markers do not falsely trigger, and timeout/cancel preserve verified_empty cleanup", async (t) => {
+  // 1. Multi-suite npm script must NOT auto-enable single-runner post-summary watchdog
+  assert.equal(isLikelyTestRunnerCommand("npm", ["run", "test:home"]), false, "multi-suite npm scripts must not auto-enable post-summary watchdog");
+  assert.equal(isLikelyTestRunnerCommand("npm", ["test"]), false, "npm test wrapper must not auto-enable post-summary watchdog");
+  assert.equal(isLikelyTestRunnerCommand("node", ["--test", "a.test.mjs"]), true);
+  assert.equal(isLikelyTestRunnerCommand("npx", ["--no", "--", "tsx", "--test", "a.test.ts"]), true);
+
+  // 2. Stray `ℹ duration_ms` WITHOUT preceding unindented `ℹ tests <N>` must NOT latch post_summary;
+  //    and multi-suite output (`ℹ tests 1\nℹ duration_ms 5.0\n` followed by `"Starting suite 2..."`) must UNLATCH!
+  let falseTriggers = 0;
+  const wdGuard = createPostTestHangWatchdog({
+    graceMs: 80,
+    onHang: () => { falseTriggers += 1; },
+  });
+  try {
+    wdGuard.observe("ℹ duration_ms 5.0\n");
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(falseTriggers, 0, "bare duration_ms without top-level tests count must not latch post_summary");
+
+    // Proven suite 1 summary followed by suite 2 banner (non-test-activity line) must unlatch summary!
+    wdGuard.observe("ℹ tests 1\nℹ pass 1\nℹ duration_ms 5.0\nStarting integration suite 2...\n");
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(falseTriggers, 0, "subsequent non-summary output line must unlatch prior suite summary marker");
+  } finally {
+    wdGuard.dispose();
+  }
+
+  // 3. Real end-to-end: legitimate long silent test AFTER earlier test activity completes normally when postTestIdleHangMs is NOT opted in;
+  //    AND real timeout + AbortSignal cancel both preserve cleanup: verified_empty!
+  const root = mkdtempSync(join(tmpdir(), "aiboard-finding3-watchdog-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspace");
+  const state = join(root, "state");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(state, { recursive: true });
+
+  const silentLongTest = join(workspace, "silent-long.test.mjs");
+  writeFileSync(
+    silentLongTest,
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'test("fast setup", () => assert.equal(1, 1));',
+      'test("long silent integration step", async () => {',
+      '  await new Promise((r) => setTimeout(r, 900));',
+      '  assert.equal(2, 2);',
+      '});',
+    ].join("\n"),
+  );
+  const sleeperScript = join(workspace, "sleep.mjs");
+  writeFileSync(sleeperScript, "setInterval(() => {}, 60_000);\n");
+
+  const artifacts = new ArtifactStore(join(state, "artifacts"));
+  const store = new SqliteEvidenceStore(join(state, "evidence.sqlite"));
+  const execution = createTestOneShotCommandExecutor(t, { artifacts });
+  try {
+    // Default createEvidenceTools (NO postTestIdleHangMs opt-in; tight postTestHangGraceMs: 250ms)
+    const defaultTools = createEvidenceTools({
+      store,
+      artifacts,
+      taskId: "T-F3",
+      execution,
+      postTestHangGraceMs: 250,
+    });
+    const runTool = defaultTools.find((item) => item.definition.name === "run_evidence_command")!;
+
+    // 3a. Long silent test after earlier test activity (900ms > 250ms graceMs) completes cleanly with exitCode 0!
+    const silentRes = await runTool.execute(
+      {
+        label: "silent long test",
+        command: process.execPath,
+        args: ["--test", "--test-concurrency=1", silentLongTest],
+        cwd: ".",
+        timeoutMs: 15_000,
+      },
+      {
+        runId: "run_f3",
+        sessionId: "worker:T-F3:1",
+        actor: { role: "worker", id: "worker_T-F3_1" },
+        workspacePath: workspace,
+        callId: "call_silent_long",
+      },
+    );
+    assert.equal(silentRes.isError, false);
+    const silentFact = ((silentRes.content.find((b) => b.type === "json") as { value: Record<string, unknown> }).value.fact) as Record<string, unknown>;
+    assert.equal(silentFact.exitCode, 0, "legitimate silent test after earlier test activity must finish with exitCode 0");
+    assert.equal(silentFact.timedOut, false);
+    assert.equal((silentFact.cleanup as { state?: string })?.state, "verified_empty");
+
+    // 3b. Verify default createEvidenceTools does NOT attach postTestIdleHangMs when omitted
+    const observedRequests: Array<{ postTestHangGraceMs?: number; postTestIdleHangMs?: number }> = [];
+    const spyTools = createEvidenceTools({
+      store,
+      artifacts,
+      taskId: "T-F3-spy",
+      execution: {
+        execute: async (req) => {
+          observedRequests.push({
+            postTestHangGraceMs: req.postTestHangGraceMs,
+            postTestIdleHangMs: req.postTestIdleHangMs,
+          });
+          return await execution.execute(req);
+        },
+      },
+    });
+    const spyRun = spyTools.find((item) => item.definition.name === "run_evidence_command")!;
+    await spyRun.execute(
+      { label: "spy default", command: process.execPath, args: ["--test", "--test-concurrency=1", silentLongTest], cwd: ".", timeoutMs: 15_000 },
+      { runId: "run_f3", sessionId: "worker:T-F3:1", actor: { role: "worker", id: "worker_T-F3_1" }, workspacePath: workspace, callId: "call_spy_default" },
+    );
+    assert.equal(observedRequests.length, 1);
+    assert.ok(observedRequests[0]!.postTestHangGraceMs && observedRequests[0]!.postTestHangGraceMs > 0, "definitive post-summary grace remains active for direct node --test");
+    assert.equal(observedRequests[0]!.postTestIdleHangMs, undefined, "activity-only idle abort must be explicit opt-in, NOT enabled by default");
+
+    // 3c. Normal declared timeout terminates fail-closed with cleanup: verified_empty
+    const timeoutRes = await runTool.execute(
+      { label: "normal timeout", command: process.execPath, args: [sleeperScript], cwd: ".", timeoutMs: 350 },
+      { runId: "run_f3", sessionId: "worker:T-F3:1", actor: { role: "worker", id: "worker_T-F3_1" }, workspacePath: workspace, callId: "call_timeout" },
+    );
+    const timeoutFact = ((timeoutRes.content.find((b) => b.type === "json") as { value: Record<string, unknown> }).value.fact) as Record<string, unknown>;
+    assert.equal(timeoutFact.exitCode, null);
+    assert.equal(timeoutFact.timedOut, true);
+    assert.equal((timeoutFact.cleanup as { state?: string })?.state, "verified_empty");
+
+    // 3d. AbortSignal cancel terminates cleanly with cleanup: verified_empty
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(new Error("owner cancelled")), 250);
+    const cancelRes = await runTool.execute(
+      { label: "cancel check", command: process.execPath, args: [sleeperScript], cwd: ".", timeoutMs: 15_000 },
+      { runId: "run_f3", sessionId: "worker:T-F3:1", actor: { role: "worker", id: "worker_T-F3_1" }, workspacePath: workspace, callId: "call_cancel", signal: abort.signal },
+    );
+    const cancelFact = ((cancelRes.content.find((b) => b.type === "json") as { value: Record<string, unknown> }).value.fact) as Record<string, unknown>;
+    assert.equal(cancelFact.exitCode, null);
+    assert.equal(cancelFact.cancelled, true);
+    assert.equal((cancelFact.cleanup as { state?: string })?.state, "verified_empty");
+  } finally {
+    store.close();
+  }
+});

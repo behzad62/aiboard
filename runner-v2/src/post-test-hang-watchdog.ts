@@ -23,57 +23,66 @@ export interface PostTestHangDiagnosis {
 
 export const DEFAULT_POST_TEST_HANG_GRACE_MS = 15_000;
 /**
- * Idle silence threshold after observing at least one individual test result line
- * (e.g. when a `node --test` child worker leaks a handle and never emits `ℹ duration_ms`).
- * Kept at 3 minutes by default so slow legitimate tests (~70s) never trip it while
- * 20-minute leaked-handle hangs fail closed rapidly.
+ * Optional opt-in idle silence threshold (never enabled by default in evidence-tools.ts).
+ * Callers must explicitly pass `postTestIdleHangMs` only for trusted commands where prolonged
+ * post-activity silence is provably a hang; ordinary silent tests within their declared timeout
+ * run without activity-only termination.
  */
 export const DEFAULT_POST_TEST_IDLE_HANG_MS = 180_000;
 
-const TEST_RUNNER_ARG_PATTERNS = [
-  /^--test$/,
-  /^--test-concurrency/,
-  /^--test-name-pattern/,
-  /^test(?::|$)/,
-  /^vitest$/,
-  /^jest$/,
-  /^mocha$/,
-  /\.test\.[cm]?[jt]sx?$/,
-  /\.spec\.[cm]?[jt]sx?$/,
-];
-
 /**
- * Conservatively detects whether an evidence command invokes a JS/TS test runner
- * where post-completion event-loop hangs can occur.
+ * Conservatively detects direct single-invocation JS/TS test runner commands where a
+ * top-level completion summary definitively proves test execution finished before exit.
+ * Deliberately excludes `npm run ...` / `npm test` and shell wrappers because they may
+ * chain multiple sequential test suites where an earlier suite's summary is not final exit.
  */
 export function isLikelyTestRunnerCommand(
   executable: string,
   args: readonly string[],
 ): boolean {
   const exe = executable.replace(/^.*[\\/]/, "").toLowerCase();
-  if (exe === "vitest" || exe === "jest" || exe === "mocha") return true;
-  if (
-    exe === "node" ||
-    exe === "node.exe" ||
-    exe === "npx" ||
-    exe === "npx.cmd" ||
-    exe === "npm" ||
-    exe === "npm.cmd" ||
-    exe === "tsx" ||
-    exe === "tsx.cmd"
-  ) {
-    return args.some((arg) => TEST_RUNNER_ARG_PATTERNS.some((re) => re.test(arg)));
+  const isWatch = args.some((a) => a === "--watch" || a === "-w");
+  if (isWatch) return false;
+  if (exe === "vitest" || exe === "vitest.cmd" || exe === "jest" || exe === "jest.cmd" || exe === "mocha" || exe === "mocha.cmd") {
+    return true;
+  }
+  if (exe === "node" || exe === "node.exe") {
+    if (args.some((a) => a === "-e" || a === "--eval" || a === "-p" || a === "--print")) return false;
+    return args.includes("--test");
+  }
+  if (exe === "tsx" || exe === "tsx.cmd") {
+    return args.includes("--test");
+  }
+  if (exe === "npx" || exe === "npx.cmd") {
+    // Skip leading npx flags (--no, -y, --yes, --) to inspect the actual invoked tool.
+    let idx = 0;
+    while (idx < args.length && (args[idx] === "--no" || args[idx] === "-y" || args[idx] === "--yes" || args[idx] === "--")) {
+      idx += 1;
+    }
+    const sub = (args[idx] ?? "").toLowerCase();
+    const rest = args.slice(idx + 1);
+    if (sub === "tsx") return rest.includes("--test");
+    if (sub === "vitest" || sub === "jest" || sub === "mocha") return true;
+    return false;
   }
   return false;
 }
 
-const COMPLETION_MARKER_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re: RegExp; readonly allowIndent?: boolean }> = [
-  // Node.js `node --test` default spec reporter top-level final summary line (unindented)
-  { label: "node:test spec duration_ms", re: /^[ℹi]\s+duration_ms\s+\d+(?:\.\d+)?$/ },
-  // Node.js `node --test` TAP reporter top-level final summary line (unindented; ignores indented subtest `    # duration_ms`)
-  { label: "node:test TAP duration_ms", re: /^#\s+duration_ms\s+\d+(?:\.\d+)?$/ },
+const SPEC_TESTS_HEADER_RE = /^[ℹi]\s+tests\s+\d+$/;
+const TAP_TESTS_HEADER_RE = /^#\s+tests\s+\d+$/;
+const SPEC_SUMMARY_CONTINUATION_RE = /^(?:[ℹi#]\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|[✖×]\s+|test at\s+|\s+)/;
+
+const COMPLETION_MARKER_PATTERNS: ReadonlyArray<{
+  readonly label: string;
+  readonly re: RegExp;
+  readonly requires?: "spec_tests" | "tap_tests";
+}> = [
+  // Node.js `node --test` default spec reporter top-level final summary line (unindented, requires preceding `ℹ tests N`)
+  { label: "node:test spec duration_ms", re: /^[ℹi]\s+duration_ms\s+\d+(?:\.\d+)?$/, requires: "spec_tests" },
+  // Node.js `node --test` TAP reporter top-level final summary line (unindented, requires preceding `# tests N`)
+  { label: "node:test TAP duration_ms", re: /^#\s+duration_ms\s+\d+(?:\.\d+)?$/, requires: "tap_tests" },
   // Vitest final summary line (Vitest prints 1-2 leading spaces before `Duration`)
-  { label: "vitest Duration summary", re: /^\s{0,4}Duration\s+\d+(?:\.\d+)?m?s\b/, allowIndent: true },
+  { label: "vitest Duration summary", re: /^\s{0,4}Duration\s+\d+(?:\.\d+)?m?s\b/ },
   // Jest final summary line (unindented)
   { label: "jest Ran all test suites", re: /^Ran all test suites(?:\s|\.)/ },
 ];
@@ -112,6 +121,8 @@ export function createPostTestHangWatchdog(input: {
   const overflowedLines: Record<"stdout" | "stderr", boolean> = { stdout: false, stderr: false };
   let matchedSummaryMarker: string | undefined;
   let summaryMarkerAtMs: number | undefined;
+  let sawTopLevelSpecTests = false;
+  let sawTopLevelTapTests = false;
   let lastActivityMarker: string | undefined;
   let lastOutputAtMs: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -155,9 +166,18 @@ export function createPostTestHangWatchdog(input: {
     // Strip ANSI escape sequences and trailing whitespace ONLY so leading indentation stays visible.
     const cleanNoTrailing = rawLine.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\s+$/u, "");
     if (!cleanNoTrailing.trim()) return;
+    if (SPEC_TESTS_HEADER_RE.test(cleanNoTrailing)) {
+      sawTopLevelSpecTests = true;
+      return;
+    }
+    if (TAP_TESTS_HEADER_RE.test(cleanNoTrailing)) {
+      sawTopLevelTapTests = true;
+      return;
+    }
     for (const candidate of COMPLETION_MARKER_PATTERNS) {
-      const target = candidate.allowIndent ? cleanNoTrailing : cleanNoTrailing;
-      if (candidate.re.test(target)) {
+      if (candidate.requires === "spec_tests" && !sawTopLevelSpecTests) continue;
+      if (candidate.requires === "tap_tests" && !sawTopLevelTapTests) continue;
+      if (candidate.re.test(cleanNoTrailing)) {
         matchedSummaryMarker = `${candidate.label} (${cleanNoTrailing.trim().slice(0, 80)})`;
         summaryMarkerAtMs = now();
         return;
@@ -170,8 +190,18 @@ export function createPostTestHangWatchdog(input: {
         // Subsequent test execution proves an earlier summary line was from a sub-suite, not final exit.
         matchedSummaryMarker = undefined;
         summaryMarkerAtMs = undefined;
+        sawTopLevelSpecTests = false;
+        sawTopLevelTapTests = false;
         return;
       }
+    }
+    // Finding 3: any subsequent top-level non-summary / non-failure-detail output after a
+    // completion marker proves the process moved on to another phase/suite, so unlatch immediately.
+    if (matchedSummaryMarker && !SPEC_SUMMARY_CONTINUATION_RE.test(cleanNoTrailing)) {
+      matchedSummaryMarker = undefined;
+      summaryMarkerAtMs = undefined;
+      sawTopLevelSpecTests = false;
+      sawTopLevelTapTests = false;
     }
   };
 
