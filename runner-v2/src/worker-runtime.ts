@@ -156,6 +156,12 @@ export const DEFAULT_WORKER_MAX_TURNS = 120;
  * and suspend at 30 so fast tool-by-tool workers researching distinct files are not killed mid-stride.
  */
 export const DEFAULT_WORKER_READ_ONLY_STALL = Object.freeze({ warnTurns: 16, suspendTurns: 30 });
+/**
+ * Cumulative pre-edit research budget for Build workers: warn after 20 turns with zero workspace edits
+ * and suspend at 35 so workers cannot burn 70+ turns exploring while resetting the consecutive read-only
+ * counter with setup/baseline shell commands (T-DX3 failure mode).
+ */
+export const DEFAULT_WORKER_PRE_EDIT_BUDGET = Object.freeze({ warnTurns: 20, suspendTurns: 35 });
 
 export interface WorkerTaskResult {
   loop: AgentLoopResult;
@@ -438,6 +444,28 @@ export async function runWorkerTask(
       : {}),
     maxTurns: options.maxTurns ?? DEFAULT_WORKER_MAX_TURNS,
     readOnlyStall: DEFAULT_WORKER_READ_ONLY_STALL,
+    preEditBudget: DEFAULT_WORKER_PRE_EDIT_BUDGET,
+    ...(options.git
+      ? {
+          hasWorkspaceMutation: async () => {
+            const git = options.git!.lifecycle("inspection").run;
+            const status = await git({
+              cwd: options.workspace.path,
+              args: ["status", "--porcelain"],
+              allowFailure: true,
+            });
+            if (status.exitCode !== 0) return true;
+            if (status.stdout.trim().length > 0) return true;
+            const head = await git({
+              cwd: options.workspace.path,
+              args: ["rev-parse", "HEAD"],
+              allowFailure: true,
+            });
+            if (head.exitCode !== 0) return true;
+            return head.stdout.trim() !== options.workspace.baselineRevision;
+          },
+        }
+      : {}),
     signal: options.signal,
     ...(options.providerRetry ? { providerRetry: options.providerRetry } : {}),
     onCheckpoint: async (checkpoint) => {

@@ -148,6 +148,17 @@ export interface RunAgentLoopOptions {
     warnTurns: number;
     suspendTurns: number;
   };
+  /**
+   * Cumulative pre-edit research budget: warns and suspends as `read_only_stall` if a worker
+   * burns too many turns before producing any workspace edit (even if non-mutating setup/baseline
+   * commands reset the consecutive read-only streak).
+   */
+  preEditBudget?: {
+    warnTurns: number;
+    suspendTurns: number;
+  };
+  /** Optional workspace-mutation check for `preEditBudget` to detect shell-based edits without false positives. */
+  hasWorkspaceMutation?: () => Promise<boolean>;
   providerRetry?: {
     runtimeId: string;
     providerId: string;
@@ -375,6 +386,7 @@ export async function runAgentLoop(
   );
   if (initialEvidenceReminderError) return initialEvidenceReminderError;
 
+  const preEditState = { workspaceMutated: false };
   for (
     let turnNumber = initialTurns + 1;
     turnNumber <= finalTurn;
@@ -559,6 +571,14 @@ export async function runAgentLoop(
       seenCallIds
     );
     if (stallResult) return stallResult;
+    const preEditResult = await enforcePreEditBudget(
+      options,
+      messages,
+      turnNumber,
+      seenCallIds,
+      preEditState
+    );
+    if (preEditResult) return preEditResult;
     const duplicateReadResult = await remindRepeatedReadOnlyCall(
       options,
       messages,
@@ -1044,6 +1064,9 @@ const READ_ONLY_SHELL_COMMANDS = new Set([
   "test", "[", "true", "false", "basename", "dirname", "realpath", "readlink",
   "nl", "less", "more", "tree", "env", "printenv", "awk", "gawk",
   "diff", "comm", "cmp", "jq",
+  "fold", "fmt", "column", "paste", "expand", "unexpand",
+  "od", "hexdump", "xxd", "strings", "cksum", "md5sum", "sha1sum", "sha256sum",
+  "seq", "expr", "date", "uname", "whoami", "id", "hostname", "ps", "tasklist", "findstr",
 ]);
 
 const READ_ONLY_GIT_SUBCOMMANDS = new Set([
@@ -1051,6 +1074,17 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   "grep", "describe", "shortlog", "blame", "cat-file", "merge-base",
   "name-rev", "for-each-ref",
 ]);
+
+const READ_ONLY_NPM_SUBCOMMANDS = new Set([
+  "ls", "list", "view", "show", "info", "explain", "why", "outdated",
+  "prefix", "root", "bin", "version", "help",
+]);
+
+const NODE_EVAL_MUTATING_PATTERN =
+  /\b(writeFile|writeFileSync|appendFile|appendFileSync|rm|rmSync|unlink|unlinkSync|rename|renameSync|mkdir|mkdirSync|cp|cpSync|copyFile|copyFileSync|open|openSync|chmod|chmodSync|chown|chownSync|truncate|truncateSync|symlink|symlinkSync|link|linkSync|createWriteStream|spawn|spawnSync|exec|execSync|execFile|execFileSync|fork|fetch|request)\b/;
+
+const NODE_EVAL_INSPECTION_PATTERN =
+  /\b(readFile|readFileSync|readdir|readdirSync|stat|statSync|lstat|lstatSync|existsSync|console\.(log|info|dir|table)|process\.stdout\.write)\b/;
 
 function tokenizeShellSegment(segment: string): string[] {
   const tokens: string[] = [];
@@ -1093,10 +1127,20 @@ function isReadOnlyShellSegment(segment: string): boolean {
   while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index]!)) {
     index += 1;
   }
+  while (index < tokens.length && (tokens[index] === "do" || tokens[index] === "then" || tokens[index] === "else")) {
+    index += 1;
+  }
   const rawCommand = tokens[index];
   if (!rawCommand) return true;
   const command = rawCommand.replace(/^.*[\\/]/, "").toLowerCase();
   const args = tokens.slice(index + 1);
+
+  if (command === "done" || command === "fi") {
+    return args.length === 0;
+  }
+  if (command === "for") {
+    return args.length >= 2 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(args[0]!) && args[1] === "in";
+  }
 
   if (READ_ONLY_SHELL_COMMANDS.has(command)) {
     return true;
@@ -1127,6 +1171,29 @@ function isReadOnlyShellSegment(segment: string): boolean {
     }
     const subcommand = args[subIndex]?.toLowerCase();
     return Boolean(subcommand && READ_ONLY_GIT_SUBCOMMANDS.has(subcommand));
+  }
+  if (command === "npm") {
+    let subIndex = 0;
+    while (subIndex < args.length && args[subIndex]!.startsWith("-")) {
+      subIndex += 1;
+    }
+    const subcommand = args[subIndex]?.toLowerCase();
+    if (!subcommand) return false;
+    if (READ_ONLY_NPM_SUBCOMMANDS.has(subcommand)) return true;
+    if (subcommand === "config") {
+      const action = args[subIndex + 1]?.toLowerCase();
+      return action === "get" || action === "list" || action === "ls";
+    }
+    return false;
+  }
+  if (command === "node" || command === "node.exe") {
+    const evalIdx = args.findIndex((arg) => arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print");
+    if (evalIdx >= 0 && typeof args[evalIdx + 1] === "string") {
+      const code = args[evalIdx + 1]!;
+      if (NODE_EVAL_MUTATING_PATTERN.test(code)) return false;
+      return NODE_EVAL_INSPECTION_PATTERN.test(code);
+    }
+    return false;
   }
   return false;
 }
@@ -1371,6 +1438,105 @@ async function enforceReadOnlyStall(
           ? "Stop read-only exploration now: apply a scoped edit, run a verification command, or submit immediately. You are the only model in this task."
           : "Stop read-only exploration now: apply a scoped edit (fs.patch/fs.write), run a non-read-only build/test command, submit if ready, or ask the Architect immediately.",
         "This reminder does not decide whether the task is complete.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
+  }
+  return null;
+}
+
+const DIRECT_WORKSPACE_MUTATION_TOOLS = new Set([
+  "fs.write",
+  "fs.patch",
+  "fs.delete",
+  "apply_patch",
+  "git.commit",
+]);
+
+function countTurnsBeforeFirstEdit(
+  messages: readonly AgentMessage[],
+  registry: AgentToolRuntime
+): { readonly edited: boolean; readonly turnsWithoutEdit: number } {
+  const results = toolResults(messages);
+  let turnsWithoutEdit = 0;
+  for (const message of messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    const calls = message.content.filter(
+      (block): block is ToolCallBlock => block.type === "tool_call"
+    );
+    if (calls.length === 0) continue;
+    if (calls.some((call) => !results.has(call.callId))) continue;
+    const mutated = calls.some(
+      (call) =>
+        results.get(call.callId)?.isError === false &&
+        (DIRECT_WORKSPACE_MUTATION_TOOLS.has(call.name) || registry.isLifecycleTool(call.name))
+    );
+    if (mutated) return { edited: true, turnsWithoutEdit };
+    turnsWithoutEdit += 1;
+  }
+  return { edited: false, turnsWithoutEdit };
+}
+
+async function enforcePreEditBudget(
+  options: RunAgentLoopOptions,
+  messages: AgentMessage[],
+  turns: number,
+  seenCallIds: ReadonlySet<string>,
+  state: { workspaceMutated: boolean }
+): Promise<AgentLoopResult | null> {
+  const limits = options.preEditBudget;
+  if (!limits || state.workspaceMutated) return null;
+  const { edited, turnsWithoutEdit } = countTurnsBeforeFirstEdit(messages, options.registry);
+  if (edited) {
+    state.workspaceMutated = true;
+    return null;
+  }
+  if (turnsWithoutEdit < limits.warnTurns) return null;
+  if (options.hasWorkspaceMutation) {
+    try {
+      if (await options.hasWorkspaceMutation()) {
+        state.workspaceMutated = true;
+        return null;
+      }
+    } catch {
+      // Fail open on transient workspace status check errors so a healthy editing worker is never killed.
+      return null;
+    }
+  }
+  if (turnsWithoutEdit >= limits.suspendTurns) {
+    return suspended(
+      "read_only_stall",
+      turns,
+      messages,
+      `${turnsWithoutEdit} model turns elapsed with no workspace edits or lifecycle handoff.`
+    );
+  }
+  const remaining = limits.suspendTurns - turnsWithoutEdit;
+  if (!messages.some((message) => message.id.startsWith("pre-edit-reminder:"))) {
+    messages.push({
+      id: `pre-edit-reminder:${turns}`,
+      role: "user",
+      content: [
+        "PRE_EDIT_RESEARCH_REMINDER",
+        `You have completed ${turnsWithoutEdit} model turns with zero edits to the task workspace.`,
+        `This session will be suspended as read_only_stall after ${remaining} more turn${remaining === 1 ? "" : "s"} (at ${limits.suspendTurns} turns) if no workspace edit is made.`,
+        "Stop broad repository exploration now and apply your first scoped edit (fs.write / fs.patch), or call ask_architect if a design ambiguity blocks implementation.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
+  } else if (
+    remaining <= FINAL_READ_ONLY_STALL_WARNING_TURNS &&
+    !messages.some((message) => message.id.startsWith("pre-edit-reminder:final:"))
+  ) {
+    messages.push({
+      id: `pre-edit-reminder:final:${turns}`,
+      role: "user",
+      content: [
+        "PRE_EDIT_RESEARCH_REMINDER (FINAL WARNING)",
+        `Only ${remaining} turn${remaining === 1 ? "" : "s"} remain before this session is suspended for exceeding the pre-edit research budget (${limits.suspendTurns} turns with no workspace edits).`,
+        "Apply a concrete workspace edit now or call ask_architect immediately.",
       ].join("\n"),
     });
     const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
