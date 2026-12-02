@@ -90,6 +90,30 @@ test("P0-3: post-test hang watchdog detects quiescent hang after node:test summa
   } finally {
     wdSub.dispose();
   }
+
+  // Gap 5 false-positive guard: slow legitimate test emitting periodic progress lines (interval > graceMs, < idleGraceMs)
+  // AND slow pre-test compilation/boot silence (> idleGraceMs before any test line) must NEVER falsely trigger!
+  let slowFired = 0;
+  const wdSlow = createPostTestHangWatchdog({
+    graceMs: 60,
+    idleGraceMs: 140,
+    onHang: () => { slowFired += 1; },
+  });
+  try {
+    // 1) Long silent boot/compile before any test case line (> idleGraceMs) -> must NOT fire
+    wdSlow.observe("tsx compiling test suite...\n");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(slowFired, 0, "slow pre-test boot/compilation silence must never trigger hang watchdog");
+    // 2) Legitimate slow test running across multiple ticks (> graceMs each, < idleGraceMs) -> resets timer, must NOT fire
+    wdSlow.observe("✔ fast setup test (5.0ms)\n");
+    for (let i = 0; i < 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 85));
+      wdSlow.observe(`still running slow integration step ${i + 1}\n`);
+    }
+    assert.equal(slowFired, 0, "slow legitimate test with periodic progress must never trigger hang watchdog");
+  } finally {
+    wdSlow.dispose();
+  }
 });
 
 test("P0-3: run_evidence_command streams live stdout/stderr before exit and fails closed on post-test teardown hang", async (t) => {

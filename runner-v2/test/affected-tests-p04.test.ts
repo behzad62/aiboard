@@ -106,4 +106,37 @@ test("P0-4: single-package JS/TS repo narrows via reverse static import graph an
   });
   assert.equal(testOnly.rung, "module_graph");
   assert.deepEqual(testOnly.tests, ["test/unrelated.test.ts"]);
+
+  // 5. Gap 5 fail-closed checks: incomplete sourceContents (missing a JS/TS file) MUST step down to full_suite!
+  const incompleteSources = new Map(sourceContents);
+  incompleteSources.delete("src/unrelated.ts");
+  const incomplete = computeAffectedTests({
+    changedFiles: ["src/math.ts"],
+    moduleGraph: { allFiles, fileContents, sourceContents: incompleteSources },
+    fullSuiteTests,
+  });
+  assert.equal(incomplete.rung, "full_suite", "incomplete source graph must fail closed to full_suite");
+  assert.deepEqual(incomplete.tests, fullSuiteTests);
+
+  // 6. Unmapped source file (no test imports it) MUST fail closed to full_suite!
+  const orphanSources = new Map(sourceContents);
+  orphanSources.set("src/orphan.ts", "export const x = 1;\n");
+  const orphan = computeAffectedTests({
+    changedFiles: ["src/orphan.ts"],
+    moduleGraph: { allFiles: [...allFiles, "src/orphan.ts"], fileContents, sourceContents: orphanSources },
+    fullSuiteTests,
+  });
+  assert.equal(orphan.rung, "full_suite", "source file with zero importing tests must fail closed to full_suite");
+  assert.deepEqual(orphan.tests, fullSuiteTests);
+
+  // 7. Test with unresolved relative import is treated as opaque and conservatively included when non-test code changes!
+  const unresolvedSources = new Map(sourceContents);
+  unresolvedSources.set("test/unresolved.test.ts", 'import { gen } from "../dist/generated.js";\nconsole.log(gen);\n');
+  const unresolvedRes = computeAffectedTests({
+    changedFiles: ["src/math.ts"],
+    moduleGraph: { allFiles: [...allFiles, "test/unresolved.test.ts"], fileContents, sourceContents: unresolvedSources },
+    fullSuiteTests: [...fullSuiteTests, "test/unresolved.test.ts"],
+  });
+  assert.equal(unresolvedRes.rung, "module_graph");
+  assert.ok(unresolvedRes.tests.includes("test/unresolved.test.ts"), "test with unresolved import must be conservatively included");
 });
