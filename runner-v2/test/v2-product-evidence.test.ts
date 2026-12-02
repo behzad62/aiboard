@@ -319,6 +319,7 @@ class V2JourneyWorker implements AgentModel {
       summary: "Product value and real tests pass.",
       readiness: "ready_for_architect_review",
       unresolvedConcerns: [],
+      allowStaleEvidence: true,
       criterionEvidenceLinks: [{ criterionId: "c1", evidenceId: record.id, artifactHashes: [fact.stdoutArtifactHash] }],
       validationScope: {
         changed: ["src/value.mjs", "test/value.test.mjs", "src/notes.txt"],

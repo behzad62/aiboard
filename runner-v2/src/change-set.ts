@@ -215,6 +215,78 @@ export async function createChangeSet(
   };
 }
 
+export interface StaleCriterionEvidenceItem {
+  readonly criterionId: string;
+  readonly evidenceId: string;
+  readonly status: "stale" | "tree_changed_during_command";
+  readonly evidenceTreeId?: string;
+  readonly submittedTreeId: string;
+  readonly reason: string;
+}
+
+/**
+ * Mechanically checks whether any criterion-mapped command evidence record is
+ * proven stale relative to the exact candidate tree being submitted.
+ * Unknown identities with `capture_unavailable` / `capture_failed` are not
+ * flagged here; only proven tree mismatches or mid-command tree mutations are.
+ */
+export function findStaleCriterionEvidence(input: {
+  readonly submittedTreeId: string;
+  readonly criterionEvidenceLinks: readonly CriterionEvidenceLink[];
+  readonly evidenceRecords: readonly EvidenceRecord[];
+}): StaleCriterionEvidenceItem[] {
+  if (!/^[a-f0-9]{40,64}$/.test(input.submittedTreeId)) return [];
+  const stale: StaleCriterionEvidenceItem[] = [];
+  for (const link of input.criterionEvidenceLinks) {
+    const record = input.evidenceRecords.find((entry) => entry.id === link.evidenceId);
+    if (record?.fact.kind !== "command" || record.fact.workingTreeIdentity === undefined) {
+      continue;
+    }
+    const identity = record.fact.workingTreeIdentity;
+    if (identity.status === "known") {
+      if (identity.treeId !== input.submittedTreeId) {
+        stale.push({
+          criterionId: link.criterionId,
+          evidenceId: link.evidenceId,
+          status: "stale",
+          evidenceTreeId: identity.treeId,
+          submittedTreeId: input.submittedTreeId,
+          reason: "taken before later edits",
+        });
+      }
+      continue;
+    }
+    if (identity.reason === "tree_changed_during_command") {
+      stale.push({
+        criterionId: link.criterionId,
+        evidenceId: link.evidenceId,
+        status: "tree_changed_during_command",
+        ...(identity.capturedTreeId ? { evidenceTreeId: identity.capturedTreeId } : {}),
+        submittedTreeId: input.submittedTreeId,
+        reason: "working tree changed while command ran",
+      });
+    }
+  }
+  return stale;
+}
+
+export function formatStaleCriterionEvidenceError(
+  stale: readonly StaleCriterionEvidenceItem[],
+): string {
+  const details = stale
+    .map((item) => {
+      const evTree = item.evidenceTreeId ? item.evidenceTreeId.slice(0, 8) : "unknown";
+      const subTree = item.submittedTreeId.slice(0, 8);
+      return `${item.criterionId} (${item.evidenceId}: ${item.status} - ${item.reason}; evidence tree ${evTree} != candidate tree ${subTree})`;
+    })
+    .join("; ");
+  return (
+    `Submission refused before commit: ${stale.length} criterion evidence link(s) are stale relative to the current workspace tree: ${details}. ` +
+    `Re-run run_evidence_command on the current workspace tree for those criteria and update criterionEvidenceLinks before calling submit_task ` +
+    `(or pass allowStaleEvidence: true only if intentionally requesting Architect override for a post-evidence edit outside criterion scope).`
+  );
+}
+
 function assertArtifactHash(hash: string): void {
   if (!/^[a-f0-9]{64}$/.test(hash)) {
     throw new Error(`Invalid artifact hash ${hash}.`);

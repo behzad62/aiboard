@@ -23,6 +23,8 @@ import type { CapabilityRegistry } from "./capability-registry.js";
 import { createCodeIntelligenceTools } from "./code-intelligence-tools.js";
 import {
   createChangeSet,
+  findStaleCriterionEvidence,
+  formatStaleCriterionEvidenceError,
   type ChangeSet,
   type ExternalEffectReference,
 } from "./change-set.js";
@@ -514,6 +516,7 @@ export async function submitWorkerTask(
     criterionEvidenceLinks,
     validationScope,
     validationBudgetJustification,
+    allowStaleEvidence,
   }: SubmitTaskInput,
 ): Promise<ChangeSet> {
   const { options, acceptanceCriteria, attempt, taskContract, requireValidationScope, validationBudgetMs } = context;
@@ -573,18 +576,57 @@ export async function submitWorkerTask(
     runId: options.runId, taskId: options.taskId, attempt: attempt ?? 0, workerId: options.actorId, sessionId: options.sessionId,
     workspacePath: options.workspace.path, baselineRevision: options.workspace.baselineRevision,
   }) : undefined;
+  const enforceFreshCriterionEvidence =
+    acceptanceCriteria !== undefined &&
+    criterionEvidenceLinks !== undefined &&
+    criterionEvidenceLinks.length > 0 &&
+    allowStaleEvidence !== true &&
+    options.git !== undefined;
+  const verifyEvidenceFreshnessForCandidate = async (candidateRevision: string): Promise<void> => {
+    if (!enforceFreshCriterionEvidence || !options.git) return;
+    const inspectionGit = requireGitRunner(options.git.lifecycle("inspection").run);
+    const resolvedTree = await inspectionGit({
+      cwd: options.workspace.path,
+      args: ["rev-parse", "--verify", `${candidateRevision}^{tree}`],
+      allowFailure: true,
+    });
+    if (resolvedTree.exitCode !== 0) return;
+    const candidateTreeId = resolvedTree.stdout.trim();
+    if (!/^[a-f0-9]{40,64}$/.test(candidateTreeId)) return;
+    const stale = findStaleCriterionEvidence({
+      submittedTreeId: candidateTreeId,
+      criterionEvidenceLinks: criterionEvidenceLinks!,
+      evidenceRecords,
+    });
+    if (stale.length > 0) {
+      throw new Error(formatStaleCriterionEvidenceError(stale));
+    }
+  };
+  const inspectCandidate =
+    scopeIdentity || enforceFreshCriterionEvidence
+      ? async (candidateRevision: string) => {
+          if (scopeIdentity) {
+            await inspectSubmissionTree({
+              git: requireGitRunner(options.git?.lifecycle("inspection").run),
+              workspacePath: options.workspace.path,
+              baselineRevision: options.workspace.baselineRevision,
+              candidateRevision,
+              claim: scopeIdentity.claim,
+            });
+          }
+          await verifyEvidenceFreshnessForCandidate(candidateRevision);
+        }
+      : undefined;
   let commit: TaskCommit;
   try {
     commit = await options.workspaceManager.commitWorkspace(
       options.workspace,
       summary,
-      scopeIdentity ? async (candidateRevision) => {
-        await inspectSubmissionTree({ git: requireGitRunner(options.git?.lifecycle("inspection").run), workspacePath: options.workspace.path,
-          baselineRevision: options.workspace.baselineRevision, candidateRevision, claim: scopeIdentity.claim });
-      } : undefined,
+      inspectCandidate,
     );
   } catch (error) {
     if (!(error instanceof NoTaskChangesError)) throw error;
+    await verifyEvidenceFreshnessForCandidate(options.workspace.baselineRevision);
     commit = {
       runId: options.runId,
       taskId: options.taskId,
