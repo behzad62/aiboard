@@ -32,6 +32,12 @@ import {
   type CommandOutputCapture,
 } from "./command-output-files.js";
 import { isHiddenWorkspacePath } from "./filesystem-tools.js";
+import { publishLiveEvidenceOutput } from "./live-evidence-output.js";
+import {
+  DEFAULT_POST_TEST_HANG_GRACE_MS,
+  DEFAULT_POST_TEST_IDLE_HANG_MS,
+  isLikelyTestRunnerCommand,
+} from "./post-test-hang-watchdog.js";
 
 interface RunEvidenceInput {
   label: string;
@@ -62,6 +68,10 @@ export interface EvidenceToolsOptions {
   validationAccounting?: EvidenceValidationAccounting;
   /** Hidden-path policy (benchmark hidden tests): output files there are refused, never read. */
   hiddenPaths?: readonly string[];
+  /** Optional fail-closed post-test hang grace window in ms (defaults to 15s for detected test-runner commands). */
+  postTestHangGraceMs?: number;
+  /** Optional fail-closed post-activity idle silence threshold in ms (defaults to 3m for detected test-runner commands). */
+  postTestIdleHangMs?: number;
   /**
    * CW6: stamped on every command fact this tool set records. Only the Runner's own instance for re-running a CLI
    * worker's checks sets it; no tool input can.
@@ -210,6 +220,27 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
             "The shared subprocess runtime is unavailable for this evidence command.",
           );
         }
+        const isTestRunner = isLikelyTestRunnerCommand(input.command, input.args);
+        const hangGraceMs =
+          options.postTestHangGraceMs !== undefined
+            ? options.postTestHangGraceMs
+            : isTestRunner
+              ? DEFAULT_POST_TEST_HANG_GRACE_MS
+              : undefined;
+        const idleHangMs =
+          options.postTestIdleHangMs !== undefined
+            ? options.postTestIdleHangMs
+            : isTestRunner
+              ? DEFAULT_POST_TEST_IDLE_HANG_MS
+              : undefined;
+        const liveBase = {
+          runId: context.runId,
+          sessionId: context.sessionId,
+          callId: context.callId,
+          taskId: options.taskId,
+          actor: context.actor,
+          label: input.label,
+        };
         const commandRequest: Parameters<OneShotCommandExecutor["execute"]>[0] = {
           executable: input.command,
           arguments: input.args,
@@ -218,6 +249,30 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
           // Kept files must come from this execution, never from a reused earlier result; a re-run of a CLI's claim
           // (CW6) is a run of its own, never an earlier result.
           ...(input.outputs || options.factSource ? { freshExecution: true as const } : {}),
+          onLiveOutput: (stream, chunk) => {
+            publishLiveEvidenceOutput({
+              ...liveBase,
+              phase: "chunk",
+              stream,
+              text: chunk,
+              occurredAt: clock(),
+            });
+          },
+          ...(hangGraceMs !== undefined && hangGraceMs > 0
+            ? {
+                postTestHangGraceMs: hangGraceMs,
+                ...(idleHangMs !== undefined && idleHangMs > 0 ? { postTestIdleHangMs: idleHangMs } : {}),
+                onPostTestHang: (diagnosis) => {
+                  publishLiveEvidenceOutput({
+                    ...liveBase,
+                    phase: "hang_detected",
+                    text: `Post-test hang (${diagnosis.kind}) detected after ${diagnosis.marker} (${diagnosis.elapsedAfterMarkerMs} ms quiet). Terminating fail-closed.`,
+                    postTestHang: true,
+                    occurredAt: clock(),
+                  });
+                },
+              }
+            : {}),
           context: {
             runId: context.runId,
             sessionId: context.sessionId,
@@ -230,10 +285,27 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
           },
         };
         bindPreCapturedWorkingTree(commandRequest, treeRoot, commandTree);
+        publishLiveEvidenceOutput({
+          ...liveBase,
+          phase: "start",
+          occurredAt: clock(),
+        });
         const validationStart = clock();
-        const execution = options.git
-          ? await options.git.executeForCall(context, commandRequest)
-          : await options.execution.execute(commandRequest);
+        let execution: Awaited<ReturnType<OneShotCommandExecutor["execute"]>> | undefined;
+        try {
+          execution = options.git
+            ? await options.git.executeForCall(context, commandRequest)
+            : await options.execution.execute(commandRequest);
+        } finally {
+          publishLiveEvidenceOutput({
+            ...liveBase,
+            phase: "finish",
+            exitCode: execution?.process.exitCode ?? null,
+            timedOut: execution?.process.outcome === "timed_out",
+            postTestHang: Boolean(execution?.postTestHang?.detected),
+            occurredAt: clock(),
+          });
+        }
         const validationFinish = clock();
         if (options.validationAccounting && !execution.reuseSource && context.callId) {
           recordValidationEvidenceSegment(options.validationAccounting.ledger, {
@@ -301,6 +373,18 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
         return {
           content: [
             { type: "json", value: commandResultView(record) },
+            ...(execution.postTestHang?.detected
+              ? [
+                  {
+                    type: "text" as const,
+                    text:
+                      `POST_TEST_HANG_DETECTED: The test runner printed completion summary (${execution.postTestHang.marker}) ` +
+                      `but the process stayed alive with no output for ${execution.postTestHang.elapsedAfterMarkerMs} ms ` +
+                      `(likely an unclosed handle, timer, lock, or child process keeping the event loop open). ` +
+                      `Terminated fail-closed (exitCode: null, timedOut: true); fix the teardown leak rather than raising timeouts.`,
+                  },
+                ]
+              : []),
             ...outputBlock("stdout", stdoutOutput, stdout.hash, 6 * 1024),
             ...outputBlock("stderr", stderrOutput, stderr.hash, 3 * 1024),
             ...(recordedOutputs
