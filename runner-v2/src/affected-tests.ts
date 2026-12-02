@@ -236,16 +236,44 @@ function isTestBasename(base: string): boolean {
   return false;
 }
 
+const NON_EXECUTABLE_TEST_EXTENSIONS = new Set([
+  ".md", ".mdx", ".txt", ".rst", ".adoc",
+  ".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml", ".xml",
+  ".html", ".htm", ".css", ".scss", ".sass", ".less",
+  ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+  ".lock", ".csv", ".tsv", ".snap", ".map", ".log",
+]);
+
+const EXCLUDED_INVENTORY_DIR_SEGMENTS = new Set([
+  ".superpowers", ".git", ".next", "node_modules", ".aiboard", "coverage",
+]);
+
+function isExcludedInventoryPath(normalized: string): boolean {
+  const segments = normalized.toLowerCase().split("/");
+  return segments.some((segment) => EXCLUDED_INVENTORY_DIR_SEGMENTS.has(segment));
+}
+
+function isNonExecutableTestPath(normalized: string): boolean {
+  const lower = normalized.toLowerCase();
+  if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) return true;
+  const ext = extensionOf(lower);
+  return ext !== "" && NON_EXECUTABLE_TEST_EXTENSIONS.has(ext);
+}
+
 /**
  * A test the runner can actually execute: a member of the full suite, or a
  * file whose basename follows a test convention. Helpers, setup files and
  * fixtures under a test dir are NOT runnable (R4-B3): they are treated as
  * ordinary changes whose dependents must be found, never as the selection.
+ * Documentation, JSON/YAML data specs, type declarations, and metadata dirs
+ * (such as `.superpowers/`) are never runnable unless explicitly listed in
+ * `context.fullSuiteTests`.
  */
 export function isRunnableTestFile(path: string, context: TestIdentityContext = {}): boolean {
   const normalized = normalizedPath(path);
   if (isProjectBuildFile(normalized)) return false;
   if (context.fullSuiteTests?.has(normalized)) return true;
+  if (isExcludedInventoryPath(normalized) || isNonExecutableTestPath(normalized)) return false;
   return isTestBasename(basenameOf(normalized));
 }
 
@@ -257,12 +285,13 @@ export interface TestIdentityContext {
 export function isTestFile(path: string, context: TestIdentityContext = {}): boolean {
   const normalized = normalizedPath(path);
   if (isProjectBuildFile(normalized)) return false;
+  if (context.fullSuiteTests?.has(normalized)) return true;
+  if (isExcludedInventoryPath(normalized) || isNonExecutableTestPath(normalized)) return false;
   const lower = normalized.toLowerCase();
   const segments = lower.split("/");
   if (segments.some((segment) => segment === "test" || segment === "tests" || segment === "__tests__")) {
     return true;
   }
-  if (context.fullSuiteTests?.has(normalized)) return true;
   if (context.testProjectDirs && [...context.testProjectDirs].some((dir) => underDir(normalized, dir))) {
     return true;
   }
@@ -1341,6 +1370,29 @@ export function computeAffectedTests(input: AffectedTestsInput): AffectedTestsRe
         }
         attemptedRungs.push({ rung: "module_graph", status: "failed", reason: `${graph.kind} module graph mapped the change to no tests; stepping down to full suite` });
       }
+    } else if (!widened && input.moduleGraph.sourceContents && input.moduleGraph.sourceContents.size > 0) {
+      const jsTs = selectJsTsStaticImportAffectedTests({
+        allFiles: input.moduleGraph.allFiles,
+        fileContents: input.moduleGraph.fileContents,
+        sourceContents: input.moduleGraph.sourceContents,
+        executableChangedFiles,
+        changedTests,
+        changedNonTests,
+        identity,
+      });
+      if (jsTs.ok) {
+        attemptedRungs.push({
+          rung: "module_graph",
+          status: "ok",
+          reason: jsTs.reason,
+        });
+        return { tests: jsTs.tests, rung: "module_graph", widened, wideningReasons, attemptedRungs };
+      }
+      attemptedRungs.push({
+        rung: "module_graph",
+        status: "failed",
+        reason: jsTs.reason,
+      });
     } else {
       attemptedRungs.push({ rung: "module_graph", status: "failed", reason: "no module graph exists; stepping down to full suite" });
     }
@@ -1912,4 +1964,199 @@ export function collectJsTsStaticImportClosure(input: {
   }
 
   return { complete: true, files: visited };
+}
+
+type JsTsAffectedSelectionResult =
+  | { readonly ok: true; readonly tests: readonly string[]; readonly reason: string }
+  | { readonly ok: false; readonly reason: string };
+
+function isJsTsAnalyzableFile(normalized: string): boolean {
+  if (isExcludedInventoryPath(normalized)) return false;
+  const lower = normalized.toLowerCase();
+  if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) return false;
+  return JS_TS_SOURCE_EXTENSIONS.has(extensionOf(lower));
+}
+
+/**
+ * Fail-closed reverse static import selection for single-package JS/TS repositories.
+ *
+ * Guarantees:
+ * - Any non-JS/TS executable change (e.g. `.ps1`, `.sh`, `.sql`, `.json`) fails closed.
+ * - Any missing JS/TS source in `sourceContents` fails closed.
+ * - Every changed non-test file must statically reach >= 1 runnable test (prevents unmapped
+ *   CLI/spawn-only entrypoints from being silently dropped).
+ * - Any runnable test that contains or transitively imports a dynamic or unresolved
+ *   workspace specifier is conservatively included when non-test code changed.
+ */
+function selectJsTsStaticImportAffectedTests(input: {
+  readonly allFiles: readonly string[];
+  readonly fileContents: ReadonlyMap<string, string>;
+  readonly sourceContents: ReadonlyMap<string, string>;
+  readonly executableChangedFiles: readonly string[];
+  readonly changedTests: readonly string[];
+  readonly changedNonTests: readonly string[];
+  readonly identity: TestIdentityContext;
+}): JsTsAffectedSelectionResult {
+  const nonJsChanged = input.executableChangedFiles
+    .map(normalizedPath)
+    .filter((file) => !isJsTsAnalyzableFile(file));
+  if (nonJsChanged.length > 0) {
+    return {
+      ok: false,
+      reason: `JS/TS static import graph cannot analyze non-JS/TS change (${nonJsChanged.slice(0, 5).join(", ")}); stepping down to full suite`,
+    };
+  }
+
+  const normalizedSources = new Map<string, string>();
+  for (const [k, v] of input.sourceContents) {
+    normalizedSources.set(normalizedPath(k), v);
+  }
+  const allNormalized = input.allFiles.map(normalizedPath);
+  const allFilesSet = new Set(allNormalized);
+  const aliases = parseTsconfigPathAliases(input.fileContents);
+  const npmGraph = parseNpmGraph(input.fileContents);
+  const workspacePackageDirs = new Map<string, string>(
+    (npmGraph?.modules ?? []).map((mod) => [mod.name, mod.dir] as const),
+  );
+
+  const importers = new Map<string, Set<string>>();
+  const opaqueFiles = new Set<string>();
+  const jsTsFiles = allNormalized.filter(isJsTsAnalyzableFile);
+  if (jsTsFiles.length === 0) {
+    return { ok: false, reason: "no JS/TS source files in inventory; stepping down to full suite" };
+  }
+
+  for (const file of jsTsFiles) {
+    const content = normalizedSources.get(file);
+    if (content === undefined) {
+      return {
+        ok: false,
+        reason: `JS/TS source inventory missing ${file}; stepping down to full suite`,
+      };
+    }
+    const { specifiers, hasDynamicImport } = extractJsTsImportSpecifiers(content);
+    if (hasDynamicImport) opaqueFiles.add(file);
+    for (const specifier of specifiers) {
+      const resolved = resolveJsTsSpecifier({
+        fromPath: file,
+        specifier,
+        allFilesSet,
+        aliases,
+        workspacePackageDirs,
+      });
+      if (resolved.status === "resolved") {
+        let rev = importers.get(resolved.path);
+        if (!rev) {
+          rev = new Set<string>();
+          importers.set(resolved.path, rev);
+        }
+        rev.add(file);
+      } else if (resolved.status === "unresolved") {
+        opaqueFiles.add(file);
+      }
+    }
+  }
+
+  const reverseReach = (seeds: readonly string[]): { ok: true; visited: Set<string> } | { ok: false } => {
+    const visited = new Set<string>();
+    const queue: string[] = [];
+    for (const seed of seeds) {
+      const norm = normalizedPath(seed);
+      if (!visited.has(norm)) {
+        visited.add(norm);
+        queue.push(norm);
+      }
+    }
+    while (queue.length > 0) {
+      if (visited.size > JS_TS_CLOSURE_NODE_CAP) return { ok: false };
+      const cur = queue.shift()!;
+      const rev = importers.get(cur);
+      if (!rev) continue;
+      for (const imp of rev) {
+        if (!visited.has(imp)) {
+          visited.add(imp);
+          queue.push(imp);
+        }
+      }
+    }
+    return { ok: true, visited };
+  };
+
+  const selectedTests = new Set<string>();
+  const changedTestNorms = input.changedTests.map(normalizedPath);
+  const changedNonTestNorms = input.changedNonTests.map(normalizedPath);
+
+  // Every changed non-test file must individually reach >= 1 runnable test (fail closed otherwise).
+  const unmappedSources: string[] = [];
+  for (const sourceFile of changedNonTestNorms) {
+    const reach = reverseReach([sourceFile]);
+    if (!reach.ok) {
+      return {
+        ok: false,
+        reason: `JS/TS reverse import closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files; stepping down to full suite`,
+      };
+    }
+    let hitCount = 0;
+    for (const file of reach.visited) {
+      if (isRunnableTestFile(file, input.identity)) {
+        selectedTests.add(file);
+        hitCount += 1;
+      }
+    }
+    if (hitCount === 0) unmappedSources.push(sourceFile);
+  }
+  if (unmappedSources.length > 0) {
+    return {
+      ok: false,
+      reason: `JS/TS static import graph found zero runnable tests importing ${unmappedSources.slice(0, 5).join(", ")}; stepping down to full suite`,
+    };
+  }
+
+  // Also include any test importing a changed test file (e.g. shared test harness in a test file) plus the changed test itself.
+  if (changedTestNorms.length > 0) {
+    const testReach = reverseReach(changedTestNorms);
+    if (!testReach.ok) {
+      return {
+        ok: false,
+        reason: `JS/TS reverse import closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files; stepping down to full suite`,
+      };
+    }
+    for (const file of testReach.visited) {
+      if (isRunnableTestFile(file, input.identity)) selectedTests.add(file);
+    }
+    for (const t of changedTestNorms) selectedTests.add(t);
+  }
+
+  // Conservatively include runnable tests that have or transitively import dynamic/unresolved imports
+  // whenever non-test code changed, because static analysis cannot prove they do not load the change.
+  let conservativeDynamicCount = 0;
+  if (changedNonTestNorms.length > 0 && opaqueFiles.size > 0) {
+    const opaqueReach = reverseReach([...opaqueFiles]);
+    if (!opaqueReach.ok) {
+      return {
+        ok: false,
+        reason: `JS/TS dynamic-import conservative closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files; stepping down to full suite`,
+      };
+    }
+    for (const file of opaqueReach.visited) {
+      if (isRunnableTestFile(file, input.identity) && !selectedTests.has(file)) {
+        selectedTests.add(file);
+        conservativeDynamicCount += 1;
+      }
+    }
+  }
+
+  if (selectedTests.size === 0) {
+    return {
+      ok: false,
+      reason: "JS/TS static import graph selected zero tests; stepping down to full suite",
+    };
+  }
+
+  const tests = [...selectedTests].sort();
+  return {
+    ok: true,
+    tests,
+    reason: `js/ts static import graph selected ${tests.length} test(s)${conservativeDynamicCount > 0 ? ` (includes ${conservativeDynamicCount} conservative dynamic/unresolved-import test(s))` : ""}${changedTestNorms.length > 0 ? ` (includes ${changedTestNorms.length} changed test(s))` : ""}`,
+  };
 }

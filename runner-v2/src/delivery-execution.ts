@@ -228,21 +228,51 @@ export function changedLinesFromDiff(diffText: string): Map<string, number[]> {
   return lines;
 }
 
-/** Project file inventory and build files for the module-graph rung. */
+const MAX_MODULE_GRAPH_SOURCE_BYTES = 2 * 1024 * 1024;
+const EXCLUDED_SOURCE_SEGMENTS = new Set([".superpowers", ".git", ".next", "node_modules", ".aiboard", "coverage"]);
+
+function isModuleGraphJsTsSource(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  const lower = normalized.toLowerCase();
+  if (lower.split("/").some((segment) => EXCLUDED_SOURCE_SEGMENTS.has(segment))) return false;
+  if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) return false;
+  const dot = lower.lastIndexOf(".");
+  return dot >= 0 && JS_TS_SOURCE_EXTENSIONS.has(lower.slice(dot));
+}
+
+/** Project file inventory, build files, and JS/TS sources for the module-graph rung. */
 export async function projectInventory(git: GitRunner, workspacePath: string): Promise<{
   allFiles: string[];
   fileContents: Map<string, string>;
+  sourceContents: Map<string, string>;
   fullSuiteTests: string[];
 }> {
   const listed = await git({ cwd: workspacePath, args: ["ls-files", "-z"] } as Parameters<GitRunner>[0]);
   if (listed.exitCode !== 0) throw new Error(`Could not list project files: ${listed.stderr}`);
   const allFiles = listed.stdout.split("\0").filter(Boolean).sort();
   const fileContents = new Map<string, string>();
+  const sourceContents = new Map<string, string>();
   for (const path of allFiles) {
-    if (!isModuleGraphBuildFile(path)) continue;
-    fileContents.set(path, readFileSync(join(workspacePath, path), "utf8"));
+    if (isModuleGraphBuildFile(path)) {
+      fileContents.set(path, readFileSync(join(workspacePath, path), "utf8"));
+    }
+    if (isModuleGraphJsTsSource(path)) {
+      try {
+        const raw = readFileSync(join(workspacePath, path));
+        if (raw.byteLength <= MAX_MODULE_GRAPH_SOURCE_BYTES) {
+          sourceContents.set(path, raw.toString("utf8"));
+        }
+      } catch {
+        // Leave missing so computeAffectedTests fails closed to full_suite.
+      }
+    }
   }
-  return { allFiles, fileContents, fullSuiteTests: allFiles.filter((path) => isRunnableTestFile(path)) };
+  return {
+    allFiles,
+    fileContents,
+    sourceContents,
+    fullSuiteTests: allFiles.filter((path) => isRunnableTestFile(path)),
+  };
 }
 
 const BUILD_FILE_NAMES = new Set([
@@ -1293,7 +1323,11 @@ export function createDeliveryDepthRunner(options: DeliveryExecutionOptions): De
       const inventory = await projectInventory(options.git, input.workspacePath);
       const selection = computeAffectedTests({
         changedFiles: [...input.changedFiles],
-        moduleGraph: { allFiles: inventory.allFiles, fileContents: inventory.fileContents },
+        moduleGraph: {
+          allFiles: inventory.allFiles,
+          fileContents: inventory.fileContents,
+          sourceContents: inventory.sourceContents,
+        },
         fullSuiteTests: inventory.fullSuiteTests,
       });
       const profile = await inspectFinalVerificationExecutionProfile({
@@ -1823,7 +1857,11 @@ export function createDeliveryBoundaryDriver(options: {
         const inventory = await projectInventory(options.git, workspace.path);
         const selection = computeAffectedTests({
           changedFiles,
-          moduleGraph: { allFiles: inventory.allFiles, fileContents: inventory.fileContents },
+          moduleGraph: {
+            allFiles: inventory.allFiles,
+            fileContents: inventory.fileContents,
+            sourceContents: inventory.sourceContents,
+          },
           fullSuiteTests: inventory.fullSuiteTests,
         });
         const profile = await inspectFinalVerificationExecutionProfile({
