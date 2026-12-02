@@ -560,9 +560,10 @@ export function createFilesystemTools(
           if (hasPolicyPaths(options.protectedPaths) && await matchesCanonicalPolicyTarget(context, path, options.protectedPaths)) {
             return protectedPathError(context, path);
           }
+          const existedBeforeWrite = await lstat(path).then(() => true, () => false);
           let previousText: string | undefined;
           const bytes = fencedWrite(context, path, (original) => {
-            if (original !== undefined) previousText = original.toString("utf8");
+            if (existedBeforeWrite) previousText = original.toString("utf8");
             return preserveUtf8Bom(original, Buffer.from(keepLineEndings(original, input.content as string)));
           },
             // Missing parents are created by default (the same fenced creation as the explicit flag):

@@ -5693,9 +5693,7 @@ function reduceSchedulerEventInternal(
         }
         if (
           task.status === "approved" &&
-          task.workspaceBaselineRevision !== undefined &&
-          current.integrationRevision !== undefined &&
-          task.workspaceBaselineRevision !== current.integrationRevision
+          !isBaselineCurrentForIntegrationRevision(current, task.workspaceBaselineRevision)
         ) {
           throw new Error(
             `Task ${taskId} candidate baseline (${task.workspaceBaselineRevision}) is stale against current integration revision (${current.integrationRevision}); rebase with fresh evidence and independent review is required before integration.`,
@@ -5705,9 +5703,7 @@ function reduceSchedulerEventInternal(
       if (
         status === "integrated" &&
         !task.conflictPaths?.length &&
-        task.workspaceBaselineRevision !== undefined &&
-        current.integrationRevision !== undefined &&
-        task.workspaceBaselineRevision !== current.integrationRevision
+        !isBaselineCurrentForIntegrationRevision(current, task.workspaceBaselineRevision)
       ) {
         throw new Error(
           `Task ${taskId} cannot complete integration from stale baseline (${task.workspaceBaselineRevision}) against current integration revision (${current.integrationRevision}).`,
@@ -5722,7 +5718,7 @@ function reduceSchedulerEventInternal(
         if (
           task.workspaceBaselineRevision === undefined ||
           current.integrationRevision === undefined ||
-          task.workspaceBaselineRevision === current.integrationRevision
+          isBaselineCurrentForIntegrationRevision(current, task.workspaceBaselineRevision)
         ) {
           throw new Error(
             `Task ${taskId} cannot be reset from ${task.status} to planned without a stale integration baseline.`,
@@ -6979,6 +6975,53 @@ function advanceIntegrationRevision(
     };
   }
   projection.integrationRevision = integrationRevision;
+}
+
+/**
+ * Returns true when `workspaceBaselineRevision` matches the current integration
+ * revision, or (for `docsV2` runs) lies on the recorded kernel stop/handoff
+ * snapshot chain directly rooted at `projection.integrationRevision` (meaning
+ * only `docs/project/STATE.md` snapshots advanced the physical canonical head
+ * while code stayed at `projection.integrationRevision`). Any older revision
+ * from before a code integration returns false (stale; rebase required).
+ */
+export function isBaselineCurrentForIntegrationRevision(
+  projection: {
+    readonly integrationRevision?: string;
+    readonly projectDocsPolicyVersion?: number;
+    readonly projectDocs?: {
+      readonly snapshots?: readonly {
+        readonly revision: string;
+        readonly parent: string;
+        readonly commit: string;
+      }[];
+    };
+  },
+  workspaceBaselineRevision: string | undefined,
+): boolean {
+  const current = projection.integrationRevision;
+  if (!current || !workspaceBaselineRevision) return true;
+  if (workspaceBaselineRevision === current) return true;
+  if (projection.projectDocsPolicyVersion !== 2) return false;
+  const snapshots = projection.projectDocs?.snapshots;
+  if (!snapshots || snapshots.length === 0) return false;
+  const reachable = new Set<string>([current]);
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const snap of snapshots) {
+      if (
+        snap.revision === current &&
+        reachable.has(snap.parent) &&
+        !reachable.has(snap.commit)
+      ) {
+        reachable.add(snap.commit);
+        if (snap.commit === workspaceBaselineRevision) return true;
+        progressed = true;
+      }
+    }
+  }
+  return false;
 }
 
 function parseVerifierPolicy(

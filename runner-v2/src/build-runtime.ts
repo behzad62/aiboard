@@ -63,6 +63,7 @@ import {
   currentAnswerReviewVerdict,
   DEFAULT_REPAIR_PLAN_LIMIT,
   deriveFinalVerificationFailure,
+  isBaselineCurrentForIntegrationRevision,
   failureFailedCheckKeys,
   finalVerificationKnownDefectIds,
   finalVerificationKnownDefectLimits,
@@ -6422,7 +6423,7 @@ function firstStaleBaselineCandidate(
       (task) =>
         (task.status === "submitted" || task.status === "approved") &&
         task.workspaceBaselineRevision !== undefined &&
-        task.workspaceBaselineRevision !== currentIntegrationRevision &&
+        !isBaselineCurrentForIntegrationRevision(projection, task.workspaceBaselineRevision) &&
         integrationDependencyBlockReason(allTasks, task.id) === undefined,
     )
     .sort((left, right) => left.id.localeCompare(right.id))[0];

@@ -974,3 +974,33 @@ test("Finding 2 (dual-integrating guard): two independent parallel tasks (no int
     evidenceStore.close();
   }
 });
+
+test("docsV2 stop-snapshot chain is current for integrationRevision while pre-integration baselines stay stale", async () => {
+  const { isBaselineCurrentForIntegrationRevision } = await import("../src/scheduler-store.js");
+  const r0 = "00b334f4558cce7377c8d11784c48d86e2d26f84";
+  const snap1 = "654697753273b7f8fb79139f9c5a0b5e120ffd01";
+  const snap2 = "0b9e94d663b7ca7f9192d4b143fbe4d4da24e7dc";
+  const snap3 = "653725cf8383302bdc2e4b60f0659f94ecbb3c82";
+  const r1 = "1ddff3d80340d3949b164644c9d459d4153b65be";
+  const oldSnap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  const projectionAtR0 = {
+    integrationRevision: r0,
+    projectDocsPolicyVersion: 2 as const,
+    projectDocs: {
+      snapshots: [
+        { stopSequence: 10, stopKind: "paused" as const, revision: "9999999999999999999999999999999999999999", commit: oldSnap, parent: "9999999999999999999999999999999999999999", head: oldSnap, paths: ["docs/project/STATE.md"] },
+        { stopSequence: 413, stopKind: "paused" as const, revision: r0, commit: snap1, parent: r0, head: snap1, paths: ["docs/project/STATE.md"] },
+        { stopSequence: 419, stopKind: "paused" as const, revision: r0, commit: snap2, parent: snap1, head: snap2, paths: ["docs/project/STATE.md"] },
+        { stopSequence: 434, stopKind: "paused" as const, revision: r0, commit: snap3, parent: snap2, head: snap3, paths: ["docs/project/STATE.md"] },
+      ],
+    },
+  };
+
+  assert.equal(isBaselineCurrentForIntegrationRevision(projectionAtR0, r0), true);
+  assert.equal(isBaselineCurrentForIntegrationRevision(projectionAtR0, snap1), true);
+  assert.equal(isBaselineCurrentForIntegrationRevision(projectionAtR0, snap3), true, "chained docsV2 stop snapshot rooted at current integrationRevision must be current");
+  assert.equal(isBaselineCurrentForIntegrationRevision(projectionAtR0, oldSnap), false, "snapshot from an earlier integrationRevision must remain stale");
+  assert.equal(isBaselineCurrentForIntegrationRevision({ ...projectionAtR0, projectDocsPolicyVersion: 1 }, snap3), false, "non-v2 policy must require exact equality");
+  assert.equal(isBaselineCurrentForIntegrationRevision({ ...projectionAtR0, integrationRevision: r1 }, snap3), false, "once integrationRevision advances to R1, R0's stop snapshot chain must become stale");
+});
