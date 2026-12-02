@@ -544,7 +544,6 @@ export async function submitWorkerTask(
     criterionEvidenceLinks,
     validationScope,
     validationBudgetJustification,
-    allowStaleEvidence,
   }: SubmitTaskInput,
 ): Promise<ChangeSet> {
   const { options, acceptanceCriteria, attempt, taskContract, requireValidationScope, validationBudgetMs } = context;
@@ -604,34 +603,54 @@ export async function submitWorkerTask(
     runId: options.runId, taskId: options.taskId, attempt: attempt ?? 0, workerId: options.actorId, sessionId: options.sessionId,
     workspacePath: options.workspace.path, baselineRevision: options.workspace.baselineRevision,
   }) : undefined;
-  const enforceFreshCriterionEvidence =
+  const hasTrackedCommandCriterionEvidence =
     acceptanceCriteria !== undefined &&
     criterionEvidenceLinks !== undefined &&
     criterionEvidenceLinks.length > 0 &&
-    allowStaleEvidence !== true &&
-    options.git !== undefined;
+    criterionEvidenceLinks.some((link) => {
+      const rec = evidenceRecords.find((entry) => entry.id === link.evidenceId);
+      return rec?.fact.kind === "command" && rec.fact.workingTreeIdentity !== undefined;
+    });
+  const effectiveAttempt = attempt ?? currentSubmissionProjection?.tasks[options.taskId]?.attempt ?? 0;
+  const architectExemptions = (
+    currentSubmissionProjection?.staleEvidenceExemptions?.[options.taskId] ?? []
+  ).filter((ex) => ex.taskId === options.taskId && ex.attempt === effectiveAttempt);
   const verifyEvidenceFreshnessForCandidate = async (candidateRevision: string): Promise<void> => {
-    if (!enforceFreshCriterionEvidence || !options.git) return;
+    if (!hasTrackedCommandCriterionEvidence) return;
+    if (!options.git) {
+      throw new Error(
+        "Submission refused before commit: Git runner is unavailable to verify candidate working tree freshness against criterion evidence.",
+      );
+    }
     const inspectionGit = requireGitRunner(options.git.lifecycle("inspection").run);
     const resolvedTree = await inspectionGit({
       cwd: options.workspace.path,
       args: ["rev-parse", "--verify", `${candidateRevision}^{tree}`],
       allowFailure: true,
     });
-    if (resolvedTree.exitCode !== 0) return;
+    if (resolvedTree.exitCode !== 0) {
+      throw new Error(
+        `Submission refused before commit: failed to resolve candidate working tree identity for revision ${candidateRevision} (${resolvedTree.stderr.trim() || `exit ${resolvedTree.exitCode}`}).`,
+      );
+    }
     const candidateTreeId = resolvedTree.stdout.trim();
-    if (!/^[a-f0-9]{40,64}$/.test(candidateTreeId)) return;
+    if (!/^[a-f0-9]{40,64}$/.test(candidateTreeId)) {
+      throw new Error(
+        `Submission refused before commit: invalid candidate working tree identity "${candidateTreeId}" for revision ${candidateRevision}.`,
+      );
+    }
     const stale = findStaleCriterionEvidence({
       submittedTreeId: candidateTreeId,
       criterionEvidenceLinks: criterionEvidenceLinks!,
       evidenceRecords,
+      exemptions: architectExemptions,
     });
     if (stale.length > 0) {
       throw new Error(formatStaleCriterionEvidenceError(stale));
     }
   };
   const inspectCandidate =
-    scopeIdentity || enforceFreshCriterionEvidence
+    scopeIdentity || hasTrackedCommandCriterionEvidence
       ? async (candidateRevision: string) => {
           if (scopeIdentity) {
             await inspectSubmissionTree({

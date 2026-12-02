@@ -1268,6 +1268,17 @@ export interface AnswerReviewUnavailableRecord {
   sequence: number;
 }
 
+export interface StaleEvidenceExemption {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly criterionId: string;
+  readonly evidenceId: string;
+  readonly rationale: string;
+  readonly guidanceRequestId: string;
+  readonly authorizedBy: string;
+  readonly authorizedAt: string;
+}
+
 export interface SchedulerProjection {
   evidenceContentPolicyVersion?: 1;
   processRecovery?: Record<string, RecoveryAuditRecord>;
@@ -1336,6 +1347,8 @@ export interface SchedulerProjection {
   /** VF3: set when the run started on the v2 final-verification contract. Runs started before VF3 omit it. */
   verificationContractVersion?: 2;
   guidance: Record<string, GuidanceProjection>;
+  /** Architect-authorized, attempt-scoped stale-evidence submission exemptions (keyed by taskId). */
+  staleEvidenceExemptions?: Record<string, StaleEvidenceExemption[]>;
   userGuidance: Record<string, UserGuidanceItem>;
   userGuidanceVersion: number;
   architectQuestions: Record<string, ArchitectQuestionItem>;
@@ -4022,6 +4035,16 @@ function reduceSchedulerEventInternal(
     ...current,
     tasks: { ...current.tasks },
     guidance: { ...current.guidance },
+    ...(current.staleEvidenceExemptions
+      ? {
+          staleEvidenceExemptions: Object.fromEntries(
+            Object.entries(current.staleEvidenceExemptions).map(([taskId, list]) => [
+              taskId,
+              list.map((item) => ({ ...item })),
+            ]),
+          ),
+        }
+      : {}),
     userGuidance: Object.fromEntries(
       Object.entries(current.userGuidance).map(([guidanceId, guidance]) => [
         guidanceId,
@@ -6117,6 +6140,43 @@ function reduceSchedulerEventInternal(
         answer: requiredString(event.payload, "answer"),
         version: answeredChallenge ? guidance.version + 1 : guidance.version,
       };
+      if (event.payload.staleEvidenceExemptions !== undefined) {
+        const rawList = event.payload.staleEvidenceExemptions;
+        if (!Array.isArray(rawList) || rawList.length === 0) {
+          throw new Error("staleEvidenceExemptions must be a non-empty array when provided.");
+        }
+        const taskForExemption = next.tasks[guidance.taskId];
+        if (!taskForExemption) {
+          throw new Error(`Guidance ${requestId} references unknown task ${guidance.taskId}.`);
+        }
+        const parsedExemptions: StaleEvidenceExemption[] = rawList.map((entry) => {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            throw new Error("Each staleEvidenceExemption must be an object.");
+          }
+          const rec = entry as Record<string, unknown>;
+          const criterionId = typeof rec.criterionId === "string" ? rec.criterionId.trim() : "";
+          const evidenceId = typeof rec.evidenceId === "string" ? rec.evidenceId.trim() : "";
+          const rationale = typeof rec.rationale === "string" ? rec.rationale.trim() : "";
+          if (!criterionId || !evidenceId || !rationale) {
+            throw new Error("Each staleEvidenceExemption requires non-empty criterionId, evidenceId, and rationale.");
+          }
+          return {
+            taskId: guidance.taskId,
+            attempt: taskForExemption.attempt,
+            criterionId,
+            evidenceId,
+            rationale,
+            guidanceRequestId: requestId,
+            authorizedBy: event.actor.id,
+            authorizedAt: event.occurredAt,
+          };
+        });
+        const existingMap = next.staleEvidenceExemptions ?? {};
+        next.staleEvidenceExemptions = {
+          ...existingMap,
+          [guidance.taskId]: [...(existingMap[guidance.taskId] ?? []), ...parsedExemptions],
+        };
+      }
       if (guidance.blocking) {
         const task = next.tasks[guidance.taskId];
         next.tasks[guidance.taskId] = applyTaskTransition(task, "running", {

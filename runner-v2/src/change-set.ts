@@ -218,28 +218,51 @@ export async function createChangeSet(
 export interface StaleCriterionEvidenceItem {
   readonly criterionId: string;
   readonly evidenceId: string;
-  readonly status: "stale" | "tree_changed_during_command";
+  readonly status: "stale" | "tree_changed_during_command" | "unknown_tree_identity";
   readonly evidenceTreeId?: string;
   readonly submittedTreeId: string;
   readonly reason: string;
 }
 
+export interface StaleEvidenceExemptionScope {
+  readonly criterionId: string;
+  readonly evidenceId: string;
+}
+
 /**
- * Mechanically checks whether any criterion-mapped command evidence record is
- * proven stale relative to the exact candidate tree being submitted.
- * Unknown identities with `capture_unavailable` / `capture_failed` are not
- * flagged here; only proven tree mismatches or mid-command tree mutations are.
+ * Mechanically checks whether any criterion-mapped command evidence record fails
+ * freshness relative to the exact candidate tree being submitted.
+ *
+ * Fail-closed rules:
+ * - Invalid `submittedTreeId` throws (never silently passes).
+ * - Legacy pre-V1 records with `workingTreeIdentity === undefined` are preserved unchanged.
+ * - Any command record with `workingTreeIdentity !== undefined` MUST match `submittedTreeId`:
+ *   mismatch -> `"stale"`, mid-command edit -> `"tree_changed_during_command"`,
+ *   unproven capture (`capture_unavailable` / `capture_failed`) -> `"unknown_tree_identity"`.
+ * - Exemptions are honored ONLY when explicitly authorized by the Architect for the exact
+ *   `(criterionId, evidenceId)` pair on the current task attempt.
  */
 export function findStaleCriterionEvidence(input: {
   readonly submittedTreeId: string;
   readonly criterionEvidenceLinks: readonly CriterionEvidenceLink[];
   readonly evidenceRecords: readonly EvidenceRecord[];
+  readonly exemptions?: readonly StaleEvidenceExemptionScope[];
 }): StaleCriterionEvidenceItem[] {
-  if (!/^[a-f0-9]{40,64}$/.test(input.submittedTreeId)) return [];
+  if (!/^[a-f0-9]{40,64}$/.test(input.submittedTreeId)) {
+    throw new Error(
+      `Cannot verify criterion evidence freshness: invalid candidate tree identity "${input.submittedTreeId}".`,
+    );
+  }
+  const exemptKeys = new Set(
+    (input.exemptions ?? []).map((ex) => `${ex.criterionId}\0${ex.evidenceId}`),
+  );
   const stale: StaleCriterionEvidenceItem[] = [];
   for (const link of input.criterionEvidenceLinks) {
     const record = input.evidenceRecords.find((entry) => entry.id === link.evidenceId);
     if (record?.fact.kind !== "command" || record.fact.workingTreeIdentity === undefined) {
+      continue;
+    }
+    if (exemptKeys.has(`${link.criterionId}\0${link.evidenceId}`)) {
       continue;
     }
     const identity = record.fact.workingTreeIdentity;
@@ -265,7 +288,16 @@ export function findStaleCriterionEvidence(input: {
         submittedTreeId: input.submittedTreeId,
         reason: "working tree changed while command ran",
       });
+      continue;
     }
+    stale.push({
+      criterionId: link.criterionId,
+      evidenceId: link.evidenceId,
+      status: "unknown_tree_identity",
+      ...(identity.capturedTreeId ? { evidenceTreeId: identity.capturedTreeId } : {}),
+      submittedTreeId: input.submittedTreeId,
+      reason: `working tree identity unproven (${identity.reason})`,
+    });
   }
   return stale;
 }
@@ -281,9 +313,9 @@ export function formatStaleCriterionEvidenceError(
     })
     .join("; ");
   return (
-    `Submission refused before commit: ${stale.length} criterion evidence link(s) are stale relative to the current workspace tree: ${details}. ` +
-    `Re-run run_evidence_command on the current workspace tree for those criteria and update criterionEvidenceLinks before calling submit_task ` +
-    `(or pass allowStaleEvidence: true only if intentionally requesting Architect override for a post-evidence edit outside criterion scope).`
+    `Submission refused before commit: ${stale.length} criterion evidence link(s) failed tree freshness verification: ${details}. ` +
+    `Re-run run_evidence_command on the current workspace tree for those criteria and update criterionEvidenceLinks before calling submit_task, ` +
+    `or call ask_architect to request an explicit Architect-authorized stale-evidence exemption if a non-criterion post-evidence edit makes re-running unnecessary.`
   );
 }
 

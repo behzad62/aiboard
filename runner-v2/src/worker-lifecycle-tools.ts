@@ -110,15 +110,6 @@ export function createSubmitTaskTool(
             minItems: requireCriterionEvidenceLinks ? 1 : 0,
             items: criterionEvidenceLinkSchema(),
           },
-          ...(requireCriterionEvidenceLinks
-            ? {
-                allowStaleEvidence: {
-                  type: "boolean",
-                  description:
-                    "Default false refuses submission before commit if any criterion-mapped command evidence predates later workspace edits. Set true only when intentionally submitting stale evidence for explicit Architect override review.",
-                },
-              }
-            : {}),
         },
         required: requireCriterionEvidenceLinks
           ? ["summary", "readiness", "criterionEvidenceLinks", ...(requireValidationScope ? ["validationScope"] : [])]
@@ -142,7 +133,6 @@ export function createSubmitTaskTool(
       const changeSet = await submit({
         ...(input.validationScope ? { validationScope: cloneValidationScope(input.validationScope) } : {}),
         ...(input.validationBudgetJustification !== undefined ? { validationBudgetJustification: input.validationBudgetJustification } : {}),
-        ...(input.allowStaleEvidence === true ? { allowStaleEvidence: true } : {}),
         summary: input.summary.trim(),
         readiness: input.readiness,
         unresolvedConcerns: input.unresolvedConcerns.map((item) => item.trim()),
@@ -168,8 +158,6 @@ export interface SubmitTaskInput {
   /** IV-1: present exactly when the run requires it and the input validated. */
   validationScope?: ValidationScope;
   validationBudgetJustification?: string;
-  /** Default false refuses stale criterion evidence before committing; set true only for intentional Architect override review. */
-  allowStaleEvidence?: boolean;
 }
 
 function validateSubmit(
@@ -205,9 +193,6 @@ function validateSubmit(
   if (!validationScope.ok) {
     return invalid(validationScope.issue);
   }
-  if (input.allowStaleEvidence !== undefined && typeof input.allowStaleEvidence !== "boolean") {
-    return invalid("allowStaleEvidence must be a boolean");
-  }
   const criterionEvidenceLinks = parseCriterionEvidenceLinks(
     input.criterionEvidenceLinks,
     requireCriterionEvidenceLinks
@@ -225,7 +210,6 @@ function validateSubmit(
       unresolvedConcerns: (concerns as string[]).map((item) => item.trim()),
       ...(validationScope.value !== undefined ? { validationScope: validationScope.value } : {}),
       ...(validationBudgetJustification !== undefined ? { validationBudgetJustification } : {}),
-      ...(input.allowStaleEvidence === true ? { allowStaleEvidence: true } : {}),
       criterionEvidenceLinks,
     },
   };

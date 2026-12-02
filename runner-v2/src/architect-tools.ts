@@ -220,6 +220,11 @@ interface AnswerGuidanceInput {
   requestId: string;
   expectedVersion: number;
   answer: string;
+  staleEvidenceExemptions?: Array<{
+    criterionId: string;
+    evidenceId: string;
+    rationale: string;
+  }>;
 }
 
 interface ReviewTaskInput {
@@ -2869,11 +2874,34 @@ function answerGuidanceTool(
       requestId: { type: "string", minLength: 1 },
       expectedVersion: { type: "integer", minimum: 1 },
       answer: { type: "string", minLength: 1 },
+      staleEvidenceExemptions: {
+        type: "array",
+        minItems: 1,
+        description: "Optional explicit Architect authorization allowing the current task attempt to submit specific criterion/evidence pairs despite post-evidence workspace edits (still marked stale for independent review and Architect override).",
+        items: {
+          type: "object",
+          properties: {
+            criterionId: { type: "string", minLength: 1 },
+            evidenceId: { type: "string", minLength: 1 },
+            rationale: { type: "string", minLength: 1 },
+          },
+          required: ["criterionId", "evidenceId", "rationale"],
+          additionalProperties: false,
+        },
+      },
     }, ["requestId", "expectedVersion", "answer"]),
     validate: (input) => validateObject(input, (value) => {
       if (!nonEmpty(value.requestId) || !positiveInteger(value.expectedVersion) || !nonEmpty(value.answer)) return null;
+      if (value.staleEvidenceExemptions !== undefined) {
+        if (!Array.isArray(value.staleEvidenceExemptions) || value.staleEvidenceExemptions.length === 0) return null;
+        for (const item of value.staleEvidenceExemptions) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+          const rec = item as Record<string, unknown>;
+          if (!nonEmpty(rec.criterionId) || !nonEmpty(rec.evidenceId) || !nonEmpty(rec.rationale)) return null;
+        }
+      }
       return value as unknown as AnswerGuidanceInput;
-    }, "requestId, expectedVersion, and answer are required"),
+    }, "requestId, expectedVersion, and answer are required (and any staleEvidenceExemptions must have criterionId, evidenceId, and rationale)"),
     execute: async (input, context) => {
       const denied = architectOnly(context);
       if (denied) return denied;
@@ -2882,11 +2910,12 @@ function answerGuidanceTool(
         type: "guidance.answered",
         occurredAt: clock(),
         actor: { role: "architect", id: context.actor.id },
-        idempotencyKey: `guidance-answer:${input.requestId}:${input.expectedVersion}:${shortHash(input.answer)}`,
+        idempotencyKey: `guidance-answer:${input.requestId}:${input.expectedVersion}:${shortHash(JSON.stringify({ answer: input.answer, staleEvidenceExemptions: input.staleEvidenceExemptions ?? null }))}`,
         payload: {
           requestId: input.requestId,
           expectedVersion: input.expectedVersion,
           answer: input.answer,
+          ...(input.staleEvidenceExemptions ? { staleEvidenceExemptions: input.staleEvidenceExemptions } : {}),
         },
       }, {
         type: "architect_action",
