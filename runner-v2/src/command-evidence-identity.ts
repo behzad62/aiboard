@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { copyFile, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, utimes } from "node:fs/promises";
-import { join, relative, isAbsolute, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { GitRunner } from "./git-repository.js";
 import { PLAYWRIGHT_CLI_OWNER_VARIABLES } from "./playwright-cli.js";
+import { RUNNER_PROCESS_MARK_NAME } from "./child-environment.js";
 
 export type WorkingTreeIdentity =
   | { readonly status: "known"; readonly treeId: string }
@@ -14,7 +15,12 @@ export interface ChildEnvironmentIdentity {
   readonly environmentDigest?: string;
   readonly preparedEnvironmentDigest?: string;
   readonly lockfileDigest?: string;
-  readonly runtime?: { readonly executableDigest: string; readonly version: string; readonly kind: "node"; readonly versionSource: "runner_node_same_executable" };
+  readonly runtime?: {
+    readonly executableDigest: string;
+    readonly version: string;
+    readonly kind: "node";
+    readonly versionSource: "runner_node_same_executable" | "runner_node_colocated_npm";
+  };
   readonly provider?: { readonly providerId: string; readonly implementationDigest: string; readonly immutableImageId?: string };
   readonly unavailable: readonly string[];
 }
@@ -129,14 +135,17 @@ export async function fingerprintChildEnvironment(input: {
   // VF7b: the Runner's per-owner browsing names (session, state folders) differ between agent sessions and say
   // nothing about the command's result, so they stay out of the digest and evidence still matches across owners.
   // Exact names only (case-insensitive only where the platform's names are); the run's browser stays in.
-  const ownerScoped = new Set<string>(PLAYWRIGHT_CLI_OWNER_VARIABLES);
+  const ownerScoped = new Set<string>([
+    ...PLAYWRIGHT_CLI_OWNER_VARIABLES,
+    RUNNER_PROCESS_MARK_NAME,
+  ]);
   const ownerScopedName = (name: string) => ownerScoped.has(process.platform === "win32" ? name.toUpperCase() : name);
   const pairs = Object.entries(input.environment).filter(([name]) => !ownerScopedName(name)).map(([name, value]) => [process.platform === "win32" ? name.toUpperCase() : name, value]).sort(([a], [b]) => a!.localeCompare(b!));
   const environmentDigest = createHash("sha256").update(JSON.stringify(pairs)).digest("hex");
   let runtime: ChildEnvironmentIdentity["runtime"];
   try {
-    if (input.provider || !isAbsolute(input.executable) || await realpath(input.executable) !== await realpath(process.execPath)) throw new Error("unknown runtime");
-    runtime = Object.freeze({ kind: "node", version: process.version, versionSource: "runner_node_same_executable", executableDigest: createHash("sha256").update(await readFile(input.executable)).digest("hex") });
+    if (input.provider) throw new Error("provider runtime");
+    runtime = await resolveRunnerColocatedNodeRuntime(input.executable, input.environment);
   } catch { unavailable.push("runtime"); }
   const lockfiles: Array<[string, string | null]> = [];
   for (const name of ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "Gemfile.lock", "packages.lock.json", "gradle.lockfile"]) {
@@ -148,6 +157,76 @@ export async function fingerprintChildEnvironment(input: {
   const metadata = { ...(input.provider ? {preparedEnvironmentDigest: environmentDigest} : {environmentDigest}), lockfileDigest, ...(runtime ? { runtime } : {}), ...(input.provider ? { provider: Object.freeze({...input.provider}) } : {}) };
   return Object.freeze({ version: 1, status: unavailable.length ? "unknown" : "known", ...metadata,
     ...(unavailable.length ? {} : { fingerprint: createHash("sha256").update(JSON.stringify(metadata)).digest("hex") }), unavailable: Object.freeze([...new Set(unavailable)]) });
+}
+
+const COLOCATED_NODE_BARE_NAMES = new Set(["node", "node.exe"]);
+const COLOCATED_NPM_BARE_NAMES = new Set(["npm", "npm.cmd", "npx", "npx.cmd"]);
+
+async function resolveExecutableOnPath(
+  executable: string,
+  environment: Readonly<Record<string, string>>,
+): Promise<string | undefined> {
+  if (isAbsolute(executable)) return executable;
+  if (executable.includes("/") || executable.includes("\\")) return undefined;
+  const pathKey = Object.keys(environment).find((k) =>
+    process.platform === "win32" ? k.toUpperCase() === "PATH" : k === "PATH",
+  );
+  const pathValue = pathKey ? environment[pathKey] : undefined;
+  if (!pathValue) return undefined;
+  const exts =
+    process.platform === "win32" && !/\.[a-z0-9]+$/i.test(executable)
+      ? [".exe", ".cmd", ".bat", ""]
+      : [""];
+  for (const dir of pathValue.split(delimiter)) {
+    const trimmed = dir.trim().replace(/^"|"$/g, "");
+    if (!trimmed) continue;
+    for (const ext of exts) {
+      const candidate = join(trimmed, `${executable}${ext}`);
+      try {
+        const st = await lstat(candidate);
+        if (st.isFile() || st.isSymbolicLink()) return candidate;
+      } catch { /* continue scanning PATH */ }
+    }
+  }
+  return undefined;
+}
+
+async function resolveRunnerColocatedNodeRuntime(
+  executable: string,
+  environment: Readonly<Record<string, string>>,
+): Promise<NonNullable<ChildEnvironmentIdentity["runtime"]>> {
+  const samePath = (a: string, b: string) =>
+    process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const realRunnerNode = await realpath(process.execPath);
+  const lowerBase = executable.replace(/^.*[\\/]/, "").toLowerCase();
+  const isNodeCandidate = isAbsolute(executable) || COLOCATED_NODE_BARE_NAMES.has(lowerBase);
+  const isNpmCandidate = COLOCATED_NPM_BARE_NAMES.has(lowerBase);
+  if (!isNodeCandidate && !isNpmCandidate) throw new Error("unknown runtime");
+
+  const resolvedPath = await resolveExecutableOnPath(executable, environment);
+  if (!resolvedPath) throw new Error("executable not found on child PATH");
+  const realResolved = await realpath(resolvedPath);
+  if (samePath(realResolved, realRunnerNode)) {
+    return Object.freeze({
+      kind: "node",
+      version: process.version,
+      versionSource: "runner_node_same_executable",
+      executableDigest: createHash("sha256").update(await readFile(realRunnerNode)).digest("hex"),
+    });
+  }
+  if (isNpmCandidate && samePath(dirname(realResolved), dirname(realRunnerNode))) {
+    const hash = createHash("sha256");
+    hash.update(await readFile(realRunnerNode));
+    hash.update("\0npm-shim\0");
+    hash.update(await readFile(realResolved));
+    return Object.freeze({
+      kind: "node",
+      version: process.version,
+      versionSource: "runner_node_colocated_npm",
+      executableDigest: hash.digest("hex"),
+    });
+  }
+  throw new Error("runtime is not colocated with runner node");
 }
 
 const CAPTURES = new WeakMap<GitRunner, (cwd: string) => Promise<WorkingTreeIdentity>>();

@@ -10,7 +10,10 @@ export interface CommandExecutionSnapshot { readonly key: string; readonly proce
 /** Literal launch context. No path/argv/environment normalization to manufacture hits. */
 export function commandReuseKey(request: Pick<OneShotCommandRequest, "executable" | "arguments" | "workingDirectory" | "timeoutMs" | "lifecycleRequirements">, tree: WorkingTreeIdentity, environment: ChildEnvironmentIdentity, executionContext?: {requiredLifecycleScope: string; implementationDigest: string; configDigest: string}): string | undefined {
   if (!executionContext || !/^[a-f0-9]{64}$/.test(executionContext.implementationDigest) || !/^[a-f0-9]{64}$/.test(executionContext.configDigest)) return undefined;
-  if (tree.status !== "known" || !tree.treeId || environment.status !== "known" || !environment.fingerprint || !environment.runtime || !environment.runtime.version || environment.runtime.kind !== "node" || environment.runtime.versionSource !== "runner_node_same_executable" || !/^[a-f0-9]{64}$/.test(environment.runtime.executableDigest) || !environment.environmentDigest || !environment.lockfileDigest || environment.provider || environment.unavailable.length !== 0) return undefined;
+  const validVersionSource =
+    environment.runtime?.versionSource === "runner_node_same_executable" ||
+    environment.runtime?.versionSource === "runner_node_colocated_npm";
+  if (tree.status !== "known" || !tree.treeId || environment.status !== "known" || !environment.fingerprint || !environment.runtime || !environment.runtime.version || environment.runtime.kind !== "node" || !validVersionSource || !/^[a-f0-9]{64}$/.test(environment.runtime.executableDigest) || !environment.environmentDigest || !environment.lockfileDigest || environment.provider || environment.unavailable.length !== 0) return undefined;
   return createHash("sha256").update(JSON.stringify([tree.treeId, request.executable, [...request.arguments], request.workingDirectory, request.timeoutMs, request.lifecycleRequirements ?? null, environment.fingerprint, environment.environmentDigest, environment.lockfileDigest, environment.runtime, executionContext])).digest("hex");
 }
 
