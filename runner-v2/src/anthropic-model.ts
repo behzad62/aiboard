@@ -11,6 +11,7 @@ import type {
 import {
   createToolNameCodec,
   fetchProviderJson,
+  isMalformedToolArguments,
   joinEndpoint,
   providerReportedTokenCount,
   serializedInputUsage,
@@ -77,11 +78,11 @@ export class AnthropicModel implements AgentModel {
   async complete(request: AgentModelRequest): Promise<ModelTurn> {
     const toolNames = createToolNameCodec(request.tools);
     const maxTokens = this.options.maxTokens ?? anthropicDefaultMaxTokens(this.options.modelId, Boolean(request.onTextDelta));
-    const system = request.messages
+    const systemParts = request.messages
       .filter((message) => message.role === "system")
       .map(messageText)
-      .filter(Boolean)
-      .join("\n\n");
+      .filter(Boolean);
+    const system = toAnthropicSystem(systemParts);
     const natives = this.nativeToolsFor(request);
     const replaced = new Set(natives.flatMap((tool) => tool.replaces));
     const tools = [...natives.map((tool) => ({ ...tool.wire })),
@@ -96,6 +97,17 @@ export class AnthropicModel implements AgentModel {
         if (tool) nativeCalls.set(block.callId, { tool, input: block.nativeCall.input });
       }
     }
+    const nonSystemMessages = request.messages.filter((message) => message.role !== "system");
+    const mappedMessages = withStablePrefixCacheBreakpoint(
+      nonSystemMessages,
+      withVisualMedia(
+        nonSystemMessages.map((message) =>
+          toAnthropicMessage(message, toolNames, request.toolVisuals, nativeCalls)
+        ),
+        request.attachments,
+        "anthropic",
+      ),
+    );
     const body = JSON.stringify({
       model: this.options.modelId,
       max_tokens: maxTokens,
@@ -106,9 +118,7 @@ export class AnthropicModel implements AgentModel {
       ),
       cache_control: { type: "ephemeral" },
       ...(system ? { system } : {}),
-      messages: withVisualMedia(request.messages
-        .filter((message) => message.role !== "system")
-        .map((message) => toAnthropicMessage(message, toolNames, request.toolVisuals, nativeCalls)), request.attachments, "anthropic"),
+      messages: mappedMessages,
       ...(tools.length > 0 ? { tools } : {}),
       ...(request.onTextDelta ? { stream: true } : {}),
     });
@@ -130,7 +140,12 @@ export class AnthropicModel implements AgentModel {
     for (const [index, block] of (response.content ?? []).entries()) {
       if (block.type === "text" && block.text) {
         blocks.push({ type: "text", text: block.text });
-      } else if (block.type === "tool_use" && block.name && natives.some((tool) => tool.name === block.name)) {
+      } else if (
+        block.type === "tool_use" &&
+        block.name &&
+        !isMalformedToolArguments(block.input) &&
+        natives.some((tool) => tool.name === block.name)
+      ) {
         blocks.push(natives.find((tool) => tool.name === block.name)!.call(block.id ?? `tool_${index + 1}`, block.input));
       } else if (block.type === "tool_use" && block.name) {
         blocks.push({
@@ -177,13 +192,15 @@ export class AnthropicModel implements AgentModel {
 
 /**
  * The default per-response output cap. A fixed 16,384 cut off whole-plan tool calls (21-34k output
- * tokens, more with thinking sharing the cap) mid-call, and every retry hit the same wall. Streaming
- * requests get 64k on Claude 4.x/5 models (Opus 4.0/4.1 allow 32k); non-streamed ones keep ~16k so
- * the request stays under HTTP timeouts.
+ * tokens, more with thinking sharing the cap) mid-call, and 64k still truncated Opus 5.5 xhigh
+ * adaptive thinking before the first `{` of `draft_planning_plan`. Streaming requests get 128k on
+ * Opus 4.6+/5.x (and Fable/Mythos 5), 64k on other Claude 4.x/5 models, and 32k on Opus 4.0/4.1;
+ * non-streamed ones keep ~16k so the request stays under HTTP timeouts.
  */
 export function anthropicDefaultMaxTokens(modelId: string, streaming: boolean): number {
   if (!streaming) return 16_384;
   if (/^claude-opus-4(-[01])?(-\d{8})?$/.test(modelId)) return 32_000;
+  if (/^claude-(opus-(4-[6-9]|5)|fable-5|mythos-5)/.test(modelId)) return 128_000;
   return /^claude-(fable|mythos|opus|sonnet|haiku)-[45]/.test(modelId) ? 64_000 : 16_384;
 }
 
@@ -283,4 +300,106 @@ function toAnthropicTool(
     description: tool.description,
     input_schema: tool.inputSchema,
   };
+}
+
+/**
+ * Minimum byte length for a single system message to receive an explicit Anthropic `cache_control`
+ * breakpoint. Short one-shot prompts (< 1 KB, well below Anthropic's 1,024-token cache minimum)
+ * remain plain strings, while multi-part system prompts (e.g. `architect-system` +
+ * `architect-instructions`) and substantial prompts (>= 1 KB) receive an ephemeral breakpoint so
+ * the immutable `tools` + `system` prefix stays cached even when message[0] rotates across phase
+ * compaction or wakeups.
+ */
+export const ANTHROPIC_SYSTEM_CACHE_MIN_BYTES = 1_024;
+
+function toAnthropicSystem(
+  systemParts: readonly string[],
+): string | Array<{ type: "text"; text: string; cache_control: { type: "ephemeral" } }> | undefined {
+  if (systemParts.length === 0) return undefined;
+  const text = systemParts.join("\n\n");
+  if (systemParts.length > 1 || Buffer.byteLength(text) >= ANTHROPIC_SYSTEM_CACHE_MIN_BYTES) {
+    return [{ type: "text", text, cache_control: { type: "ephemeral" } }];
+  }
+  return text;
+}
+
+// Keep aligned with `SUPERSEDED_RUNNER_SNAPSHOT_PREFIXES` in `agent-loop.ts` so cache breakpoints
+// are placed only before snapshots that `omitSupersededRunnerSnapshots` actually drops.
+const EPHEMERAL_RUNNER_SNAPSHOT_PREFIXES = [
+  "context:",
+  "action-resume:",
+  "evidence-failure-reminder:",
+  "turn-budget-reminder:",
+] as const;
+
+function isEphemeralRunnerSnapshot(message: AgentMessage): boolean {
+  return EPHEMERAL_RUNNER_SNAPSHOT_PREFIXES.some((prefix) => message.id.startsWith(prefix));
+}
+
+function markCacheBreakpoint(
+  mappedMessages: Record<string, unknown>[],
+  targetIndex: number,
+): Record<string, unknown>[] {
+  const target = mappedMessages[targetIndex];
+  if (!target) return mappedMessages;
+  const content = target.content;
+  if (typeof content === "string") {
+    if (content.length === 0) return mappedMessages;
+    const next = [...mappedMessages];
+    next[targetIndex] = {
+      ...target,
+      content: [{ type: "text", text: content, cache_control: { type: "ephemeral" } }],
+    };
+    return next;
+  }
+  if (Array.isArray(content) && content.length > 0) {
+    const lastBlock = content[content.length - 1];
+    if (lastBlock && typeof lastBlock === "object") {
+      if ("cache_control" in lastBlock) return mappedMessages;
+      const nextContent = [...content];
+      nextContent[content.length - 1] = {
+        ...(lastBlock as Record<string, unknown>),
+        cache_control: { type: "ephemeral" },
+      };
+      const next = [...mappedMessages];
+      next[targetIndex] = { ...target, content: nextContent };
+      return next;
+    }
+  }
+  return mappedMessages;
+}
+
+/**
+ * Place ephemeral cache breakpoints on the last stable conversation message immediately before
+ * removable runner snapshots (`context:`, `action-resume:`, etc.):
+ * 1. Right before the earliest remaining snapshot (even when mid-conversation after later turns),
+ *    so when the next Architect/worker wakeup supersedes and drops that snapshot, the entire
+ *    stable prefix before it still hits Anthropic's prompt cache.
+ * 2. Right before any trailing snapshot block (if distinct), so consecutive wakeups sharing the
+ *    same earlier context still hit cache.
+ */
+function withStablePrefixCacheBreakpoint(
+  rawMessages: readonly AgentMessage[],
+  mappedMessages: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  if (rawMessages.length !== mappedMessages.length || mappedMessages.length < 2) {
+    return mappedMessages;
+  }
+  const indices = new Set<number>();
+  const firstSnapshotIndex = rawMessages.findIndex((message) => isEphemeralRunnerSnapshot(message));
+  if (firstSnapshotIndex > 0) {
+    indices.add(firstSnapshotIndex - 1);
+  }
+  let trailingSnapshotStart = rawMessages.length;
+  while (trailingSnapshotStart > 0 && isEphemeralRunnerSnapshot(rawMessages[trailingSnapshotStart - 1]!)) {
+    trailingSnapshotStart -= 1;
+  }
+  if (trailingSnapshotStart < rawMessages.length && trailingSnapshotStart > 0) {
+    indices.add(trailingSnapshotStart - 1);
+  }
+  let next = mappedMessages;
+  for (const targetIndex of indices) {
+    next = markCacheBreakpoint(next, targetIndex);
+  }
+  return next;
 }

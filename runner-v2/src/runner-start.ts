@@ -76,7 +76,8 @@ import {
 } from "./runner-resource-cleanup.js";
 import { SqliteBuildSpecStore } from "./sqlite-build-spec-store.js";
 import { SqliteEventStore } from "./sqlite-event-store.js";
-import { assertExternalState, canonicalFuturePath, projectIdentity, remoteDeviceDirectory, tryAcquireLock, type StateLocationOptions } from "./launcher-instance.js";
+import { assertExternalState, canonicalFuturePath, prepareUserDirectory, projectIdentity, remoteDeviceDirectory, tryAcquireLock, workspaceStorageDirectory, type StateLocationOptions } from "./launcher-instance.js";
+import { WorkspaceStorageStore } from "./workspace-storage-store.js";
 import { receiveLauncherHandshake, startLauncherControl, type LauncherHandshake } from "./launcher-ipc.js";
 import { LocalMcpSessions } from "./local-stdio-mcp.js";
 import { LocalPairing } from "./local-pairing.js";
@@ -463,6 +464,17 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
       onRecoverySpecError: (runId, error) => {
         recordRuntimeRecoveryFailure(supervisor, runId, error);
       },
+      onOwnerRecoveryQuarantined: (runId, reason) => {
+        try {
+          const run = supervisor.getRun(runId);
+          if (run.state === "running") {
+            supervisor.pause(runId, `owner-recovery-quarantine:${run.lastSequence}`, "process_cleanup_unverified");
+          }
+        } catch (error) {
+          writeRunnerWarning(runId, error, "runner_error");
+        }
+        writeRunnerWarning(runId, new Error(reason), "owner_recovery_required");
+      },
       validateCrewSpec: (spec) => {
         selectRuntimeCandidates(providerConfigs.load(), spec);
       },
@@ -495,10 +507,12 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
         );
       },
     }, {
-      // VF7b: Playwright CLI state folders a crashed Runner left; after build recovery stopped every owned process.
+      // VF7b: Playwright CLI state folders a crashed Runner left; only after every build's owned processes are proven stopped.
       resource: "playwrightCliState",
       covers: ["tempRoots"],
-      reconcile: () => { playwrightCli?.reconcileStartup(); },
+      reconcile: () => {
+        if (!builds.hasUnverifiedRecovery()) playwrightCli?.reconcileStartup();
+      },
     }]);
     const toolBench = new ToolBenchSessions({ projectRoot: options.projectPath, stateDirectory: options.stateDirectory, providerConfigs, executionHost, capabilitiesConfig, localAgentsUnavailableNestedState: remoteOnly });
     await toolBench.recover();
@@ -519,7 +533,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
         ...remoteParts,
         settings: { deviceDirectory: options.remoteDeviceDirectory!, ...(options.remoteRelayUrl ? { relayUrl: options.remoteRelayUrl } : {}),
           relayRootKeys: options.remoteRelayRootKeys, policyPatch: options.remotePolicyPatch },
-        protectedLocations, buildRecoveryUnverified, signal: pairingAbort.signal,
+        protectedLocations, buildRecoveryUnverified: buildRecoveryUnverified || builds.hasUnverifiedRecovery(), signal: pairingAbort.signal,
         deliver: (message) => {
           if (!launcher || !process.connected) return false;
           process.send?.(message);
@@ -559,7 +573,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
           ...remoteParts,
           settings: { deviceDirectory: remoteDevice, ...(parsed.remoteRelayUrl ? { relayUrl: parsed.remoteRelayUrl } : {}),
             relayRootKeys: parsed.remoteRelayRootKeys, policyPatch: {} },
-          protectedLocations: remoteProtected, buildRecoveryUnverified: false, signal,
+          protectedLocations: remoteProtected, buildRecoveryUnverified: builds.hasUnverifiedRecovery(), signal,
           deliver: (message) => { emit(message); return true; },
         });
       },
@@ -576,8 +590,25 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
     const modelProxy = homeReader && seams.controlListener !== "none"
       ? new ModelProxy({ home: homeReader, allowedOrigins: options.allowOrigins })
       : undefined;
+    let workspaceStorage: WorkspaceStorageStore | undefined;
+    try {
+      const candidate = workspaceStorageDirectory(location);
+      const prepared = await prepareUserDirectory(options.projectPath, candidate, undefined, { allowNestedRunnerState: false });
+      workspaceStorage = new WorkspaceStorageStore(prepared);
+    } catch {
+      if (!remoteOnly && !(await isInsideProject(options.projectPath, options.stateDirectory))) {
+        try {
+          const fallback = await canonicalFuturePath(join(options.stateDirectory, "workspace-store"));
+          assertExternalState(options.projectPath, fallback, { allowNestedRunnerState: false });
+          workspaceStorage = new WorkspaceStorageStore(fallback);
+        } catch {
+          workspaceStorage = undefined;
+        }
+      }
+    }
     const server = new ControlServer({
       ...(homeLocation ? { home: homeLocation } : {}),
+      ...(workspaceStorage ? { workspaceStorage } : {}),
       // VF7b: the Settings > Tools button runs `aiboard browser install` as a Runner-internal command.
       browserInstall: new BrowserInstallService({
         processKernel: executionHost.internalProcesses,
@@ -642,6 +673,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
     const address = seams.controlListener === "none" ? undefined : await server.start(options.port);
     if (address) oauthRedirect.uri = `${address.url}${OAUTH_CALLBACK_PATH}`;
 
+    const quarantinedBuilds = await builds.listQuarantinedRuns();
     const readiness = {
       protocolVersion: PROTOCOL_VERSION,
       url: address?.url ?? "",
@@ -654,6 +686,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
       gitVersion: git.available ? git.version : `${git.version ?? "not found"} (Build and ToolBench are off)`,
       ...(git.available ? {} : { gitUnavailable: git.code, gitReason: git.reason }),
       ...(buildPathProblem ? { buildPathProblem } : {}),
+      ...(quarantinedBuilds.length > 0 ? { quarantinedBuilds } : {}),
       mcp: mcpStatus.status(),
       allowOrigins: options.allowOrigins,
     };
@@ -716,7 +749,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
         },
         registerLocalMcp: (depth) => {
           if (!localMcp) throw new Error("Local MCP is unavailable.");
-          if (buildRecoveryUnverified) throw new Error("Build ownership recovery remains unverified.");
+          if (buildRecoveryUnverified || builds.hasUnverifiedRecovery()) throw new Error("Build ownership recovery remains unverified.");
           return localMcp.mint(depth);
         },
         // Resolved per request, so approvals work for a Remote enabled in place; without Remote they stay refused.
@@ -728,9 +761,20 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
           events: (cursor) => remote.events(cursor),
           disable: () => remote.disable(),
         },
+        ownerRecovery: {
+          list: () => builds.listQuarantinedRuns(),
+          inspect: (runId) => builds.inspectOwnerRecovery(runId),
+          acknowledge: (runId, input) => server.acknowledgeOwnerRecovery(runId, input),
+        },
         shutdown: requestLauncherShutdown,
       });
-      if (process.connected) process.send?.({ type: "aiboard-launcher-ready", instance: launcherControl.instance, ...(git.available ? {} : { git: git.code, gitReason: git.reason }), ...(buildPathProblem ? { buildPathProblem } : {}) });
+      if (process.connected) process.send?.({
+        type: "aiboard-launcher-ready",
+        instance: launcherControl.instance,
+        ...(git.available ? {} : { git: git.code, gitReason: git.reason }),
+        ...(buildPathProblem ? { buildPathProblem } : {}),
+        ...(quarantinedBuilds.length > 0 ? { quarantinedBuilds } : {}),
+      });
       if (launcherStopRequested || !process.connected) requestLauncherShutdown();
     } else if (address) {
       process.stdout.write(`${JSON.stringify(readiness)}\n`);
@@ -757,11 +801,22 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
     try { await launcherControl?.close(); } catch (closeError) { cleanupError = closeError; }
     try { await closeRunnerResources(resources); }
     catch (closeError) { cleanupError = cleanupError ? new AggregateError([cleanupError, closeError], "Runner cleanup failed.") : closeError; }
-    writeStartupError(
-      cleanupError
-        ? startupFailureWithCleanup(error, cleanupError)
-        : error,
-    );
+    const reportedError = cleanupError
+      ? startupFailureWithCleanup(error, cleanupError)
+      : error;
+    const startupPayload = formatStartupError(reportedError);
+    writeStartupError(reportedError);
+    if (launcher && process.connected) {
+      // Notify the launcher over IPC even when cleanupError keeps the child's
+      // lifetime lock held; otherwise `aiboard` waits on child exit forever
+      // while buffering stderr and prints nothing.
+      process.send?.({
+        type: "aiboard-launcher-startup-error",
+        error: startupPayload.error,
+        ...(startupPayload.causes ? { causes: startupPayload.causes } : {}),
+        cleanupBlocked: Boolean(cleanupError),
+      });
+    }
     process.exitCode = 1;
     if (!cleanupError) {
       releaseLauncherLifetime?.();
@@ -1326,9 +1381,42 @@ async function assertDirectory(path: string, label: string): Promise<void> {
   }
 }
 
-function writeStartupError(error: unknown): void {
+/** Flatten nested AggregateError/cause messages so startup failures keep actionable hints like `--set-aside-run`. */
+export function formatStartupError(error: unknown): {
+  readonly error: string;
+  readonly causes?: readonly string[];
+} {
   const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${JSON.stringify({ error: message })}\n`);
+  const seen = new Set<unknown>();
+  const uniqueCauses = new Set<string>();
+  const visit = (current: unknown, depth: number): void => {
+    if (current === undefined || current === null || depth > 8 || uniqueCauses.size >= 12) return;
+    if (typeof current === "object") {
+      if (seen.has(current)) return;
+      seen.add(current);
+    }
+    if (depth > 0) {
+      const text = current instanceof Error ? current.message : String(current);
+      const trimmed = text.trim();
+      if (trimmed && trimmed !== message) uniqueCauses.add(trimmed);
+    }
+    if (current instanceof AggregateError && Array.isArray(current.errors)) {
+      for (const nested of current.errors) {
+        visit(nested, depth + 1);
+        if (uniqueCauses.size >= 12) return;
+      }
+    }
+    if (current instanceof Error && current.cause !== undefined) {
+      visit(current.cause, depth + 1);
+    }
+  };
+  visit(error, 0);
+  const causes = [...uniqueCauses];
+  return causes.length > 0 ? { error: message, causes } : { error: message };
+}
+
+function writeStartupError(error: unknown): void {
+  process.stderr.write(`${JSON.stringify(formatStartupError(error))}\n`);
 }
 
 function writeRunnerWarning(runId: string, error: unknown, warning = "runner_cleanup"): void {

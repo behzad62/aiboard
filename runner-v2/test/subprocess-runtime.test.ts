@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -29,6 +29,12 @@ import {
   type ProcessOutputFactory,
   type SubprocessRuntimeClock,
 } from "../src/subprocess-runtime.js";
+import {
+  assertWindowsBatchArgumentsSafeForLaunch,
+  WindowsBatchUnsafeArgumentError,
+  WindowsJobObjectProcessBackend,
+  WindowsProcessBackend,
+} from "../src/windows-process-backend.js";
 
 const capabilities = {
   tree_termination: "enforced",
@@ -3571,4 +3577,88 @@ test("a malformed launch result keeps its parse failure in the durable reason (d
   const record = f.store.readByInvocation("invoke-1")!;
   assert.equal(record.state, "launch_not_proven");
   assert.match(record.history.at(-1)?.reason ?? "", /^Malformed launch result\. \[launch\] \w+.*\{backend=fake\}/);
+});
+
+test("Windows .cmd/.bat metacharacter arguments are rejected before creating a Job record or cleanup_blocked state", async () => {
+  let launchOwnedCalls = 0;
+  const fakeService = {
+    probeActiveJobCreateClose: async () => true,
+    launchOwned: async () => {
+      launchOwnedCalls += 1;
+      throw new Error("must not be called for unsafe .cmd arguments");
+    },
+  } as unknown as ConstructorParameters<typeof WindowsJobObjectProcessBackend>[0];
+  const backend = new WindowsJobObjectProcessBackend(fakeService, "verified", "verified");
+  const request: ProcessLaunchRequest = {
+    intent: {
+      ...intent("invoke-batch-unsafe", "npx.cmd"),
+      executable: "npx.cmd",
+      arguments: ["tsx", "--test", "--test-name-pattern=^(bash|Anthropic)"],
+    },
+    grant: {} as ProcessLaunchRequest["grant"],
+    environment: { PATH: "" },
+    outputOwnerId: "output-batch-unsafe",
+    fence: { ownerId: "owner-1", fencingToken: 1 },
+  };
+  await assert.rejects(
+    backend.launch(request),
+    (error: unknown) => error instanceof WindowsBatchUnsafeArgumentError && error.code === "windows_batch_unsafe_argument",
+  );
+  assert.equal(launchOwnedCalls, 0, "unsafe .cmd arguments must fail before launchOwned creates any Job record");
+
+  const f = fixture();
+  f.backend.launchError = new WindowsBatchUnsafeArgumentError();
+  const thrown = await f.runtime
+    .invoke({ intent: intent(), grantId: "grant-invoke-1", ambientEnvironment: {} })
+    .then(() => undefined, (error: unknown) => error);
+  assert.ok(thrown instanceof SubprocessRuntimeError, String(thrown));
+  assert.equal(thrown.code, "launch_not_proven");
+  assert.match(thrown.message, /Unsafe \.cmd\/\.bat argument rejected before launch/);
+  const record = f.store.readByInvocation("invoke-1")!;
+  assert.equal(record.state, "launch_not_proven");
+  assert.equal(record.cleanup.state, "not_required");
+  assert.equal(record.backendBinding, undefined);
+  assertSubprocessCleanupSettled(f.store);
+
+  // Portable WindowsProcessBackend, uppercase .CMD/.BAT, extensionless PATH-resolved .cmd, and .exe pass-through.
+  const dir = await mkdtemp(join(tmpdir(), "aiboard-batch-resolve-"));
+  try {
+    await writeFile(join(dir, "shim.CMD"), "@echo off\r\n");
+    const portable = new WindowsProcessBackend({
+      stateDirectory: join(dir, "state"),
+      semanticFacts: { windowsBatchArgv: "verified", jobContainment: "unavailable", exactTreeBirth: "unavailable", portableDuplex: "unavailable" },
+    });
+    await assert.rejects(
+      portable.launch({
+        ...request,
+        intent: { ...request.intent, executable: "shim", workingDirectory: dir, arguments: ["a|b"] },
+        environment: { PATH: dir, PATHEXT: ".EXE;.CMD;.BAT" },
+      }),
+      (error: unknown) => error instanceof WindowsBatchUnsafeArgumentError,
+    );
+    assert.throws(
+      () => assertWindowsBatchArgumentsSafeForLaunch({ executable: "TOOL.BAT", arguments: ["x^y"], workingDirectory: dir }, {}),
+      WindowsBatchUnsafeArgumentError,
+    );
+    assert.doesNotThrow(
+      () => assertWindowsBatchArgumentsSafeForLaunch({ executable: "node.exe", arguments: ["^(bash|Anthropic)"], workingDirectory: dir }, {}),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // Proxy, getter, and prototype-inherited errors must NOT surface custom pre-launch messages.
+  for (const untrusted of [
+    new Proxy({ code: "windows_batch_unsafe_argument", message: "spoofed" }, {}),
+    Object.defineProperty(new Error("base"), "code", { get: () => "windows_batch_unsafe_argument", enumerable: true }),
+    Object.create({ code: "windows_batch_unsafe_argument", message: "inherited" }),
+  ]) {
+    const f2 = fixture();
+    f2.backend.launchError = untrusted;
+    const err = await f2.runtime
+      .invoke({ intent: intent(), grantId: "grant-invoke-1", ambientEnvironment: {} })
+      .then(() => undefined, (caught: unknown) => caught);
+    assert.ok(err instanceof SubprocessRuntimeError);
+    assert.equal(err.message, "Process launch was not proven.");
+  }
 });

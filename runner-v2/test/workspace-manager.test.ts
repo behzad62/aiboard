@@ -7,11 +7,12 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
 
 import { captureGitBaseline } from "./support/git-fixture.js";
@@ -827,5 +828,678 @@ test("CW5 projectFolderState reads past Git's 4 MiB default and takes no optiona
     await assert.rejects(limited("status", new GitCommandError("command_failed", "Git runtime did not finish.")).projectFolderState(), /did not finish/);
   } finally {
     cli.cleanup();
+  }
+});
+
+test("commitWorkspace matches captureWorkingTreeIdentity even when a worker staged CRLF files with core.autocrlf=true", async () => {
+  const { captureWorkingTreeIdentity } = await import("../src/command-evidence-identity.js");
+  const cli = await cliWorktree("autocrlf-index-parity");
+  try {
+    const newFile = join(cli.workspace.path, "crlf-helper.ts");
+    writeFileSync(newFile, "export const a = 1;\r\nexport const b = 2;\r\n");
+    // Simulate a worker shell git command (e.g. git checkout <rev> -- <path> or git add) running under
+    // Windows system core.autocrlf=true, which stores an LF blob in .git/index while keeping CRLF on disk.
+    await cli.cliGit("-c", "core.autocrlf=true", "add", "crlf-helper.ts");
+    const evidenceIdentity = await captureWorkingTreeIdentity(
+      cli.workspace.path,
+      join(cli.root, "evidence-index"),
+      policyGit,
+    );
+    assert.equal(evidenceIdentity.status, "known");
+
+    const committed = await cli.manager.commitWorkspace(cli.workspace, "Commit CRLF helper");
+    const committedTree = (await policyGit({ cwd: cli.workspace.path, args: ["rev-parse", `${committed.revision}^{tree}`] })).stdout.trim();
+    assert.equal(
+      committedTree,
+      evidenceIdentity.treeId,
+      "committed task tree must match captureWorkingTreeIdentity so fresh evidence is never marked stale",
+    );
+
+    // Also cover the case where a worker already committed a CRLF file via shell git under
+    // core.autocrlf=true (leaving `git status --porcelain` clean once outside the racy-git window,
+    // even though HEAD holds an LF blob while disk holds CRLF): commitWorkspace must still
+    // reconcile the tree to match captureWorkingTreeIdentity rather than early-returning HEAD.
+    const secondFile = join(cli.workspace.path, "crlf-shell-committed.ts");
+    writeFileSync(secondFile, "export const c = 3;\r\nexport const d = 4;\r\n");
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(secondFile, past, past);
+    await cli.cliGit("-c", "core.autocrlf=true", "add", "crlf-shell-committed.ts");
+    await cli.cliGit("-c", "core.autocrlf=true", "commit", "-m", "Shell commit under autocrlf=true");
+    assert.equal(await gitText(cli.workspace.path, ["status", "--porcelain=v1"]), "");
+    const secondEvidenceIdentity = await captureWorkingTreeIdentity(
+      cli.workspace.path,
+      join(cli.root, "evidence-index-2"),
+      policyGit,
+    );
+    assert.equal(secondEvidenceIdentity.status, "known");
+    const secondCommitted = await cli.manager.commitWorkspace(cli.workspace, "Reconcile shell-committed CRLF file");
+    const secondCommittedTree = (await policyGit({ cwd: cli.workspace.path, args: ["rev-parse", `${secondCommitted.revision}^{tree}`] })).stdout.trim();
+    assert.equal(
+      secondCommittedTree,
+      secondEvidenceIdentity.treeId,
+      "commitWorkspace must reconcile a clean-looking worktree whose HEAD blob came from core.autocrlf=true",
+    );
+  } finally {
+    cli.cleanup();
+  }
+});
+
+test("reclaimTaskWorkspaces removes accepted and superseded worktrees, preserves refs/ownership, and stays compatible with run-end cleanup", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-reclaim-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  const externalCache = join(root, "external-dep-cache");
+  mkdirSync(project);
+  mkdirSync(state);
+  mkdirSync(externalCache);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  writeFileSync(join(externalCache, "keep.txt"), "do not delete through link\n");
+  const commands: string[][] = [];
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_reclaim",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_reclaim",
+      baselineRevision: baseline.revision,
+      execute: async (options) => {
+        commands.push([...options.args]);
+        return await runGit(options);
+      },
+    });
+    // Accepted task with two attempts: real node_modules in attempt 1, symlink/junction node_modules in attempt 2.
+    const t1a1 = await manager.createTaskWorkspace("T-1", { workspaceId: "T-1:attempt:1" });
+    writeFileSync(join(t1a1.path, "t1.txt"), "v1\n");
+    const t1a1Commit = await manager.commitWorkspace(t1a1, "T-1 attempt 1");
+    mkdirSync(join(t1a1.path, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(t1a1.path, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+
+    const t1a2 = await manager.createTaskWorkspace("T-1", { workspaceId: "T-1:attempt:2" });
+    writeFileSync(join(t1a2.path, "t1.txt"), "v2\n");
+    const t1a2Commit = await manager.commitWorkspace(t1a2, "T-1 attempt 2");
+    symlinkSync(
+      externalCache,
+      join(t1a2.path, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    // Task with a superseded attempt 1 and active retained attempt 2.
+    const t2a1 = await manager.createTaskWorkspace("T-2", { workspaceId: "T-2:attempt:1" });
+    writeFileSync(join(t2a1.path, "t2.txt"), "old\n");
+    await manager.commitWorkspace(t2a1, "T-2 attempt 1");
+    const t2a2 = await manager.createTaskWorkspace("T-2", { workspaceId: "T-2:attempt:2" });
+    writeFileSync(join(t2a2.path, "t2.txt"), "current\n");
+
+    // Protected task (e.g. unproven stop or live claim) must never be reclaimed even if listed.
+    const t3a1 = await manager.createTaskWorkspace("T-3", { workspaceId: "T-3:attempt:1" });
+    writeFileSync(join(t3a1.path, "t3.txt"), "protected\n");
+
+    const result = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-1", "T-3"]),
+      retainPaths: new Set([t2a2.path]),
+      protectedTaskIds: new Set(["T-3"]),
+      supersededTaskIds: new Set(["T-2"]),
+    });
+
+    assert.deepEqual(result.skipped, []);
+    assert.deepEqual(
+      [...result.reclaimedPaths].sort(),
+      [t1a1.path, t1a2.path, t2a1.path].sort(),
+    );
+    assert.equal(existsSync(t1a1.path), false);
+    assert.equal(existsSync(t1a2.path), false);
+    assert.equal(existsSync(t2a1.path), false);
+    assert.equal(existsSync(t2a2.path), true);
+    assert.equal(existsSync(t3a1.path), true);
+    // External cache behind junction/symlink must be untouched.
+    assert.equal(readFileSync(join(externalCache, "keep.txt"), "utf8"), "do not delete through link\n");
+    // Branch refs and commits remain reachable until run-end cleanup.
+    assert.equal(await gitText(project, ["rev-parse", "--verify", t1a1.branch]), t1a1Commit.revision);
+    assert.equal(await gitText(project, ["rev-parse", "--verify", t1a2.branch]), t1a2Commit.revision);
+    assert.equal(await gitText(project, ["cat-file", "-t", t1a2Commit.revision]), "commit");
+
+    // T4 exclusive ownership persists after reclamation: another task cannot claim T-1:attempt:1.
+    await assert.rejects(
+      manager.createTaskWorkspace("T-OTHER", { workspaceId: "T-1:attempt:1" }),
+      /owned by task T-1/,
+    );
+
+    // Second call with the same state is a zero-git no-op.
+    const beforeSecond = commands.length;
+    const second = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-1", "T-3"]),
+      retainPaths: new Set([t2a2.path]),
+      protectedTaskIds: new Set(["T-3"]),
+      supersededTaskIds: new Set(["T-2"]),
+    });
+    assert.deepEqual(second, { reclaimedPaths: [], skipped: [] });
+    assert.equal(commands.length, beforeSecond);
+
+    // Run-end cleanup removes remaining worktrees, all preserved branch refs, and workspaceRoot.
+    await manager.cleanup();
+    assert.equal(existsSync(t2a2.path), false);
+    assert.equal(existsSync(t3a1.path), false);
+    assert.equal(existsSync(dirname(t2a2.path)), false);
+    assert.equal(
+      await gitText(project, ["for-each-ref", "--format=%(refname)", "refs/heads/aiboard/"]),
+      "",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reclaimTaskWorkspaces fails closed on detached HEAD while still reclaiming valid worktrees", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-reclaim-failclosed-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_reclaim_fc",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_reclaim_fc",
+      baselineRevision: baseline.revision,
+    });
+    const clean = await manager.createTaskWorkspace("T-CLEAN", { workspaceId: "T-CLEAN:attempt:1" });
+    const detached = await manager.createTaskWorkspace("T-DETACHED", { workspaceId: "T-DETACHED:attempt:1" });
+    await runGit({ cwd: detached.path, args: ["checkout", "--detach", "HEAD"] });
+
+    const result = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-CLEAN", "T-DETACHED"]),
+      retainPaths: new Set(),
+    });
+    assert.deepEqual(result.reclaimedPaths, [clean.path]);
+    assert.equal(result.skipped.length, 1);
+    assert.equal(result.skipped[0]!.path, detached.path);
+    assert.match(result.skipped[0]!.reason, /detached|unexpected/i);
+    assert.equal(existsSync(clean.path), false);
+    assert.equal(existsSync(detached.path), true);
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("planTaskWorkspaceReclamation protects active, claimed, unproven-stop, and unaccepted worktrees", async () => {
+  const { planTaskWorkspaceReclamation } = await import("../src/build-runtime.js");
+  const projection = {
+    runId: "run_plan",
+    status: "running",
+    planningPolicyVersion: 1,
+    tasks: {
+      "T-ACCEPTED": { id: "T-ACCEPTED", status: "integrated", attempt: 3, workspacePath: "/ws/t-accepted-3" },
+      "T-INTEGRATED-UNACCEPTED": { id: "T-INTEGRATED-UNACCEPTED", status: "integrated", attempt: 2, workspacePath: "/ws/t-int-2" },
+      "T-FAILED": { id: "T-FAILED", status: "failed", attempt: 2, workspacePath: "/ws/t-failed-2" },
+      "T-RUNNING": { id: "T-RUNNING", status: "running", attempt: 1, workspacePath: "/ws/t-running-1" },
+      "T-UNPROVEN": { id: "T-UNPROVEN", status: "integrated", attempt: 1, workspacePath: "/ws/t-unproven-1" },
+      "T-CLAIMED": { id: "T-CLAIMED", status: "cancelled", attempt: 1, workspacePath: "/ws/t-claimed-1" },
+      "T-CANCELLED": { id: "T-CANCELLED", status: "cancelled", attempt: 1, workspacePath: "/ws/t-cancelled-1" },
+      "T-FV": { id: "T-FV", kind: "final_verification", status: "integrated", attempt: 1, workspacePath: "/ws/t-fv-1" },
+    },
+    delivery: {
+      taskAcceptances: {
+        "T-ACCEPTED": { taskId: "T-ACCEPTED" },
+        "T-UNPROVEN": { taskId: "T-UNPROVEN" },
+      },
+    },
+    unprovenWorkerStops: {
+      "T-UNPROVEN": { taskId: "T-UNPROVEN", attempt: 1 },
+    },
+    planning: {
+      assignments: {
+        c1: {
+          status: "claimed",
+          claim: {
+            id: "c1",
+            packetId: "rev1::T-CLAIMED",
+            state: "claimed",
+            branchOrWorktree: "/ws/t-claimed-1",
+          },
+        },
+      },
+    },
+  } as unknown as import("../src/scheduler-store.js").SchedulerProjection;
+
+  const plan = planTaskWorkspaceReclamation(projection);
+  assert.deepEqual([...plan.reclaimableTaskIds].sort(), ["T-ACCEPTED", "T-CANCELLED"]);
+  assert.deepEqual(
+    [...(plan.protectedTaskIds ?? [])].sort(),
+    ["T-CLAIMED", "T-RUNNING", "T-UNPROVEN", "rev1::T-CLAIMED"],
+  );
+  assert.deepEqual(
+    [...plan.retainPaths].sort(),
+    ["/ws/t-claimed-1", "/ws/t-failed-2", "/ws/t-int-2", "/ws/t-running-1", "/ws/t-unproven-1"],
+  );
+  assert.deepEqual(
+    [...(plan.supersededTaskIds ?? [])].sort(),
+    ["T-FAILED", "T-INTEGRATED-UNACCEPTED"],
+  );
+});
+
+test("reclaimTaskWorkspaces fails closed for supersededTaskIds when retainPaths does not match an active owner", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-superseded-fc-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_superseded_fc",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_superseded_fc",
+      baselineRevision: baseline.revision,
+    });
+    const a1 = await manager.createTaskWorkspace("T-SUP", { workspaceId: "T-SUP:attempt:1" });
+    const a2 = await manager.createTaskWorkspace("T-SUP", { workspaceId: "T-SUP:attempt:2" });
+
+    // Empty retainPaths must fail closed and reclaim nothing for T-SUP.
+    const emptyRetain = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(),
+      retainPaths: new Set(),
+      supersededTaskIds: new Set(["T-SUP"]),
+    });
+    assert.deepEqual(emptyRetain, { reclaimedPaths: [], skipped: [] });
+    assert.equal(existsSync(a1.path), true);
+    assert.equal(existsSync(a2.path), true);
+
+    // Non-matching retainPaths must also fail closed and reclaim nothing for T-SUP.
+    const mismatchedRetain = await manager.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(),
+      retainPaths: new Set([join(state, "does-not-match")]),
+      supersededTaskIds: new Set(["T-SUP"]),
+    });
+    assert.deepEqual(mismatchedRetain, { reclaimedPaths: [], skipped: [] });
+    assert.equal(existsSync(a1.path), true);
+    assert.equal(existsSync(a2.path), true);
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cleanup recovers a verified owned worktree whose .git was removed by an interrupted mid-run reclamation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-interrupted-rm-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_interrupted_rm",
+    });
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_interrupted_rm",
+      baselineRevision: baseline.revision,
+    });
+    const workspace = await manager.createTaskWorkspace("T-INT", { workspaceId: "T-INT:attempt:1" });
+    writeFileSync(join(workspace.path, "leftover.txt"), "partial removal leftover\n");
+
+    // Simulate interrupted mid-run reclamation leaving `.git` deleted while `reclaiming: true` is persisted.
+    const crashed = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_interrupted_rm",
+      baselineRevision: baseline.revision,
+      execute: async (options) => {
+        if (options.args[0] === "worktree" && options.args[1] === "remove") {
+          const target = options.args[options.args.length - 1]!;
+          rmSync(join(target, ".git"), { force: true });
+          // Throw an error after `.git` is gone AND re-create leftover so we test run-end cleanup directly.
+          throw new Error("simulated power loss");
+        }
+        if (options.args[0] === "worktree" && options.args[1] === "prune") {
+          throw new Error("simulated power loss before prune");
+        }
+        return await runGit(options);
+      },
+    });
+    const reclaimed = await crashed.reclaimTaskWorkspaces({
+      reclaimableTaskIds: new Set(["T-INT"]),
+      retainPaths: new Set(),
+    });
+    assert.equal(reclaimed.reclaimedPaths.length, 0);
+    assert.equal(reclaimed.skipped.length, 1);
+    // Re-seed leftover directory without `.git` as if `rm` itself hit EBUSY before power loss.
+    mkdirSync(workspace.path, { recursive: true });
+    writeFileSync(join(workspace.path, "leftover.txt"), "ebusy leftover\n");
+    assert.equal(existsSync(join(workspace.path, ".git")), false);
+
+    // Run-end cleanup must recover cleanly because Runner-private state recorded `reclaiming: true`.
+    await manager.cleanup();
+    assert.equal(existsSync(workspace.path), false);
+    assert.equal(existsSync(dirname(workspace.path)), false);
+    assert.equal(
+      await gitText(project, ["for-each-ref", "--format=%(refname)", "refs/heads/aiboard/"]),
+      "",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("BuildRuntime retries mid-run worktree reclamation after skipped entries and skips when paused", async () => {
+  const { BuildRuntime } = await import("../src/build-runtime.js");
+  const { SqliteSchedulerStore } = await import("../src/sqlite-scheduler-store.js");
+  const root = mkdtempSync(join(tmpdir(), "aiboard-reclaim-retry-"));
+  const store = new SqliteSchedulerStore(join(root, "scheduler.sqlite"));
+  try {
+    let calls = 0;
+    const runtime = new BuildRuntime({
+      runId: "run_reclaim_retry",
+      store,
+      maxConcurrency: 1,
+      workspaceFor: async () => "/ws/unused",
+      workerDriver: { run: async () => ({ type: "failed", reason: "unused" }) },
+      architectDriver: { run: async () => {} },
+      integrationDriver: { integrate: async () => ({ status: "integrated", integrationRevision: "a".repeat(40) }) },
+      reclaimTaskWorkspaces: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { reclaimedPaths: [], skipped: [{ path: "/ws/t1", reason: "EBUSY" }] };
+        }
+        return { reclaimedPaths: ["/ws/t1"], skipped: [] };
+      },
+    });
+    const invoke = runtime as unknown as {
+      maybeReclaimTaskWorkspaces(projection: import("../src/scheduler-store.js").SchedulerProjection): Promise<void>;
+    };
+    const runningProjection = {
+      runId: "run_reclaim_retry",
+      status: "running",
+      tasks: {
+        "T-1": { id: "T-1", status: "integrated", attempt: 1, workspacePath: "/ws/t1" },
+      },
+    } as unknown as import("../src/scheduler-store.js").SchedulerProjection;
+
+    // Paused projection must not trigger reclamation.
+    await invoke.maybeReclaimTaskWorkspaces({ ...runningProjection, status: "paused" });
+    assert.equal(calls, 0);
+
+    // First running pass returns skipped -> signature not cached -> second pass retries.
+    await invoke.maybeReclaimTaskWorkspaces(runningProjection);
+    assert.equal(calls, 1);
+    await invoke.maybeReclaimTaskWorkspaces(runningProjection);
+    assert.equal(calls, 2);
+    // Second pass had skipped.length === 0 -> signature cached -> third pass is a no-op.
+    await invoke.maybeReclaimTaskWorkspaces(runningProjection);
+    assert.equal(calls, 2);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("createTaskWorkspace fast-forwards an unowned clean pre-assignment worktree or branch after baseline advances", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-ff-unowned-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_ff_unowned",
+    });
+    // Advance repository with a handoff snapshot commit (child of baseline).
+    writeFileSync(join(project, "STATE.md"), "paused snapshot\n");
+    await runGit({ cwd: project, args: ["add", "STATE.md"] });
+    await runGit({
+      cwd: project,
+      args: ["commit", "-m", "pause handoff snapshot"],
+      env: {
+        GIT_AUTHOR_NAME: "AIBoard",
+        GIT_AUTHOR_EMAIL: "aiboard@local",
+        GIT_COMMITTER_NAME: "AIBoard",
+        GIT_COMMITTER_EMAIL: "aiboard@local",
+      },
+    });
+    const advancedBaseline = await gitText(project, ["rev-parse", "HEAD"]);
+    assert.notEqual(advancedBaseline, baseline.revision);
+
+    // Case A: simulate `git worktree add` timing out after creating the worktree + branch at old baseline, before ownership is persisted.
+    const timedOutWorktree = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_ff_unowned",
+      baselineRevision: baseline.revision,
+      execute: async (options) => {
+        const result = await runGit(options);
+        if (options.args[0] === "worktree" && options.args[1] === "add") {
+          throw new Error("Git runtime did not finish with verified cleanup (timed_out/verified_empty) for git worktree.");
+        }
+        return result;
+      },
+    });
+    await assert.rejects(
+      timedOutWorktree.createTaskWorkspace("T-DX2R", {
+        workspaceId: "T-DX2R:attempt:1",
+        baselineRevision: baseline.revision,
+      }),
+      /timed_out\/verified_empty/,
+    );
+
+    // Resume calls createTaskWorkspace with the advanced baseline (e.g. post-pause handoff snapshot).
+    const resumed = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_ff_unowned",
+      baselineRevision: baseline.revision,
+    });
+    const recovered = await resumed.createTaskWorkspace("T-DX2R", {
+      workspaceId: "T-DX2R:attempt:1",
+      baselineRevision: advancedBaseline,
+    });
+    assert.equal(await gitText(recovered.path, ["rev-parse", "HEAD"]), advancedBaseline);
+    assert.equal(existsSync(join(recovered.path, "STATE.md")), true);
+
+    // Case B: simulate an unowned branch left behind at old baseline without a worktree directory.
+    const timedOutBranch = await resumed.createTaskWorkspace("T-BRANCH-ONLY", {
+      workspaceId: "T-BRANCH-ONLY:attempt:1",
+      baselineRevision: advancedBaseline,
+    });
+    const branchName = timedOutBranch.branch;
+    const branchPath = timedOutBranch.path;
+    await runGit({ cwd: project, args: ["worktree", "remove", "--force", branchPath] });
+    await runGit({ cwd: project, args: ["update-ref", branchName, baseline.revision] });
+    // Clear ownership for T-BRANCH-ONLY to simulate pre-assignment state.
+    const ownersPath = join(state, "workspace-owners", `${basename(dirname(branchPath))}.json`);
+    const owners = JSON.parse(readFileSync(ownersPath, "utf8")) as Record<string, unknown>;
+    delete owners[branchPath];
+    writeFileSync(ownersPath, `${JSON.stringify(owners, null, 2)}\n`, "utf8");
+
+    const branchRecovered = await resumed.createTaskWorkspace("T-BRANCH-ONLY", {
+      workspaceId: "T-BRANCH-ONLY:attempt:1",
+      baselineRevision: advancedBaseline,
+    });
+    assert.equal(await gitText(branchRecovered.path, ["rev-parse", "HEAD"]), advancedBaseline);
+    assert.equal(existsSync(join(branchRecovered.path, "STATE.md")), true);
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("createTaskWorkspace refuses to fast-forward owned, dirty, diverged, or unsettled worktrees when baseline advances", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-ff-refuse-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_ff_refuse",
+    });
+    writeFileSync(join(project, "STATE.md"), "snapshot\n");
+    await runGit({ cwd: project, args: ["add", "STATE.md"] });
+    await runGit({
+      cwd: project,
+      args: ["commit", "-m", "advance baseline"],
+      env: {
+        GIT_AUTHOR_NAME: "AIBoard",
+        GIT_AUTHOR_EMAIL: "aiboard@local",
+        GIT_COMMITTER_NAME: "AIBoard",
+        GIT_COMMITTER_EMAIL: "aiboard@local",
+      },
+    });
+    const advancedBaseline = await gitText(project, ["rev-parse", "HEAD"]);
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_ff_refuse",
+      baselineRevision: baseline.revision,
+    });
+
+    // 1. Owned worktree behind advancedBaseline must still fail closed (never silently mutated).
+    const owned = await manager.createTaskWorkspace("T-OWNED", {
+      workspaceId: "T-OWNED:attempt:1",
+      baselineRevision: baseline.revision,
+    });
+    await assert.rejects(
+      manager.createTaskWorkspace("T-OWNED", {
+        workspaceId: "T-OWNED:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(owned.path, ["rev-parse", "HEAD"]), baseline.revision);
+
+    // Helper to create an unowned leftover worktree at old baseline.
+    const createUnownedAtOldBaseline = async (taskId: string) => {
+      const ws = await manager.createTaskWorkspace(taskId, {
+        workspaceId: `${taskId}:attempt:1`,
+        baselineRevision: baseline.revision,
+      });
+      const ownersPath = join(state, "workspace-owners", `${basename(dirname(ws.path))}.json`);
+      const owners = JSON.parse(readFileSync(ownersPath, "utf8")) as Record<string, unknown>;
+      delete owners[ws.path];
+      writeFileSync(ownersPath, `${JSON.stringify(owners, null, 2)}\n`, "utf8");
+      return ws;
+    };
+
+    // 2. Unowned worktree with dirty/untracked file must fail closed without discarding files.
+    const dirty = await createUnownedAtOldBaseline("T-DIRTY");
+    writeFileSync(join(dirty.path, "untracked.txt"), "keep me\n");
+    await assert.rejects(
+      manager.createTaskWorkspace("T-DIRTY", {
+        workspaceId: "T-DIRTY:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(dirty.path, ["rev-parse", "HEAD"]), baseline.revision);
+    assert.equal(existsSync(join(dirty.path, "untracked.txt")), true);
+
+    // 3. Unowned worktree with a local diverged commit must fail closed.
+    const diverged = await createUnownedAtOldBaseline("T-DIVERGED");
+    writeFileSync(join(diverged.path, "worker.txt"), "local work\n");
+    await runGit({ cwd: diverged.path, args: ["add", "worker.txt"] });
+    await runGit({
+      cwd: diverged.path,
+      args: ["commit", "-m", "worker commit"],
+      env: {
+        GIT_AUTHOR_NAME: "AIBoard",
+        GIT_AUTHOR_EMAIL: "aiboard@local",
+        GIT_COMMITTER_NAME: "AIBoard",
+        GIT_COMMITTER_EMAIL: "aiboard@local",
+      },
+    });
+    const divergedHead = await gitText(diverged.path, ["rev-parse", "HEAD"]);
+    await assert.rejects(
+      manager.createTaskWorkspace("T-DIVERGED", {
+        workspaceId: "T-DIVERGED:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(diverged.path, ["rev-parse", "HEAD"]), divergedHead);
+
+    // 4. Unowned worktree with an unsettled MERGE_HEAD must fail closed.
+    const unsettled = await createUnownedAtOldBaseline("T-UNSETTLED");
+    const mergeHeadPath = resolve(unsettled.path, await gitText(unsettled.path, ["rev-parse", "--git-path", "MERGE_HEAD"]));
+    writeFileSync(mergeHeadPath, `${advancedBaseline}\n`, "utf8");
+    await assert.rejects(
+      manager.createTaskWorkspace("T-UNSETTLED", {
+        workspaceId: "T-UNSETTLED:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(unsettled.path, ["rev-parse", "HEAD"]), baseline.revision);
+
+    // 5. Option-like baselineRevision must not be passed to rev-parse/merge and must fail closed.
+    const optionLike = await createUnownedAtOldBaseline("T-OPT");
+    await assert.rejects(
+      manager.createTaskWorkspace("T-OPT", {
+        workspaceId: "T-OPT:attempt:1",
+        baselineRevision: "--all",
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(optionLike.path, ["rev-parse", "HEAD"]), baseline.revision);
+
+    // 6. Corrupt/non-object ownership ledger (e.g. `[]`) must fail closed rather than reading as empty/unowned.
+    const ownersPath = join(state, "workspace-owners", `${basename(dirname(owned.path))}.json`);
+    const savedOwners = readFileSync(ownersPath, "utf8");
+    writeFileSync(ownersPath, "[]\n", "utf8");
+    try {
+      await assert.rejects(
+        manager.createTaskWorkspace("T-OWNED", {
+          workspaceId: "T-OWNED:attempt:1",
+          baselineRevision: advancedBaseline,
+        }),
+        /ownership ledger .* is corrupt/i,
+      );
+      assert.equal(await gitText(owned.path, ["rev-parse", "HEAD"]), baseline.revision);
+    } finally {
+      writeFileSync(ownersPath, savedOwners, "utf8");
+    }
+
+    // 7. Non-ENOENT read error on ownership ledger (e.g. EISDIR) must fail closed rather than reading as empty/unowned.
+    rmSync(ownersPath, { force: true });
+    mkdirSync(ownersPath);
+    try {
+      await assert.rejects(
+        manager.createTaskWorkspace("T-OWNED", {
+          workspaceId: "T-OWNED:attempt:1",
+          baselineRevision: advancedBaseline,
+        }),
+        (error: unknown) => (error as NodeJS.ErrnoException)?.code !== "ENOENT",
+      );
+      assert.equal(await gitText(owned.path, ["rev-parse", "HEAD"]), baseline.revision);
+    } finally {
+      rmSync(ownersPath, { recursive: true, force: true });
+      writeFileSync(ownersPath, savedOwners, "utf8");
+    }
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
   }
 });

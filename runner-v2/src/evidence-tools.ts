@@ -14,6 +14,7 @@ import type { RunGitExecutionContext } from "./git-run-context.js";
 import type { GitRunner } from "./git-repository.js";
 import { isBenchmarkCommandAllowed } from "./benchmark-command-policy.js";
 import {
+  bindPreCapturedWorkingTree,
   outputFor,
   type OneShotCommandExecutor,
 } from "./one-shot-command-executor.js";
@@ -31,6 +32,11 @@ import {
   type CommandOutputCapture,
 } from "./command-output-files.js";
 import { isHiddenWorkspacePath } from "./filesystem-tools.js";
+import { publishLiveEvidenceOutput } from "./live-evidence-output.js";
+import {
+  DEFAULT_POST_TEST_HANG_GRACE_MS,
+  isLikelyTestRunnerCommand,
+} from "./post-test-hang-watchdog.js";
 
 interface RunEvidenceInput {
   label: string;
@@ -61,11 +67,17 @@ export interface EvidenceToolsOptions {
   validationAccounting?: EvidenceValidationAccounting;
   /** Hidden-path policy (benchmark hidden tests): output files there are refused, never read. */
   hiddenPaths?: readonly string[];
+  /** Optional fail-closed post-test hang grace window in ms (defaults to 15s for direct single test-runner commands). */
+  postTestHangGraceMs?: number;
+  /** Optional explicit opt-in post-activity idle silence threshold in ms (disabled by default so silent tests finish normally). */
+  postTestIdleHangMs?: number;
   /**
    * CW6: stamped on every command fact this tool set records. Only the Runner's own instance for re-running a CLI
    * worker's checks sets it; no tool input can.
    */
   factSource?: CommandEvidenceSource;
+  /** Gap 3: force fresh execution (disables all command reuse, e.g. for independent reviews/boundary verification). */
+  freshExecution?: boolean;
 }
 
 export function createEvidenceTools(options: EvidenceToolsOptions): NativeTool<unknown>[] {
@@ -199,22 +211,69 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
         // every package-level test run had an unknown tree and its claims could not be verified (tunnel run).
         const treeRoot = await containedDirectory(context.workspacePath, ".");
         const startedAt = clock();
-        const commandTree = await options.git?.workingTreeForCall?.(context, treeRoot) ?? unknownWorkingTree();
-        const revision = options.git ? await gitRevision(cwd, options.git.forCall(context).run) : undefined;
+        const [commandTree, revision] = await Promise.all([
+          options.git?.workingTreeForCall?.(context, treeRoot) ?? Promise.resolve(unknownWorkingTree()),
+          options.git ? gitRevision(cwd, options.git.forCall(context).run) : Promise.resolve(undefined),
+        ]);
         if (!options.execution || !context.callId) {
           return failure(
             "process_runtime_unavailable",
             "The shared subprocess runtime is unavailable for this evidence command.",
           );
         }
+        const isTestRunner = isLikelyTestRunnerCommand(input.command, input.args);
+        const hangGraceMs =
+          options.postTestHangGraceMs !== undefined
+            ? options.postTestHangGraceMs
+            : isTestRunner
+              ? DEFAULT_POST_TEST_HANG_GRACE_MS
+              : undefined;
+        // Finding 3: activity-only idle termination is strictly explicit opt-in per caller;
+        // ordinary silent tests within their declared timeoutMs must finish normally.
+        const idleHangMs = options.postTestIdleHangMs;
+        const liveBase = {
+          runId: context.runId,
+          sessionId: context.sessionId,
+          callId: context.callId,
+          taskId: options.taskId,
+          actor: context.actor,
+          label: input.label,
+        };
         const commandRequest: Parameters<OneShotCommandExecutor["execute"]>[0] = {
           executable: input.command,
           arguments: input.args,
           workingDirectory: cwd,
           timeoutMs: input.timeoutMs,
           // Kept files must come from this execution, never from a reused earlier result; a re-run of a CLI's claim
-          // (CW6) is a run of its own, never an earlier result.
-          ...(input.outputs || options.factSource ? { freshExecution: true as const } : {}),
+          // (CW6) is a run of its own, never an earlier result. Independent verifiers and explicit
+          // freshExecution callers also never reuse cached command evidence.
+          ...(input.outputs || options.factSource || options.freshExecution || context.actor.role === "verifier"
+            ? { freshExecution: true as const }
+            : {}),
+          onLiveOutput: (stream, chunk) => {
+            publishLiveEvidenceOutput({
+              ...liveBase,
+              phase: "chunk",
+              stream,
+              text: chunk,
+              occurredAt: clock(),
+            });
+          },
+          ...(hangGraceMs !== undefined && hangGraceMs > 0
+            ? {
+                postTestHangGraceMs: hangGraceMs,
+                ...(idleHangMs !== undefined && idleHangMs > 0 ? { postTestIdleHangMs: idleHangMs } : {}),
+                onPostTestHang: (diagnosis) => {
+                  publishLiveEvidenceOutput({
+                    ...liveBase,
+                    phase: "hang_detected",
+                    text: `Post-test hang (${diagnosis.kind}) detected after ${diagnosis.marker} (${diagnosis.elapsedAfterMarkerMs} ms quiet). Terminating fail-closed.`,
+                    postTestHang: true,
+                    occurredAt: clock(),
+                  });
+                },
+              }
+            : {}),
           context: {
             runId: context.runId,
             sessionId: context.sessionId,
@@ -226,10 +285,28 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
             ...(context.signal ? { signal: context.signal } : {}),
           },
         };
+        bindPreCapturedWorkingTree(commandRequest, treeRoot, commandTree);
+        publishLiveEvidenceOutput({
+          ...liveBase,
+          phase: "start",
+          occurredAt: clock(),
+        });
         const validationStart = clock();
-        const execution = options.git
-          ? await options.git.executeForCall(context, commandRequest)
-          : await options.execution.execute(commandRequest);
+        let execution: Awaited<ReturnType<OneShotCommandExecutor["execute"]>> | undefined;
+        try {
+          execution = options.git
+            ? await options.git.executeForCall(context, commandRequest)
+            : await options.execution.execute(commandRequest);
+        } finally {
+          publishLiveEvidenceOutput({
+            ...liveBase,
+            phase: "finish",
+            exitCode: execution?.process.exitCode ?? null,
+            timedOut: execution?.process.outcome === "timed_out",
+            postTestHang: Boolean(execution?.postTestHang?.detected),
+            occurredAt: clock(),
+          });
+        }
         const validationFinish = clock();
         if (options.validationAccounting && !execution.reuseSource && context.callId) {
           recordValidationEvidenceSegment(options.validationAccounting.ledger, {
@@ -297,6 +374,18 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
         return {
           content: [
             { type: "json", value: commandResultView(record) },
+            ...(execution.postTestHang?.detected
+              ? [
+                  {
+                    type: "text" as const,
+                    text:
+                      `POST_TEST_HANG_DETECTED: The test runner printed completion summary (${execution.postTestHang.marker}) ` +
+                      `but the process stayed alive with no output for ${execution.postTestHang.elapsedAfterMarkerMs} ms ` +
+                      `(likely an unclosed handle, timer, lock, or child process keeping the event loop open). ` +
+                      `Terminated fail-closed (exitCode: null, timedOut: true); fix the teardown leak rather than raising timeouts.`,
+                  },
+                ]
+              : []),
             ...outputBlock("stdout", stdoutOutput, stdout.hash, 6 * 1024),
             ...outputBlock("stderr", stderrOutput, stderr.hash, 3 * 1024),
             ...(recordedOutputs
@@ -362,7 +451,7 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       inputSchema: {
         type: "object",
         properties: {
-          taskId: { type: "string", minLength: 1 },
+          taskId: { type: "string", minLength: 1, description: "Optional task ID whose evidence to inspect; omit to inspect the current task. Pass an explicit task ID only to inspect evidence from an earlier or dependency task in this run." },
           evidenceId: { type: "string", minLength: 1, description: "Optional singular evidence ID to read exactly; scoped to this run and the requested task." },
         },
         additionalProperties: false,
@@ -398,7 +487,16 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       };
     },
     execute: async (input, context) => {
-      const taskId = input.taskId ?? options.taskId;
+      const requestedTaskId = input.taskId?.trim();
+      // Models occasionally read "defaults to the current task" literally and pass taskId: "current".
+      // Fall back to options.taskId unless the run actually has evidence recorded under a task named "current".
+      const taskId =
+        !requestedTaskId ||
+        (requestedTaskId.toLowerCase() === "current" &&
+          options.taskId !== requestedTaskId &&
+          options.store.list({ runId: context.runId, taskId: requestedTaskId, limit: 1 }).length === 0)
+          ? options.taskId
+          : requestedTaskId;
       if (input.evidenceId === undefined) {
         return {
           content: [
@@ -410,13 +508,20 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
           isError: false,
         };
       }
-      const found = options.store.getByIds({ runId: context.runId, taskId, ids: [input.evidenceId] });
-      let record = found.find((candidate) => candidate.id === input.evidenceId && candidate.runId === context.runId && candidate.taskId === taskId);
-      // Models abbreviate the 64-hex IDs (evidence_06af1e76) and then retry the same miss; a unique
-      // prefix resolves, and a miss names the IDs that exist (tunnel run coverage review).
-      const listed = record ? [] : options.store.list({ runId: context.runId, taskId });
-      if (!record && input.evidenceId.length >= "evidence_".length + 8) {
-        const matches = listed.filter((candidate) => candidate.id.startsWith(input.evidenceId!));
+      const rawEvidenceId = input.evidenceId.trim();
+      const prefixCandidate = rawEvidenceId.length >= "evidence_".length + 8 && rawEvidenceId.startsWith("evidence_")
+        ? rawEvidenceId
+        : /^[a-f0-9]{8,64}$/i.test(rawEvidenceId)
+          ? `evidence_${rawEvidenceId.toLowerCase()}`
+          : undefined;
+      const found = options.store.getByIds({ runId: context.runId, taskId, ids: [rawEvidenceId] });
+      let record = found.find((candidate) => candidate.id === rawEvidenceId && candidate.runId === context.runId && candidate.taskId === taskId);
+      // Models abbreviate the 64-hex IDs (evidence_06af1e76 or 06af1e76) and then retry the same miss;
+      // a unique prefix resolves across up to 1000 task records (default list() stops at the oldest 100),
+      // and a miss names the latest IDs that exist instead of dumping dozens of stale ones.
+      const listed = record ? [] : options.store.list({ runId: context.runId, taskId, limit: 1_000 });
+      if (!record && prefixCandidate) {
+        const matches = listed.filter((candidate) => candidate.id.startsWith(prefixCandidate));
         if (matches.length === 1) record = matches[0];
       }
       // A reviewer's own commands are recorded under delivery:<task>; its verdict pass asked for them
@@ -424,15 +529,37 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       // The pair works both ways: a review defaults to delivery:<task>, and its verdict pass asked for
       // the worker's own evidence without naming the task and got evidence_not_found twice (tunnel run).
       const pairedScope = taskId.startsWith("delivery:") ? taskId.slice("delivery:".length) : `delivery:${taskId}`;
+      let pairedListed: ReturnType<typeof options.store.list> = [];
       if (!record && pairedScope) {
-        record = options.store.getByIds({ runId: context.runId, taskId: pairedScope, ids: [input.evidenceId] })
-          .find((candidate) => candidate.id === input.evidenceId && candidate.runId === context.runId && candidate.taskId === pairedScope);
+        record = options.store.getByIds({ runId: context.runId, taskId: pairedScope, ids: [rawEvidenceId] })
+          .find((candidate) => candidate.id === rawEvidenceId && candidate.runId === context.runId && candidate.taskId === pairedScope);
+        if (!record) {
+          pairedListed = options.store.list({ runId: context.runId, taskId: pairedScope, limit: 1_000 });
+          if (prefixCandidate) {
+            const pairedMatches = pairedListed.filter((candidate) => candidate.id.startsWith(prefixCandidate));
+            if (pairedMatches.length === 1) record = pairedMatches[0];
+          }
+        }
       }
       if (!record) {
+        const formatIds = (scope: string, records: typeof listed) => {
+          const shown = records.slice(-8);
+          const omitted = records.length - shown.length;
+          return `Latest evidence IDs for task ${scope}: ${shown.map((candidate) => candidate.id).join(", ")}${omitted > 0 ? ` (${omitted} earlier omitted)` : ""}.`;
+        };
+        const details: string[] = [];
+        if (/^[a-f0-9]{64}$/i.test(rawEvidenceId)) {
+          details.push("If that 64-hex string is an artifact hash, read it with artifact.read instead.");
+        }
+        if (listed.length) details.push(formatIds(taskId, listed));
+        if (pairedListed.length) details.push(formatIds(pairedScope, pairedListed));
+        if (input.taskId === undefined) {
+          details.push("Pass taskId explicitly to inspect evidence recorded under another task in this run.");
+        }
         return failure(
           "evidence_not_found",
-          `No evidence with that ID exists for this run and task. ${listed.length
-            ? `Evidence IDs for task ${taskId}: ${listed.slice(0, 20).map((candidate) => candidate.id).join(", ")}${listed.length > 20 ? ` (+${listed.length - 20} more)` : ""}.`
+          `No evidence with that ID exists for this run and task. ${details.length
+            ? details.join(" ")
             : `Task ${taskId} has no recorded evidence.`}`,
         );
       }

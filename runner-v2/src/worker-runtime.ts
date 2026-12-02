@@ -23,6 +23,8 @@ import type { CapabilityRegistry } from "./capability-registry.js";
 import { createCodeIntelligenceTools } from "./code-intelligence-tools.js";
 import {
   createChangeSet,
+  findStaleCriterionEvidence,
+  formatStaleCriterionEvidenceError,
   type ChangeSet,
   type ExternalEffectReference,
 } from "./change-set.js";
@@ -46,8 +48,9 @@ import { createResearchTools } from "./research-tools.js";
 import { RepositoryIntelligence } from "./repository-intelligence.js";
 import { createSessionTools } from "./session-tools.js";
 import type { SqliteAgentSessionStore } from "./sqlite-agent-session-store.js";
-import type { SchedulerStore } from "./scheduler-store.js";
+import type { SchedulerProjection, SchedulerStore } from "./scheduler-store.js";
 import { rebuildSchedulerProjection } from "./scheduler-store.js";
+import type { WorkerPriorReviewFeedback } from "./agent-prompts.js";
 import type { SkillCatalog } from "./skill-catalog.js";
 import { createSkillTools } from "./skill-tools.js";
 import { createSubagentTools } from "./subagent-tools.js";
@@ -81,6 +84,7 @@ import type {
 } from "./workspace-manager.js";
 import { NoTaskChangesError } from "./workspace-manager.js";
 import { captureSubmissionScopeIdentity } from "./submission-scope-capture.js";
+import { bindSubmissionScope } from "./submission-scope-contracts.js";
 import { inspectSubmissionTree } from "./submission-guard-git.js";
 import { requireGitRunner } from "./git-command.js";
 import {
@@ -137,7 +141,27 @@ export interface RunWorkerTaskOptions {
   executionGrants?: ExecutionGrantAuthority;
   /** Unlisted tools registered before the allow-list assert, so a missing assert fails open. */
   toolSurfaceProbe?: readonly NativeTool<unknown>[];
+  /** Per-invocation turn allowance for productive workers; defaults to DEFAULT_WORKER_MAX_TURNS (120). */
+  maxTurns?: number;
 }
+
+/**
+ * Default per-invocation turn allowance for Build workers. Productive workers making surgical edits
+ * and running multiple verification suites routinely need 55-90 turns, while spinning/read-only
+ * workers are still stopped by the readOnlyStall guard and budget limits.
+ */
+export const DEFAULT_WORKER_MAX_TURNS = 120;
+/**
+ * Default read-only stall thresholds for Build workers: warn after 16 consecutive read-only turns
+ * and suspend at 30 so fast tool-by-tool workers researching distinct files are not killed mid-stride.
+ */
+export const DEFAULT_WORKER_READ_ONLY_STALL = Object.freeze({ warnTurns: 16, suspendTurns: 30 });
+/**
+ * Cumulative pre-edit research budget for Build workers: warn after 20 turns with zero workspace edits
+ * and suspend at 35 so workers cannot burn 70+ turns exploring while resetting the consecutive read-only
+ * counter with setup/baseline shell commands (T-DX3 failure mode).
+ */
+export const DEFAULT_WORKER_PRE_EDIT_BUDGET = Object.freeze({ warnTurns: 20, suspendTurns: 35 });
 
 export interface WorkerTaskResult {
   loop: AgentLoopResult;
@@ -168,24 +192,55 @@ export async function runWorkerTask(
     const recovered = await options.sessions.load(options.sessionId);
     if (recovered.checkpoint) messages = [...recovered.checkpoint.messages];
     if (recovered.status === "submitted" && recovered.changeSet) {
+      let changeSet = recovered.changeSet;
+      if (
+        changeSet.submissionScope &&
+        schedulerProjection?.submissionScopePolicyVersion === 1 &&
+        options.git
+      ) {
+        const currentIdentity = captureSubmissionScopeIdentity(schedulerProjection, {
+          runId: options.runId,
+          taskId: options.taskId,
+          attempt: attempt ?? 0,
+          workerId: options.actorId,
+          sessionId: options.sessionId,
+          workspacePath: options.workspace.path,
+          baselineRevision: options.workspace.baselineRevision,
+        });
+        if (currentIdentity && changeSet.submissionScope.claim.id !== currentIdentity.claim.id) {
+          let files: Array<{ path: string; added: boolean }> = [];
+          const findings = await inspectSubmissionTree({
+            git: requireGitRunner(options.git.lifecycle("inspection").run),
+            workspacePath: options.workspace.path,
+            baselineRevision: options.workspace.baselineRevision,
+            candidateRevision: changeSet.submissionScope.taskRevision,
+            claim: currentIdentity.claim,
+            captureInventory: (captured) => {
+              files = captured;
+            },
+          });
+          changeSet = {
+            ...changeSet,
+            submissionScope: bindSubmissionScope(
+              currentIdentity,
+              changeSet.id,
+              changeSet.submissionScope.taskRevision,
+              findings,
+              files,
+            ),
+          };
+        }
+      }
       return {
         loop: {
           status: "submitted",
-          changeSetId: recovered.changeSet.id,
+          changeSetId: changeSet.id,
           turns: recovered.checkpoint?.turns ?? 0,
           messages,
         },
-        changeSet: recovered.changeSet,
+        changeSet,
       };
     }
-  }
-  if (options.continuationMessages) {
-    const existingIds = new Set(messages.map((message) => message.id));
-    messages.push(
-      ...options.continuationMessages.filter(
-        (message) => !existingIds.has(message.id)
-      )
-    );
   }
 
   const broker = new ToolBroker({
@@ -384,6 +439,33 @@ export async function runWorkerTask(
       signal: options.signal,
     },
     initialMessages: messages,
+    ...(options.continuationMessages && options.continuationMessages.length > 0
+      ? { postPendingMessages: options.continuationMessages }
+      : {}),
+    maxTurns: options.maxTurns ?? DEFAULT_WORKER_MAX_TURNS,
+    readOnlyStall: DEFAULT_WORKER_READ_ONLY_STALL,
+    preEditBudget: DEFAULT_WORKER_PRE_EDIT_BUDGET,
+    ...(options.git
+      ? {
+          hasWorkspaceMutation: async () => {
+            const git = options.git!.lifecycle("inspection").run;
+            const status = await git({
+              cwd: options.workspace.path,
+              args: ["status", "--porcelain"],
+              allowFailure: true,
+            });
+            if (status.exitCode !== 0) return true;
+            if (status.stdout.trim().length > 0) return true;
+            const head = await git({
+              cwd: options.workspace.path,
+              args: ["rev-parse", "HEAD"],
+              allowFailure: true,
+            });
+            if (head.exitCode !== 0) return true;
+            return head.stdout.trim() !== options.workspace.baselineRevision;
+          },
+        }
+      : {}),
     signal: options.signal,
     ...(options.providerRetry ? { providerRetry: options.providerRetry } : {}),
     onCheckpoint: async (checkpoint) => {
@@ -521,18 +603,77 @@ export async function submitWorkerTask(
     runId: options.runId, taskId: options.taskId, attempt: attempt ?? 0, workerId: options.actorId, sessionId: options.sessionId,
     workspacePath: options.workspace.path, baselineRevision: options.workspace.baselineRevision,
   }) : undefined;
+  const hasTrackedCommandCriterionEvidence =
+    acceptanceCriteria !== undefined &&
+    criterionEvidenceLinks !== undefined &&
+    criterionEvidenceLinks.length > 0 &&
+    criterionEvidenceLinks.some((link) => {
+      const rec = evidenceRecords.find((entry) => entry.id === link.evidenceId);
+      return rec?.fact.kind === "command" && rec.fact.workingTreeIdentity !== undefined;
+    });
+  const effectiveAttempt = attempt ?? currentSubmissionProjection?.tasks[options.taskId]?.attempt ?? 0;
+  const architectExemptions = (
+    currentSubmissionProjection?.staleEvidenceExemptions?.[options.taskId] ?? []
+  ).filter((ex) => ex.taskId === options.taskId && ex.attempt === effectiveAttempt);
+  const verifyEvidenceFreshnessForCandidate = async (candidateRevision: string): Promise<void> => {
+    if (!hasTrackedCommandCriterionEvidence) return;
+    if (!options.git) {
+      throw new Error(
+        "Submission refused before commit: Git runner is unavailable to verify candidate working tree freshness against criterion evidence.",
+      );
+    }
+    const inspectionGit = requireGitRunner(options.git.lifecycle("inspection").run);
+    const resolvedTree = await inspectionGit({
+      cwd: options.workspace.path,
+      args: ["rev-parse", "--verify", `${candidateRevision}^{tree}`],
+      allowFailure: true,
+    });
+    if (resolvedTree.exitCode !== 0) {
+      throw new Error(
+        `Submission refused before commit: failed to resolve candidate working tree identity for revision ${candidateRevision} (${resolvedTree.stderr.trim() || `exit ${resolvedTree.exitCode}`}).`,
+      );
+    }
+    const candidateTreeId = resolvedTree.stdout.trim();
+    if (!/^[a-f0-9]{40,64}$/.test(candidateTreeId)) {
+      throw new Error(
+        `Submission refused before commit: invalid candidate working tree identity "${candidateTreeId}" for revision ${candidateRevision}.`,
+      );
+    }
+    const stale = findStaleCriterionEvidence({
+      submittedTreeId: candidateTreeId,
+      criterionEvidenceLinks: criterionEvidenceLinks!,
+      evidenceRecords,
+      exemptions: architectExemptions,
+    });
+    if (stale.length > 0) {
+      throw new Error(formatStaleCriterionEvidenceError(stale));
+    }
+  };
+  const inspectCandidate =
+    scopeIdentity || hasTrackedCommandCriterionEvidence
+      ? async (candidateRevision: string) => {
+          if (scopeIdentity) {
+            await inspectSubmissionTree({
+              git: requireGitRunner(options.git?.lifecycle("inspection").run),
+              workspacePath: options.workspace.path,
+              baselineRevision: options.workspace.baselineRevision,
+              candidateRevision,
+              claim: scopeIdentity.claim,
+            });
+          }
+          await verifyEvidenceFreshnessForCandidate(candidateRevision);
+        }
+      : undefined;
   let commit: TaskCommit;
   try {
     commit = await options.workspaceManager.commitWorkspace(
       options.workspace,
       summary,
-      scopeIdentity ? async (candidateRevision) => {
-        await inspectSubmissionTree({ git: requireGitRunner(options.git?.lifecycle("inspection").run), workspacePath: options.workspace.path,
-          baselineRevision: options.workspace.baselineRevision, candidateRevision, claim: scopeIdentity.claim });
-      } : undefined,
+      inspectCandidate,
     );
   } catch (error) {
     if (!(error instanceof NoTaskChangesError)) throw error;
+    await verifyEvidenceFreshnessForCandidate(options.workspace.baselineRevision);
     commit = {
       runId: options.runId,
       taskId: options.taskId,
@@ -541,6 +682,45 @@ export async function submitWorkerTask(
       commits: [],
       changedPaths: [],
     };
+  }
+  if (currentSubmissionProjection && attempt !== undefined && attempt > 1 && options.git) {
+    const priorFeedback = buildWorkerPriorReviewFeedback(
+      currentSubmissionProjection,
+      options.taskId,
+      attempt,
+      options.workspace.baselineRevision,
+    );
+    const requiresCodeOrTestRework =
+      priorFeedback !== undefined &&
+      (priorFeedback.openRepairs.length > 0
+        ? priorFeedback.openRepairs.some((issue) => !issue.rootCause.endsWith(":unverified_claim"))
+        : priorFeedback.unsatisfiedCriteria.length > 0);
+    if (priorFeedback?.previousCommitHash && requiresCodeOrTestRework) {
+      const inspectionGit = options.git.lifecycle("inspection").run;
+      const [candidateTree, priorTree] = await Promise.all([
+        inspectionGit({
+          cwd: options.workspace.path,
+          args: ["rev-parse", `${commit.revision}^{tree}`],
+          allowFailure: true,
+        }),
+        inspectionGit({
+          cwd: options.workspace.path,
+          args: ["rev-parse", `${priorFeedback.previousCommitHash}^{tree}`],
+          allowFailure: true,
+        }),
+      ]);
+      if (
+        candidateTree.exitCode === 0 &&
+        priorTree.exitCode === 0 &&
+        candidateTree.stdout.trim().length > 0 &&
+        candidateTree.stdout.trim() === priorTree.stdout.trim()
+      ) {
+        throw new Error(
+          `Submitted tree is identical to rejected Attempt ${priorFeedback.previousAttempt} (${priorFeedback.previousCommitHash.slice(0, 8)}). ` +
+          `Address the Architect's rejection findings and open repair items before calling submit_task.`
+        );
+      }
+    }
   }
   return await createChangeSet({
     ...(validationScope ? { validationScope } : {}),
@@ -671,6 +851,92 @@ function schedulerState(options: Pick<RunWorkerTaskOptions, "schedulerStore" | "
   const events = options.schedulerStore.readRun(options.runId);
   if (events.length === 0) return undefined;
   return rebuildSchedulerProjection(events);
+}
+
+/**
+ * Extracts structured rework feedback from the most recent rejected Architect review for a
+ * previous attempt of `taskId`, including unsatisfied criteria, open repair items, and the
+ * prior rejected attempt's commit hash when recorded in durable state.
+ */
+export function buildWorkerPriorReviewFeedback(
+  projection: SchedulerProjection,
+  taskId: string,
+  currentAttempt: number,
+  startingBaselineRevision?: string
+): WorkerPriorReviewFeedback | undefined {
+  if (!Number.isSafeInteger(currentAttempt) || currentAttempt <= 1) return undefined;
+  const reviewCandidates = [
+    ...(projection.reviewHistory?.[taskId] ?? []),
+    ...(projection.reviews[taskId] ? [projection.reviews[taskId]!] : []),
+  ].filter(
+    (review) =>
+      review.status === "rejected" &&
+      (review.attempt === undefined || review.attempt < currentAttempt)
+  );
+  if (reviewCandidates.length === 0) return undefined;
+  reviewCandidates.sort((left, right) => (left.attempt ?? 0) - (right.attempt ?? 0));
+  const priorReview = reviewCandidates[reviewCandidates.length - 1]!;
+  const previousAttempt = priorReview.attempt ?? currentAttempt - 1;
+  const task = projection.tasks[taskId];
+  const deliveryRecords = [
+    ...(projection.delivery?.reviewHistory?.[taskId] ?? []),
+    ...(projection.delivery?.reviews?.[taskId] ? [projection.delivery.reviews[taskId]!] : []),
+  ].filter((record) => record.submissionAttempt === previousAttempt);
+  const matchingDelivery = deliveryRecords[deliveryRecords.length - 1];
+  const previousCommitHash =
+    matchingDelivery?.runnerScope?.taskRevision ??
+    matchingDelivery?.runnerEncoding?.taskRevision ??
+    task?.reviewSignals?.taskRevision ??
+    task?.submissionScope?.taskRevision ??
+    task?.encodingSubmission?.taskRevision;
+  const unsatisfiedCriteria = (priorReview.criterionVerdicts ?? [])
+    .filter((verdict) => verdict.verdict === "unsatisfied")
+    .map((verdict) => ({
+      criterionId: verdict.criterionId,
+      rationale: verdict.rationale,
+    }));
+  const taskToken = `:${taskId}:`;
+  const taskSuffix = `:${taskId}`;
+  const openRepairs = Object.values(projection.repairIssues ?? {})
+    .filter(
+      (issue) =>
+        issue.rootCause.includes(taskToken) || issue.rootCause.endsWith(taskSuffix)
+    )
+    .map((issue) => {
+      const latestActiveApproach = [...issue.approaches]
+        .reverse()
+        .find((approach) => !approach.failed && approach.hypothesis.trim().length > 0);
+      const latestAnyApproach = [...issue.approaches]
+        .reverse()
+        .find((approach) => approach.hypothesis.trim().length > 0);
+      const chosenApproach = latestActiveApproach ?? latestAnyApproach;
+      return {
+        issueId: issue.issueId,
+        rootCause: issue.rootCause,
+        used: issue.used,
+        limit: issue.limit,
+        ...(issue.hypotheses.length > 0
+          ? { latestHypothesis: issue.hypotheses[issue.hypotheses.length - 1] }
+          : {}),
+        ...(chosenApproach
+          ? {
+              decidedApproach: {
+                approachId: chosenApproach.approachId,
+                hypothesis: chosenApproach.hypothesis,
+              },
+            }
+          : {}),
+      };
+    });
+  return {
+    previousAttempt,
+    reviewStatus: "rejected",
+    reviewSummary: priorReview.summary ?? "",
+    ...(previousCommitHash ? { previousCommitHash } : {}),
+    ...(startingBaselineRevision ? { startingBaselineRevision } : {}),
+    unsatisfiedCriteria,
+    openRepairs,
+  };
 }
 
 function changeSetFromMessages(

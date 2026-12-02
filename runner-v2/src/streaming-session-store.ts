@@ -350,6 +350,7 @@ export interface HostLaunchEffect {
   readonly originFencingToken?: number;
   readonly takeovers?: readonly Readonly<{ fromOwnerId: string; fromFencingToken: number; toOwnerId: string; toFencingToken: number; at: string }>[];
   readonly resources?: readonly HostCleanupResourceFact[];
+  readonly ownerRecovery?: Readonly<{ acknowledgedAt: string; reason: string }>;
 }
 export interface HostLaunchRecord {
   readonly recordKind: typeof HOST_LAUNCH_RECORD_KIND;
@@ -427,6 +428,138 @@ export interface SqliteStreamingSessionStoreOptions extends StreamingSessionStor
 const STORE_WRITER = Symbol("streaming-session-store-writer");
 const KERNEL_WRITER = Symbol("streaming-session-kernel-writer");
 
+interface SqliteSignedRow {
+  readonly record_json: string;
+  readonly integrity: string;
+  readonly revision: number;
+}
+
+function verifySqliteStreamingSessionRow(
+  sessionId: string,
+  row: SqliteSignedRow,
+  integrityKey: Uint8Array,
+): Readonly<StreamingSessionRecord> {
+  const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
+  const expected = Buffer.from(row.integrity, "hex");
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) {
+    throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record integrity failed.");
+  }
+  try {
+    const parsed = parseStreamingSessionRecord(JSON.parse(row.record_json));
+    if (parsed.sessionId !== sessionId) {
+      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record id is corrupt.");
+    }
+    if (parsed.revision !== row.revision) {
+      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record revision is corrupt.");
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof StreamingSessionStoreError) throw error;
+    throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record is corrupt.");
+  }
+}
+
+function verifySqliteHostLaunchRow(
+  launchId: string,
+  row: SqliteSignedRow,
+  integrityKey: Uint8Array,
+): Readonly<HostLaunchRecord> {
+  const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
+  const expected = Buffer.from(row.integrity, "hex");
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) {
+    throw new StreamingSessionStoreError("invalid_record", "Host launch integrity failed.");
+  }
+  const parsed = parseHostLaunchRecord(JSON.parse(row.record_json));
+  if (parsed.launchId !== launchId) {
+    throw new StreamingSessionStoreError("invalid_record", "Host launch id is corrupt.");
+  }
+  if (parsed.revision !== row.revision) {
+    throw new StreamingSessionStoreError("invalid_record", "Host launch revision is corrupt.");
+  }
+  return parsed;
+}
+
+function isActiveStreamingSession(record: Readonly<StreamingSessionRecord>): boolean {
+  return record.state !== "released";
+}
+
+function countActiveStreamingSessions(records: Iterable<Readonly<StreamingSessionRecord>>): number {
+  let active = 0;
+  for (const record of records) {
+    if (isActiveStreamingSession(record)) active += 1;
+  }
+  return active;
+}
+
+function countActiveHostLaunches(
+  records: Iterable<Readonly<HostLaunchRecord>>,
+  readSession: (sessionId: string) => Readonly<StreamingSessionRecord> | undefined,
+): number {
+  let active = 0;
+  for (const record of records) {
+    if (record.state === "released") continue;
+    if (record.state === "handed_off") {
+      const pairedSession = readSession(record.sessionId);
+      assertHostSessionIdentity(record, pairedSession);
+      if (pairedSession?.state === "released") continue;
+    }
+    active += 1;
+  }
+  return active;
+}
+
+function countActiveSqliteStreamingSessions(
+  database: DatabaseSync,
+  integrityKey: Uint8Array,
+): number {
+  const rows = database.prepare(
+    "SELECT session_id, record_json, integrity, revision FROM streaming_sessions",
+  ).all() as unknown as Array<SqliteSignedRow & { readonly session_id: string }>;
+  let active = 0;
+  for (const row of rows) {
+    const record = verifySqliteStreamingSessionRow(row.session_id, row, integrityKey);
+    if (isActiveStreamingSession(record)) active += 1;
+  }
+  return active;
+}
+
+function countActiveSqliteHostLaunches(
+  database: DatabaseSync,
+  integrityKey: Uint8Array,
+): number {
+  const launchRows = database.prepare(
+    "SELECT launch_id, record_json, integrity, revision FROM streaming_host_launches",
+  ).all() as unknown as Array<SqliteSignedRow & { readonly launch_id: string }>;
+  let sessionsById: Map<string, Readonly<StreamingSessionRecord>> | undefined;
+  const readPairedSession = (sessionId: string): Readonly<StreamingSessionRecord> | undefined => {
+    if (!sessionsById) {
+      sessionsById = new Map();
+      const sessionRows = database.prepare(
+        "SELECT session_id, record_json, integrity, revision FROM streaming_sessions",
+      ).all() as unknown as Array<SqliteSignedRow & { readonly session_id: string }>;
+      for (const sessionRow of sessionRows) {
+        sessionsById.set(
+          sessionRow.session_id,
+          verifySqliteStreamingSessionRow(sessionRow.session_id, sessionRow, integrityKey),
+        );
+      }
+    }
+    return sessionsById.get(sessionId);
+  };
+  let active = 0;
+  for (const row of launchRows) {
+    const record = verifySqliteHostLaunchRow(row.launch_id, row, integrityKey);
+    if (record.state === "released") continue;
+    if (record.state === "handed_off") {
+      const pairedSession = readPairedSession(record.sessionId);
+      assertHostSessionIdentity(record, pairedSession);
+      if (pairedSession?.state === "released") continue;
+    }
+    active += 1;
+  }
+  return active;
+}
+
 export function createInMemoryStreamingSessionStore(
   options: StreamingSessionStoreOptions = {},
 ): StreamingSessionStoreKernel {
@@ -463,7 +596,7 @@ export function createInMemoryStreamingSessionStore(
         }
         return Object.freeze({ record: cloneRecord(existing), won: false });
       }
-      if (records.size >= maxRecords) {
+      if (countActiveStreamingSessions(records.values()) >= maxRecords) {
         throw new StreamingSessionStoreError(
           "capacity_exceeded",
           "Streaming session capacity is full; active ownership was retained.",
@@ -557,23 +690,9 @@ export function openSqliteStreamingSessionStore(
   const read = (sessionId: string): Readonly<StreamingSessionRecord> | undefined => {
     const row = database.prepare(
       "SELECT record_json, integrity, revision FROM streaming_sessions WHERE session_id = ?",
-    ).get(sessionId) as { record_json: string; integrity: string; revision: number } | undefined;
+    ).get(sessionId) as SqliteSignedRow | undefined;
     if (!row) return undefined;
-    const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
-    const expected = Buffer.from(row.integrity, "hex");
-    if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) {
-      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record integrity failed.");
-    }
-    try {
-      const parsed = parseStreamingSessionRecord(JSON.parse(row.record_json));
-      if (parsed.revision !== row.revision) {
-        throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record revision is corrupt.");
-      }
-      return parsed;
-    } catch (error) {
-      if (error instanceof StreamingSessionStoreError) throw error;
-      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record is corrupt.");
-    }
+    return verifySqliteStreamingSessionRow(sessionId, row, integrityKey);
   };
   const writer: StreamingSessionStoreWriter = Object.freeze({
     claim(record: unknown) {
@@ -593,17 +712,32 @@ export function openSqliteStreamingSessionStore(
         "SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_sessions) < ?",
       ).run(sessionId, recordJson, integrity, parsed.revision, maxRecords) as { changes?: number };
       if (result.changes === 1) return Object.freeze({ record: cloneRecord(parsed), won: true });
-      const existing = read(sessionId);
-      if (existing) {
-        if (!sameStreamingSessionIdentity(existing, parsed)) {
-          throw new StreamingSessionStoreError(
-            "identity_conflict",
-            "Streaming session id belongs to a different immutable authority.",
-          );
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = read(sessionId);
+        if (existing) {
+          if (!sameStreamingSessionIdentity(existing, parsed)) {
+            throw new StreamingSessionStoreError(
+              "identity_conflict",
+              "Streaming session id belongs to a different immutable authority.",
+            );
+          }
+          database.exec("COMMIT");
+          return Object.freeze({ record: cloneRecord(existing), won: false });
         }
-        return Object.freeze({ record: cloneRecord(existing), won: false });
+        // Capacity bounds active/unsettled ownership; settled ("released") historical rows remain intact without blocking new sessions.
+        if (countActiveSqliteStreamingSessions(database, integrityKey) >= maxRecords) {
+          throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; active ownership was retained.");
+        }
+        database.prepare(
+          "INSERT INTO streaming_sessions (session_id, record_json, integrity, revision) VALUES (?, ?, ?, ?)",
+        ).run(sessionId, recordJson, integrity, parsed.revision);
+        database.exec("COMMIT");
+        return Object.freeze({ record: cloneRecord(parsed), won: true });
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
       }
-      throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; active ownership was retained.");
     },
     apply(command: unknown) {
       if (readOnly) throw new StreamingSessionStoreError("invalid_record", "Streaming session store is read-only.");
@@ -662,7 +796,7 @@ export function openSqliteStreamingSessionStore(
   const kernel = { store } as StreamingSessionStoreKernel;
   Object.defineProperty(kernel, STORE_WRITER, { value: writer });
   Object.defineProperty(kernel, KERNEL_WRITER, {
-    value: createSqliteHostLaunchWriter(database, integrityKey, writer, maxHostLaunchRecords, maxRecords, maxOutputCheckpointRecords, readOnly, options.adoptionFault, read),
+    value: createSqliteHostLaunchWriter(database, integrityKey, writer, read, maxHostLaunchRecords, maxRecords, maxOutputCheckpointRecords, readOnly, options.adoptionFault),
   });
   return Object.freeze(kernel);
 }
@@ -1640,6 +1774,34 @@ export function validateFinalizedEvidenceObservation(
     ...(final.lossy ? { lossReason: "bounded_output_loss" as const } : {}) };
 }
 
+/** Shared preflight and transactional guard for observing read-only backend quiescence after an unknown outcome. */
+export function validateVerifiedQuiescenceObservation(
+  current: Readonly<StreamingSessionRecord>,
+  input: Record<string, unknown>,
+): void {
+  assertExactKeys(input, new Set(["type", "sessionId", "ownerId", "fencingToken", "expectedRevision", "effectId", "resourceIdentity", "at", "deadlineAt"]), "verified quiescence observation");
+  const at = assertTimestamp(input.at, "at");
+  if (input.type !== "observe_verified_quiescence" || input.sessionId !== current.sessionId ||
+      input.ownerId !== current.ownerId || input.fencingToken !== current.fencingToken || input.expectedRevision !== current.revision ||
+      at >= Date.parse(current.leaseExpiresAt) || at >= assertTimestamp(input.deadlineAt, "deadlineAt")) {
+    throw new StreamingSessionStoreError("invalid_effect", "Verified quiescence observation authority is stale.");
+  }
+  const cleanup = current.effects.find((effect) => effect.kind === "cleanup");
+  const facts = cleanup?.progress?.resources;
+  const fact = facts?.[0];
+  if (current.state !== "cleanup_blocked" || current.cleanupOwner !== "session_authority" ||
+      cleanup?.status !== "blocked" || cleanup.effectId !== input.effectId ||
+      !fact || fact.resource !== "workload_quiescence" || fact.identity !== input.resourceIdentity ||
+      fact.ownerId !== current.ownerId || fact.fencingToken !== current.fencingToken ||
+      fact.status !== "blocked" || fact.blocker?.code !== "workload_outcome_unknown" || fact.attempt || fact.attempts < 1 ||
+      facts!.slice(1).some((candidate) => candidate.status !== "pending")) {
+    throw new StreamingSessionStoreError("invalid_effect", "Verified quiescence observation requires an exact workload_outcome_unknown blocker.");
+  }
+  if (at < Date.parse(cleanup.createdAt) || (cleanup.blockedAt && at < Date.parse(cleanup.blockedAt))) {
+    throw new StreamingSessionStoreError("invalid_effect", "Verified quiescence observation predates its blocker.");
+  }
+}
+
 /** Both backends apply this exact reducer under their authenticated writer. */
 function applyStreamingSessionCommand(
   current: Readonly<StreamingSessionRecord>,
@@ -1661,6 +1823,7 @@ function applyStreamingSessionCommand(
     "expire_cleanup_resource",
     "settle_cleanup_resource",
     "observe_finalized_evidence",
+    "observe_verified_quiescence",
     "retry_cleanup_resource",
     "takeover",
     "acknowledge_cleanup",
@@ -1920,6 +2083,19 @@ function applyStreamingSessionCommand(
         ...effect, status: "pending", blockedAt: undefined,
         progress: { resources: effect.progress!.resources.map((fact) => fact.resource === "evidence" ? {
           ...fact, status: "verified", blocker: undefined, verifiedAt: at, evidence,
+        } : fact) },
+      } : effect),
+    });
+  }
+  if (input.type === "observe_verified_quiescence") {
+    validateVerifiedQuiescenceObservation(current, input);
+    return parseStreamingSessionRecord({
+      ...current, schemaVersion: STREAMING_SESSION_RECORD_VERSION, revision: nextRevision,
+      state: "cleanup_pending", history: [...current.history, { state: "cleanup_pending", at }],
+      effects: currentEffects.map((effect) => effect.effectId === currentCleanup!.effectId ? {
+        ...effect, status: "pending", blockedAt: undefined,
+        progress: { resources: effect.progress!.resources.map((fact) => fact.resource === "workload_quiescence" ? {
+          ...fact, status: "verified", blocker: undefined, verifiedAt: at,
         } : fact) },
       } : effect),
     });
@@ -2303,6 +2479,7 @@ function assertHostLaunchLifecycle(record: Readonly<HostLaunchRecord>): void {
   ]);
   if (record.history[0]?.state !== "prepared") throw new StreamingSessionStoreError("invalid_state", "Host launch history must begin prepared.");
   const pendingTakeovers = [...(record.effects.find((effect) => effect.kind === "cleanup")?.takeovers ?? [])];
+  const cleanupForHistory = record.effects.find((effect) => effect.kind === "cleanup");
   const markerRepeatIndexes: number[] = [];
   // History entries a takeover produced: a late binding's reopening of blocked cleanup is never one of them.
   const takeoverIndexes = new Set<number>();
@@ -2317,8 +2494,15 @@ function assertHostLaunchLifecycle(record: Readonly<HostLaunchRecord>): void {
       (entry.at === record.channelAcquisitionStartedAt || entry.at === record.outputCheckpointCreatedAt)) ||
       (!takeover && prior.state === "cleanup_pending" && entry.state === "cleanup_pending" &&
         entry.at === record.outputCheckpointCreatedAt);
+    const ownerRecoveryRelease = Boolean(
+      cleanupForHistory?.ownerRecovery &&
+      prior.state === "cleanup_blocked" &&
+      entry.state === "released" &&
+      index === record.history.length - 1 &&
+      entry.at === cleanupForHistory.ownerRecovery.acknowledgedAt,
+    );
     if (markerRepeat) markerRepeatIndexes.push(index);
-    if ((!takeover && !markerRepeat && !(allowed.get(prior.state) ?? []).includes(entry.state)) || Date.parse(entry.at) < Date.parse(prior.at)) throw new StreamingSessionStoreError("invalid_state", "Host launch history transition is impossible.");
+    if ((!takeover && !markerRepeat && !ownerRecoveryRelease && !(allowed.get(prior.state) ?? []).includes(entry.state)) || Date.parse(entry.at) < Date.parse(prior.at)) throw new StreamingSessionStoreError("invalid_state", "Host launch history transition is impossible.");
     if (takeover) { takeoverIndexes.add(index); pendingTakeovers.shift(); }
   }
   if (pendingTakeovers.length) throw new StreamingSessionStoreError("invalid_effect", "Host cleanup takeover history is incomplete or out of order.");
@@ -2358,6 +2542,21 @@ function assertHostLaunchLifecycle(record: Readonly<HostLaunchRecord>): void {
   if (cleanup && record.state === "cleanup_pending" && cleanup.status !== "pending") throw new StreamingSessionStoreError("invalid_effect", "Cleanup pending state/effect mismatch.");
   if (cleanup && record.state === "cleanup_blocked" && cleanup.status !== "blocked") throw new StreamingSessionStoreError("invalid_effect", "Cleanup blocked state/effect mismatch.");
   if (cleanup && record.state === "released" && cleanup.status !== "acknowledged") throw new StreamingSessionStoreError("invalid_effect", "Released cleanup state/effect mismatch.");
+  if (cleanup?.ownerRecovery) {
+    if (
+      record.state !== "released" ||
+      cleanup.status !== "acknowledged" ||
+      cleanup.ownerRecovery.acknowledgedAt !== cleanup.acknowledgedAt ||
+      !record.leaseBinding ||
+      record.backendBinding ||
+      record.channelAcquisitionStartedAt ||
+      record.outputCheckpointCreatedAt ||
+      isolate.status !== "acknowledged" ||
+      launch?.status !== "pending"
+    ) {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery cleanup audit metadata violates unbound launch release invariants.");
+    }
+  }
   if (cleanup && !sameCleanupDefinitions(cleanup.resources ?? [], derivedHostCleanupDefinitions(record))) throw new StreamingSessionStoreError("invalid_effect", "Cleanup resource facts do not equal the kernel-derived obligation set.");
   if (cleanup?.resources?.some((resource) => resource.status === "pending") && record.state !== "cleanup_pending") throw new StreamingSessionStoreError("invalid_effect", "Pending cleanup resources require pending cleanup ownership.");
   if (record.state === "cleanup_blocked" && cleanup?.resources?.every((resource) => resource.status === "succeeded")) throw new StreamingSessionStoreError("invalid_effect", "Blocked cleanup must retain an unresolved resource.");
@@ -2584,11 +2783,14 @@ function adoptedTakeoverCommand(command: unknown): Record<string, unknown> {
 }
 
 function readSqliteOutputCheckpoint(database: DatabaseSync, integrityKey: Uint8Array, sessionId: string): Readonly<OutputCheckpointRecord> | undefined {
-  const row = database.prepare("SELECT record_json, integrity, revision FROM streaming_output_checkpoints WHERE session_id = ?").get(sessionId) as { record_json: string; integrity: string; revision: number } | undefined;
+  const row = database.prepare("SELECT record_json, integrity, revision FROM streaming_output_checkpoints WHERE session_id = ?").get(sessionId) as SqliteSignedRow | undefined;
   if (!row) return undefined;
   const actual = createHmac("sha256", integrityKey).update(row.record_json).digest(); const expected = Buffer.from(row.integrity, "hex");
   if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint integrity failed.");
-  const parsed = parseOutputCheckpointRecord(JSON.parse(row.record_json)); if (parsed.revision !== row.revision) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint revision is corrupt."); return parsed;
+  const parsed = parseOutputCheckpointRecord(JSON.parse(row.record_json));
+  if (parsed.sessionId !== sessionId) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint id is corrupt.");
+  if (parsed.revision !== row.revision) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint revision is corrupt.");
+  return parsed;
 }
 
 function createHostLaunchWriter(
@@ -2610,7 +2812,9 @@ function createHostLaunchWriter(
         if (canonicalJson(existing) !== canonicalJson(parsed)) throw new StreamingSessionStoreError("identity_conflict", "Host launch identity conflicts.");
         return Object.freeze({ record: cloneHostLaunchRecord(existing), won: false });
       }
-      if (records.size >= capacity) throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
+      if (countActiveHostLaunches(records.values(), (sessionId) => sessions.get(sessionId)) >= capacity) {
+        throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
+      }
       records.set(parsed.launchId, parsed);
       return Object.freeze({ record: cloneHostLaunchRecord(parsed), won: true });
     },
@@ -2645,7 +2849,9 @@ function createHostLaunchWriter(
         if (handed.state !== "handed_off") throw new StreamingSessionStoreError("invalid_state", "Adoption pair is impossible.");
         return Object.freeze({ launch: cloneHostLaunchRecord(handed), session: cloneRecord(existing) });
       }
-      if (sessions.size >= sessionCapacity) throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; host ownership was retained.");
+      if (countActiveStreamingSessions(sessions.values()) >= sessionCapacity) {
+        throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; host ownership was retained.");
+      }
       const handed = handoffHostLaunch(launch, input.at);
       sessions.set(session.sessionId, session);
       records.set(launch.launchId, handed);
@@ -2724,12 +2930,12 @@ function createSqliteHostLaunchWriter(
   database: DatabaseSync,
   integrityKey: Uint8Array,
   sessionWriter: StreamingSessionStoreWriter,
+  readSession: (sessionId: string) => Readonly<StreamingSessionRecord> | undefined,
   capacity: number,
   sessionCapacity: number,
   outputCapacity: number,
   readOnly: boolean,
   adoptionFault?: SqliteStreamingSessionStoreOptions["adoptionFault"],
-  readSession?: (sessionId: string) => Readonly<StreamingSessionRecord> | undefined,
 ): StreamingSessionKernelWriter {
   return Object.freeze({
     ...sessionWriter,
@@ -2742,12 +2948,25 @@ function createSqliteHostLaunchWriter(
       const result = database.prepare("INSERT OR IGNORE INTO streaming_host_launches (launch_id, record_json, integrity, revision) SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_host_launches) < ?")
         .run(parsed.launchId, json, integrity, parsed.revision, capacity) as { changes?: number };
       if (result.changes === 1) return Object.freeze({ record: cloneHostLaunchRecord(parsed), won: true });
-      const existing = readSqliteHostLaunch(database, integrityKey, parsed.launchId);
-      if (existing) {
-        if (canonicalJson(existing) !== canonicalJson(parsed)) throw new StreamingSessionStoreError("identity_conflict", "Host launch identity conflicts.");
-        return Object.freeze({ record: cloneHostLaunchRecord(existing), won: false });
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = readSqliteHostLaunch(database, integrityKey, parsed.launchId);
+        if (existing) {
+          if (canonicalJson(existing) !== canonicalJson(parsed)) throw new StreamingSessionStoreError("identity_conflict", "Host launch identity conflicts.");
+          database.exec("COMMIT");
+          return Object.freeze({ record: cloneHostLaunchRecord(existing), won: false });
+        }
+        if (countActiveSqliteHostLaunches(database, integrityKey) >= capacity) {
+          throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
+        }
+        database.prepare("INSERT INTO streaming_host_launches (launch_id, record_json, integrity, revision) VALUES (?, ?, ?, ?)")
+          .run(parsed.launchId, json, integrity, parsed.revision);
+        database.exec("COMMIT");
+        return Object.freeze({ record: cloneHostLaunchRecord(parsed), won: true });
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
       }
-      throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
     },
     transitionLaunch(command: unknown) {
       if (readOnly) throw new StreamingSessionStoreError("invalid_record", "Streaming session store is read-only.");
@@ -2781,24 +3000,34 @@ function createSqliteHostLaunchWriter(
         const durableLaunch = readSqliteHostLaunch(database, integrityKey, input.launchId);
         if (durableLaunch?.state === "handed_off") {
           assertAdoptionPair(durableLaunch, session);
-          const row = database.prepare("SELECT record_json FROM streaming_sessions WHERE session_id = ?").get(session.sessionId) as { record_json: string } | undefined;
-          if (!row || canonicalJson(parseStreamingSessionRecord(JSON.parse(row.record_json))) !== canonicalJson(session)) throw new StreamingSessionStoreError("identity_conflict", "Handed-off adoption pair is corrupt.");
+          const existingSession = readSession(session.sessionId);
+          if (!existingSession || canonicalJson(existingSession) !== canonicalJson(session)) {
+            throw new StreamingSessionStoreError("identity_conflict", "Handed-off adoption pair is corrupt.");
+          }
           database.exec("COMMIT"); committed = true;
-          return Object.freeze({ launch: cloneHostLaunchRecord(durableLaunch), session: cloneRecord(session) });
+          return Object.freeze({ launch: cloneHostLaunchRecord(durableLaunch), session: cloneRecord(existingSession) });
         }
         const launch = requiredAdoptionLaunch(durableLaunch, input);
         assertAdoptionPair(launch, session);
         assertAdoptionOutput(session, readSqliteOutputCheckpoint(database, integrityKey, session.sessionId));
+        const existingSession = readSession(session.sessionId);
+        if (existingSession) {
+          if (canonicalJson(existingSession) !== canonicalJson(session)) {
+            throw new StreamingSessionStoreError("identity_conflict", "Session collision retained host ownership.");
+          }
+          throw new StreamingSessionStoreError("invalid_state", "Adoption pair is impossible.");
+        }
+        const totalSessions = (database.prepare("SELECT COUNT(*) AS count FROM streaming_sessions").get() as { count: number }).count;
+        if (totalSessions >= sessionCapacity && countActiveSqliteStreamingSessions(database, integrityKey) >= sessionCapacity) {
+          throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; host ownership was retained.");
+        }
         const sessionJson = JSON.stringify(session);
         const sessionIntegrity = createHmac("sha256", integrityKey).update(sessionJson).digest("hex");
         adoptionFault?.("before_session_insert");
-        const inserted = database.prepare("INSERT OR IGNORE INTO streaming_sessions (session_id, record_json, integrity, revision) SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_sessions) < ?")
-          .run(session.sessionId, sessionJson, sessionIntegrity, session.revision, sessionCapacity) as { changes?: number };
+        const inserted = database.prepare("INSERT INTO streaming_sessions (session_id, record_json, integrity, revision) VALUES (?, ?, ?, ?)")
+          .run(session.sessionId, sessionJson, sessionIntegrity, session.revision) as { changes?: number };
+        if (inserted.changes !== 1) throw new StreamingSessionStoreError("identity_conflict", "Session collision retained host ownership.");
         adoptionFault?.("after_session_insert");
-        if (inserted.changes !== 1) {
-          const row = database.prepare("SELECT record_json FROM streaming_sessions WHERE session_id = ?").get(session.sessionId) as { record_json: string } | undefined;
-          if (!row || canonicalJson(parseStreamingSessionRecord(JSON.parse(row.record_json))) !== canonicalJson(session)) throw new StreamingSessionStoreError("identity_conflict", "Session collision retained host ownership.");
-        }
         const handed = handoffHostLaunch(launch, input.at);
         const launchJson = JSON.stringify(handed);
         const launchIntegrity = createHmac("sha256", integrityKey).update(launchJson).digest("hex");
@@ -2863,7 +3092,7 @@ function createSqliteHostLaunchWriter(
       try {
         const current = readSqliteHostLaunch(database, integrityKey, launchId);
         const existing = readSqliteOutputCheckpoint(database, integrityKey, parsed.sessionId);
-        const host = bootstrapHostCleanupCheckpoint(current, input, parsed, existing, Boolean(readSession?.(parsed.sessionId)));
+        const host = bootstrapHostCleanupCheckpoint(current, input, parsed, existing, Boolean(readSession(parsed.sessionId)));
         if (existing) { database.exec("COMMIT"); return Object.freeze({ host: cloneHostLaunchRecord(host), record: cloneOutputCheckpoint(existing), won: false }); }
         const outputJson = JSON.stringify(parsed); const outputIntegrity = createHmac("sha256", integrityKey).update(outputJson).digest("hex");
         const inserted = database.prepare("INSERT INTO streaming_output_checkpoints (session_id, record_json, integrity, revision) SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_output_checkpoints) < ?").run(parsed.sessionId, outputJson, outputIntegrity, parsed.revision, outputCapacity) as { changes?: number };
@@ -2894,7 +3123,7 @@ function createSqliteHostLaunchWriter(
       database.exec("BEGIN IMMEDIATE");
       try {
       const current = readSqliteOutputCheckpoint(database, integrityKey, sessionId);
-      const session = readSession?.(sessionId);
+      const session = readSession(sessionId);
       const host = typeof input.launchId === "string" ? readSqliteHostLaunch(database, integrityKey, input.launchId) : undefined;
       const nextHost = outputDeletionDestination(current, input, session, host);
       if (!current) { database.exec("COMMIT"); return; }
@@ -2929,14 +3158,9 @@ function createSqliteHostLaunchWriter(
 
 function readSqliteHostLaunch(database: DatabaseSync, integrityKey: Uint8Array, launchId: string): Readonly<HostLaunchRecord> | undefined {
   const row = database.prepare("SELECT record_json, integrity, revision FROM streaming_host_launches WHERE launch_id = ?")
-    .get(launchId) as { record_json: string; integrity: string; revision: number } | undefined;
+    .get(launchId) as SqliteSignedRow | undefined;
   if (!row) return undefined;
-  const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
-  const expected = Buffer.from(row.integrity, "hex");
-  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) throw new StreamingSessionStoreError("invalid_record", "Host launch integrity failed.");
-  const parsed = parseHostLaunchRecord(JSON.parse(row.record_json));
-  if (parsed.revision !== row.revision) throw new StreamingSessionStoreError("invalid_record", "Host launch revision is corrupt.");
-  return parsed;
+  return verifySqliteHostLaunchRow(launchId, row, integrityKey);
 }
 
 function hostCleanupBootstrapCommand(command: unknown): Record<string, unknown> {
@@ -2986,14 +3210,14 @@ function assertHostOutputCheckpointLink(record: Readonly<HostLaunchRecord>, chec
 
 function applyHostLaunchCommand(current: Readonly<HostLaunchRecord>, input: Record<string, unknown>): Readonly<HostLaunchRecord> {
   assertNoForbiddenDurableValues(input);
-  const extraKeys: Record<string, readonly string[]> = { bind_isolation: ["lease"], bind_cleanup_isolation: ["lease", "resources"], begin_launch: [], bind_backend: ["backendBinding"], bind_cleanup_backend: ["backendBinding"], begin_channel: [], verify_handshake: ["handshakeDigest"], begin_cleanup: ["resources"], settle_cleanup_blocked: ["blocker", "results"], settle_cleanup_cleaned: ["results"], takeover_cleanup: ["newOwnerId", "newFencingToken", "ownerExpiresAt"] };
+  const extraKeys: Record<string, readonly string[]> = { bind_isolation: ["lease"], bind_cleanup_isolation: ["lease", "resources"], begin_launch: [], bind_backend: ["backendBinding"], bind_cleanup_backend: ["backendBinding"], begin_channel: [], verify_handshake: ["handshakeDigest"], begin_cleanup: ["resources"], settle_cleanup_blocked: ["blocker", "results"], settle_cleanup_cleaned: ["results"], acknowledge_owner_recovery_cleanup: ["reason"], takeover_cleanup: ["newOwnerId", "newFencingToken", "ownerExpiresAt"] };
   assertExactKeys(input, new Set(["type", "launchId", "ownerId", "fencingToken", "expectedRevision", "at", ...(extraKeys[String(input.type)] ?? [])]), "host launch command");
   const ownerId = requiredText(input.ownerId, "ownerId");
   const fence = requiredPositiveInteger(input.fencingToken, "fencingToken");
   const expectedRevision = requiredNonNegativeInteger(input.expectedRevision, "expectedRevision");
   if (ownerId !== current.ownerId || fence !== current.fencingToken) throw new StreamingSessionStoreError("stale_fence", "Host launch owner/fence is stale.");
   const at = requiredTimestamp(input.at, "at");
-  if (input.type !== "takeover_cleanup" && Date.parse(at) >= Date.parse(current.ownerExpiresAt)) throw new StreamingSessionStoreError("lease_expired", "Host launch owner lease is expired.");
+  if (input.type !== "takeover_cleanup" && input.type !== "acknowledge_owner_recovery_cleanup" && Date.parse(at) >= Date.parse(current.ownerExpiresAt)) throw new StreamingSessionStoreError("lease_expired", "Host launch owner lease is expired.");
   let state: HostLaunchState;
   const additions: {
     leaseBinding?: HostLaunchRecord["leaseBinding"];
@@ -3090,6 +3314,47 @@ function applyHostLaunchCommand(current: Readonly<HostLaunchRecord>, input: Reco
     const resources = settleCleanupResources(effect.resources ?? [], input.results);
     if (resources.some((resource) => resource.status !== "succeeded")) throw new StreamingSessionStoreError("invalid_effect", "Cleanup cannot release with unresolved resources.");
     effects[index] = { ...effect, status: "acknowledged", acknowledgedAt: at, resources };
+  } else if (input.type === "acknowledge_owner_recovery_cleanup") {
+    if (current.state !== "cleanup_blocked") throw new StreamingSessionStoreError("invalid_state", "Owner recovery cleanup requires a blocked host launch.");
+    if (!current.leaseBinding || current.backendBinding || current.channelAcquisitionStartedAt || current.outputCheckpointCreatedAt) {
+      throw new StreamingSessionStoreError("invalid_state", "Owner recovery host launch cleanup applies only to isolated unbound failed launches.");
+    }
+    const isolateEffect = effects.find((effect) => effect.effectId === `isolate:${current.launchId}`);
+    const launchEffect = effects.find((effect) => effect.effectId === `launch:${current.launchId}`);
+    if (isolateEffect?.status !== "acknowledged" || launchEffect?.status !== "pending") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires an acknowledged isolation and pending launch.");
+    }
+    const reason = requiredText(input.reason, "reason").trim();
+    if (!reason || reason.length > 500) throw new StreamingSessionStoreError("invalid_effect", "Owner recovery reason is invalid.");
+    state = "released"; additions.ownerId = "none"; additions.cleanupOwner = "none";
+    const index = effects.findIndex((effect) => effect.kind === "cleanup" && effect.status === "blocked" && effect.ownerId === ownerId && effect.fencingToken === fence);
+    if (index < 0) throw new StreamingSessionStoreError("invalid_effect", "Exact blocked cleanup effect is missing.");
+    const effect = effects[index]!;
+    if (effect.blocker?.code !== "host_outcome_unknown") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires a host_outcome_unknown blocker.");
+    }
+    const existingResources = effect.resources ?? [];
+    const hostResource = existingResources.find((resource) => resource.resource === "host");
+    if (!hostResource || hostResource.status === "succeeded") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires an unresolved host resource.");
+    }
+    if (existingResources.some((resource) => resource.resource !== "host" && resource.status !== "succeeded")) {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery host launch cleanup requires all non-host cleanup resources to be settled.");
+    }
+    const resources = existingResources.map((resource) =>
+      resource.resource === "host"
+        ? Object.freeze({ resource: resource.resource, identity: resource.identity, status: "succeeded" as const, ownerId, fencingToken: fence, attempts: resource.attempts })
+        : resource,
+    );
+    effects[index] = {
+      ...effect,
+      status: "acknowledged",
+      acknowledgedAt: at,
+      blocker: undefined,
+      blockedAt: undefined,
+      resources,
+      ownerRecovery: Object.freeze({ acknowledgedAt: at, reason }),
+    };
   } else if (input.type === "takeover_cleanup") {
     if (current.state === "handed_off" || current.state === "released") throw new StreamingSessionStoreError("invalid_state", "Inert host ownership cannot be taken over.");
     if (Date.parse(at) < Date.parse(current.ownerExpiresAt)) throw new StreamingSessionStoreError("lease_not_expired", "Host cleanup owner has not expired.");
@@ -3160,7 +3425,7 @@ function acknowledgeHostEffect(effects: HostLaunchEffect[], effectId: string, at
 }
 
 function parseHostLaunchEffect(value: unknown): HostLaunchEffect {
-  assertExactKeys(value, new Set(["effectId", "kind", "status", "ownerId", "fencingToken", "createdAt", "acknowledgedAt", "blockedAt", "blocker", "originOwnerId", "originFencingToken", "takeovers", "resources"]), "host launch effect");
+  assertExactKeys(value, new Set(["effectId", "kind", "status", "ownerId", "fencingToken", "createdAt", "acknowledgedAt", "blockedAt", "blocker", "originOwnerId", "originFencingToken", "takeovers", "resources", "ownerRecovery"]), "host launch effect");
   const entry = value as Record<string, unknown>;
   for (const key of ["effectId", "ownerId"] as const) requiredText(entry[key], key);
   if (!["isolate", "launch", "handoff", "cleanup"].includes(entry.kind as string) || !["pending", "acknowledged", "blocked"].includes(entry.status as string)) throw new StreamingSessionStoreError("invalid_effect", "Host launch effect is invalid.");
@@ -3168,6 +3433,17 @@ function parseHostLaunchEffect(value: unknown): HostLaunchEffect {
   if (entry.acknowledgedAt !== undefined) requiredTimestamp(entry.acknowledgedAt, "acknowledgedAt");
   if (entry.blockedAt !== undefined) requiredTimestamp(entry.blockedAt, "blockedAt");
   if (entry.blocker !== undefined) parseHostCleanupFailure(entry.blocker);
+  if (entry.ownerRecovery !== undefined) {
+    if (entry.kind !== "cleanup" || entry.status !== "acknowledged") {
+      throw new StreamingSessionStoreError("invalid_effect", "Owner recovery audit metadata requires an acknowledged cleanup effect.");
+    }
+    if (!isObjectRecord(entry.ownerRecovery)) throw new StreamingSessionStoreError("invalid_effect", "Owner recovery audit metadata must be an object.");
+    assertExactKeys(entry.ownerRecovery, new Set(["acknowledgedAt", "reason"]), "host launch owner recovery");
+    const acknowledgedAt = requiredTimestamp(entry.ownerRecovery.acknowledgedAt, "ownerRecovery.acknowledgedAt");
+    const reason = requiredText(entry.ownerRecovery.reason, "ownerRecovery.reason").trim();
+    if (!reason || reason.length > 500) throw new StreamingSessionStoreError("invalid_effect", "Owner recovery reason is invalid.");
+    parsed = { ...parsed, ownerRecovery: Object.freeze({ acknowledgedAt, reason }) };
+  }
   if (entry.kind === "cleanup") {
     let priorOwner = requiredText(entry.originOwnerId, "originOwnerId"); let priorFence = requiredPositiveInteger(entry.originFencingToken, "originFencingToken");
     if (!Array.isArray(entry.takeovers) || entry.takeovers.length > 32) throw new StreamingSessionStoreError("invalid_effect", "Cleanup takeover provenance is invalid.");

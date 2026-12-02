@@ -55,7 +55,7 @@ export function createManagedProcessTools(
   };
   const tools: NativeTool<Input>[] = [
     {
-      definition: definition("process.start", `Start a durable background process from a command line, or a program with args. Optionally wait in the same call (until/waitMs) for readiness: a port, a pattern, a prompt or exit. When a task has a job that takes a minute or more (a long test suite, a build, a slow script), start it here as your first action after reading the task, before every other step, even ones listed before it; do the other steps while it runs. Read its output with ${name("process.read_output")} and its processId; until {exit: true} waits for it to finish.`, false, "external"),
+      definition: definition("process.start", `Start a durable background process from a command line, or a program with args. Optionally wait in the same call (until/waitMs) for readiness: a port, a pattern, a prompt or exit. When a task has a job that takes a minute or more (a long test suite, a build, a slow script), start it here as your first action after reading the task, before every other step, even ones listed before it; do the other steps while it runs. Read its output with ${name("process.read_output")} and its processId; until {exit: true} waits for it to finish. Never call ${name("process.start")} repeatedly for the same command while an earlier copy is still running (status: "running") — wait on the existing processId with ${name("process.read_output")} (until: {exit: true}, waitMs) or check it with ${name("process.poll")}.`, false, "external"),
       validate: validateStart,
       assessAccess: (input) => ({
         capability: "process.start",

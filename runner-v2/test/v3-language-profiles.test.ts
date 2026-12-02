@@ -728,6 +728,38 @@ test("V3 profile carries walk truncation and refuses a clean inventory", async (
   }
 });
 
+test("V3 profile skips fallback language inventory truncation when aiboard-validation.json declares checks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-v3-deep-declared-"));
+  try {
+    let deep = root;
+    for (let level = 0; level < 10; level += 1) {
+      deep = join(deep, `d${level}`);
+      mkdirSync(deep, { recursive: true });
+    }
+    writeFileSync(join(deep, "pom.xml"), "<project></project>");
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "declared-app", scripts: { build: "echo build" } }));
+    writeFileSync(join(root, "aiboard-validation.json"), JSON.stringify({
+      version: 2,
+      checks: [
+        { id: "tests", label: "Unit tests", kind: "tests", mandatory: false, run: { executable: "node", args: ["--test"] } },
+      ],
+    }));
+    await runGit({ cwd: root, args: ["init", "-b", "main"] });
+    await runGit({ cwd: root, args: ["add", "-A"] });
+    await runGit({ cwd: root, args: ["commit", "-m", "deep declared fixture"] });
+    const revision = (await runGit({ cwd: root, args: ["rev-parse", "HEAD"] })).stdout.trim();
+    const profile = await inspectFinalVerificationExecutionProfile({
+      repositoryRoot: root,
+      targetRevision: revision,
+      execute: runGit,
+    });
+    assert.equal(profile.inventoryIncomplete, undefined, "declared v2 checks are authoritative and must not fail on fallback walk depth");
+    assert.equal(profile.projectChecks?.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("V3 profile keeps oversized-marker tests uncertain without a descriptor", async () => {
   const padded = `${CSPROJ_TEST}\n<!--${"x".repeat(140000)}-->\n`;
   assert.ok(Buffer.byteLength(padded, "utf8") > 131072);

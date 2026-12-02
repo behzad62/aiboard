@@ -39,6 +39,7 @@ import {
   saveModelMetadataOverrides,
   getModelMetadataOverrides,
   fetchChatGPTAccountStatus,
+  switchChatGPTAccount,
   getLauncherAccountRunnerConnection,
   type ChatGPTAccountStatus,
   type OpenRouterCatalogModel,
@@ -177,9 +178,16 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
   const [loading, setLoading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [deviceLoginPrompt, setDeviceLoginPrompt] = useState<DeviceLoginPrompt | null>(null);
+  const [chatgptLoginPrompt, setChatgptLoginPrompt] = useState<{
+    url: string;
+    copied: boolean;
+    startedAccountId: string | null;
+    startedUpdatedAt: string | null;
+  } | null>(null);
   const [chatgptAccount, setChatgptAccount] = useState("current");
   const [chatgptStatus, setChatgptStatus] = useState<ChatGPTAccountStatus | null>(null);
   const [chatgptStatusError, setChatgptStatusError] = useState<string | null>(null);
@@ -246,6 +254,51 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
     window.addEventListener("focus", refresh);
     return () => { controller.abort(); window.removeEventListener("focus", refresh); };
   }, [provider.providerId, provider.keyHint]);
+
+  useEffect(() => {
+    if (provider.providerId !== "chatgpt" || !chatgptLoginPrompt) return;
+    const peer = getLauncherAccountRunnerConnection();
+    const url = peer?.baseURL ?? "";
+    const token = peer?.runnerToken ?? "";
+    if (!url || !token) return;
+    const controller = new AbortController();
+    const deadline = Date.now() + 5 * 60_000;
+    const timer = window.setInterval(async () => {
+      if (controller.signal.aborted || Date.now() > deadline) {
+        window.clearInterval(timer);
+        return;
+      }
+      try {
+        const status = await fetchChatGPTAccountStatus(url, token, controller.signal);
+        if (controller.signal.aborted) return;
+        setChatgptStatus(status);
+        setChatgptStatusError(null);
+        const changed =
+          status.accountId !== chatgptLoginPrompt.startedAccountId ||
+          status.updatedAt !== chatgptLoginPrompt.startedUpdatedAt;
+        if (status.lastCallbackError) {
+          setChatgptLoginPrompt(null);
+          setMessage(`ChatGPT login failed: ${status.lastCallbackError}`);
+          window.clearInterval(timer);
+        } else if (status.loginPending === false && changed) {
+          setChatgptLoginPrompt(null);
+          setChatgptAccount("current");
+          setMessage(
+            status.connected
+              ? `Connected ChatGPT account: ${status.email ?? status.accountId ?? "ready"}.`
+              : status.message ?? "ChatGPT sign-in finished. Click Test connection."
+          );
+          window.clearInterval(timer);
+        }
+      } catch {
+        // Keep polling while the user completes OAuth in another browser tab.
+      }
+    }, 2_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [provider.providerId, chatgptLoginPrompt]);
 
   useEffect(() => {
     setOpenRouterCatalog([]);
@@ -554,11 +607,37 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
     }
   };
 
+  const switchSavedChatGptAccount = async () => {
+    if (provider.providerId !== "chatgpt") return;
+    if (chatgptAccount === "current" || chatgptAccount === "new") return;
+    setSwitchingAccount(true);
+    setMessage(null);
+    setChatgptLoginPrompt(null);
+    try {
+      const launcherAccount = getLauncherAccountRunnerConnection();
+      const runnerBaseURL = (launcherAccount?.baseURL ?? "").trim().replace(/\/$/, "");
+      const runnerToken = (launcherAccount?.runnerToken ?? "").trim();
+      if (!runnerBaseURL || !runnerToken) {
+        throw new Error("Connect AI Board first: run `aiboard` in a project folder and open the link it prints. It starts the account runner for you.");
+      }
+      const nextStatus = await switchChatGPTAccount(runnerBaseURL, runnerToken, chatgptAccount);
+      setChatgptStatus(nextStatus);
+      setChatgptStatusError(null);
+      setChatgptAccount("current");
+      setMessage(`Switched ChatGPT account to ${nextStatus.email ?? nextStatus.accountId ?? chatgptAccount}. Click Test connection to refresh models.`);
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not switch ChatGPT account");
+    } finally {
+      setSwitchingAccount(false);
+    }
+  };
+
   const loginAccountProvider = async () => {
     if (!accountRunner) return;
     setLoggingIn(true);
     setMessage(null);
     setDeviceLoginPrompt(null);
+    setChatgptLoginPrompt(null);
     try {
       // The account peer that `aiboard` started, from the launcher's connection (OD-32).
       const launcherAccount = getLauncherAccountRunnerConnection();
@@ -567,7 +646,9 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
       if (!runnerBaseURL || !runnerToken) {
         throw new Error("Connect AI Board first: run `aiboard` in a project folder and open the link it prints. It starts the account runner for you.");
       }
-      if (provider.providerId === "chatgpt") await fetchChatGPTAccountStatus(runnerBaseURL, runnerToken);
+      const beforeStatus = provider.providerId === "chatgpt"
+        ? await fetchChatGPTAccountStatus(runnerBaseURL, runnerToken)
+        : null;
 
       const response = await fetch(`${runnerBaseURL}/providers/${accountRunner.path}/login`, {
         method: "POST",
@@ -601,6 +682,14 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
         });
       }
       const loginUrl = data.verificationUrl ?? data.url;
+      if (provider.providerId === "chatgpt" && loginUrl) {
+        setChatgptLoginPrompt({
+          url: loginUrl,
+          copied: false,
+          startedAccountId: beforeStatus?.accountId ?? null,
+          startedUpdatedAt: beforeStatus?.updatedAt ?? null,
+        });
+      }
       if (loginUrl) window.open(loginUrl, "_blank", "noopener,noreferrer");
       setMessage(
         [
@@ -617,6 +706,17 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
       setMessage(err instanceof Error ? err.message : "Login failed");
     } finally {
       setLoggingIn(false);
+    }
+  };
+
+  const copyChatGptLoginUrl = async () => {
+    if (!chatgptLoginPrompt) return;
+    try {
+      await navigator.clipboard.writeText(chatgptLoginPrompt.url);
+      setChatgptLoginPrompt({ ...chatgptLoginPrompt, copied: true });
+      setMessage("Copied ChatGPT sign-in URL. Open it in Chrome or Edge if the popup stalls on Continue.");
+    } catch {
+      setMessage("Copy failed. Select and copy the sign-in URL below.");
     }
   };
 
@@ -843,11 +943,47 @@ export function ApiKeyForm({ provider, onSaved, onDraftChange }: ApiKeyFormProps
               type="button"
               variant="secondary"
               onClick={loginAccountProvider}
-              disabled={loggingIn || loading || testing}
+              disabled={loggingIn || switchingAccount || loading || testing}
             >
               {loggingIn ? "Starting login..." : accountRunner.loginLabel}
             </Button>
+            {provider.providerId === "chatgpt" &&
+              chatgptAccount !== "current" &&
+              chatgptAccount !== "new" &&
+              chatgptAccount !== chatgptStatus?.accountId && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={switchSavedChatGptAccount}
+                  disabled={switchingAccount || loggingIn || loading || testing}
+                >
+                  {switchingAccount ? "Switching account..." : "Switch account"}
+                </Button>
+              )}
           </div>
+          {chatgptLoginPrompt && (
+            <div className="mt-3 space-y-2 rounded-md border bg-background/80 p-3 text-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-medium text-muted-foreground">
+                  ChatGPT sign-in link (waiting for callback...)
+                </p>
+                <Button type="button" variant="outline" size="sm" onClick={copyChatGptLoginUrl}>
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  {chatgptLoginPrompt.copied ? "Copied" : "Copy sign-in link"}
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                If the OpenAI consent page stalls on Continue in an embedded browser popup, copy this link and open it in Chrome or Edge.
+              </p>
+              <Input
+                readOnly
+                value={chatgptLoginPrompt.url}
+                aria-label="ChatGPT sign-in URL"
+                className="font-mono text-xs"
+                onFocus={(event) => event.currentTarget.select()}
+              />
+            </div>
+          )}
           {deviceLoginPrompt && (
             <div className="mt-3 flex flex-wrap items-center gap-3 rounded-md border bg-background/80 p-3 text-foreground">
               <div>

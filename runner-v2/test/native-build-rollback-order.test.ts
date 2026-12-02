@@ -78,3 +78,53 @@ test("persistent rollback failure preserves factory prerequisites for a later cl
   await factory.close();
   assert.equal(closed.length, 5);
 });
+
+test("handle close retires live execution and inspection before durable stores and retains stores on live close failure", async () => {
+  const stack = new CleanupStack();
+  const closed: string[] = [];
+  let failBinding = true;
+  let failInspection = true;
+  stack.add("execution_host_binding", () => {
+    if (failBinding) throw new Error("execution binding cleanup failed");
+    closed.push("execution_host_binding");
+  }, true);
+  stack.add("mcp_manager", () => { closed.push("mcp_manager"); }, true);
+  stack.add("capabilities", () => { closed.push("capabilities"); }, true);
+  stack.add("evidence_store", () => { closed.push("evidence_store"); }, true);
+  stack.add("scheduler_store", () => { closed.push("scheduler_store"); }, true);
+  stack.add("session_store", () => { closed.push("session_store"); }, true);
+  stack.add("tool_ledger", () => { closed.push("tool_ledger"); }, true);
+  stack.add("budget_ledger", () => { closed.push("budget_ledger"); }, true);
+  stack.add("process_inspection", () => {
+    if (failInspection) throw new Error("inspection cleanup failed");
+    closed.push("process_inspection");
+  }, true);
+
+  // First attempt fails at execution_host_binding: process_inspection and all durable SQLite stores stay open.
+  await assert.rejects(stack.close("handle"), /Could not close all native Build handle resources/);
+  assert.equal(stack.isComplete("handle"), false);
+  assert.deepEqual(closed, ["capabilities", "mcp_manager"]);
+
+  // Second attempt succeeds on execution_host_binding but fails at process_inspection: durable SQLite stores still stay open.
+  failBinding = false;
+  await assert.rejects(stack.close("handle"), /Could not close all native Build handle resources/);
+  assert.equal(stack.isComplete("handle"), false);
+  assert.deepEqual(closed, ["capabilities", "mcp_manager", "execution_host_binding"]);
+
+  // Third attempt succeeds on process_inspection and then closes the durable SQLite stores in reverse acquisition order.
+  failInspection = false;
+  await stack.close("handle");
+  assert.equal(stack.isComplete("handle"), true);
+  assert.deepEqual(closed, [
+    "capabilities",
+    "mcp_manager",
+    "execution_host_binding",
+    "process_inspection",
+    "budget_ledger",
+    "tool_ledger",
+    "session_store",
+    "scheduler_store",
+    "evidence_store",
+  ]);
+});
+

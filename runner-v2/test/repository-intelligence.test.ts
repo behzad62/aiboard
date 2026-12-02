@@ -120,6 +120,41 @@ test("repository snapshots report bounded filesystem fallback semantics", async 
   }
 });
 
+test("repository snapshots scope git ls-files with literal pathPrefix including glob metacharacters", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-repository-prefix-"));
+  try {
+    git(root, "init");
+    mkdirSync(join(root, "routes", "[id]"), { recursive: true });
+    mkdirSync(join(root, "other"), { recursive: true });
+    writeFileSync(join(root, ".gitignore"), "ignored.ts\n");
+    writeFileSync(join(root, "routes", "[id]", "tracked.ts"), "export const tracked = true;\n");
+    writeFileSync(join(root, "routes", "[id]", "untracked.ts"), "export const untracked = true;\n");
+    writeFileSync(join(root, "routes", "[id]", "ignored.ts"), "export const ignored = true;\n");
+    writeFileSync(join(root, "other", "outside.ts"), "export const outside = true;\n");
+    git(root, "add", ".gitignore", "routes/[id]/tracked.ts", "other/outside.ts");
+
+    const intelligence = new RepositoryIntelligence();
+    const scoped = await intelligence.snapshot(root, { pathPrefix: "routes/[id]" });
+    assert.equal(scoped.source, "git");
+    assert.deepEqual(scoped.entries.map((item) => item.path), [
+      "routes/[id]/tracked.ts",
+      "routes/[id]/untracked.ts",
+    ]);
+    assert.equal(entry(scoped, "routes/[id]/tracked.ts").gitState, "tracked");
+    assert.equal(entry(scoped, "routes/[id]/untracked.ts").gitState, "untracked");
+
+    const scopedWithIgnored = await intelligence.snapshot(root, { pathPrefix: "routes/[id]", includeIgnored: true });
+    assert.deepEqual(scopedWithIgnored.entries.map((item) => item.path), [
+      "routes/[id]/ignored.ts",
+      "routes/[id]/tracked.ts",
+      "routes/[id]/untracked.ts",
+    ]);
+    assert.equal(entry(scopedWithIgnored, "routes/[id]/ignored.ts").gitState, "ignored");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function entry(
   snapshot: Awaited<ReturnType<RepositoryIntelligence["snapshot"]>>,
   path: string,

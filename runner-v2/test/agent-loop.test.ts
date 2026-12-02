@@ -13,8 +13,7 @@ import type {
   ModelTurn,
   NativeTool,
 } from "../src/agent-contracts.js";
-import { runAgentLoop } from "../src/agent-loop.js";
-import { compactAgentMessages } from "../src/agent-loop.js";
+import { compactAgentMessages, compactMessagesToSummary, isReadOnlyProcessCommand, runAgentLoop } from "../src/agent-loop.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { createRecordVerificationExpectationsTool } from "../src/verifier-tools.js";
 import type {
@@ -1690,4 +1689,387 @@ test("a session that lives at the byte limit compacts well below it, so its pref
   }
   const changes = prefixes.filter((prefix, index) => index > 0 && prefix !== prefixes[index - 1]).length;
   assert.ok(changes <= 4, `the compacted prefix changed ${changes} times in 40 turns at the limit`);
+});
+
+test("compactMessagesToSummary compacts large pre-plan history once and keeps subsequent prefixes byte-identical", () => {
+  const messages: AgentMessage[] = [
+    { id: "architect-system", role: "system", content: "System policy" },
+    { id: "architect-instructions", role: "system", content: "Project AGENTS.md" },
+    { id: "context:plan-1", role: "user", content: "Planning context" },
+  ];
+  for (let index = 0; index < 30; index += 1) {
+    messages.push({
+      id: `assistant-${index}`,
+      role: "assistant",
+      content: [{ type: "tool_call", callId: `call-${index}`, name: "fs.read", arguments: { path: `src/file-${index}.ts` } }],
+    });
+    messages.push({
+      id: `tool-${index}`,
+      role: "tool",
+      content: { callId: `call-${index}`, toolName: "fs.read", isError: false, content: [{ type: "text", text: "y".repeat(4_000) }] },
+    });
+  }
+  const beforeBytes = Buffer.byteLength(JSON.stringify(messages));
+  assert.ok(beforeBytes > 100 * 1024);
+
+  const first = compactMessagesToSummary(messages, {
+    markerId: "phase-compaction:post-planning",
+    header: "POST_PLANNING_PHASE_COMPACTION (ready plan revision rev-1)",
+    maxSummaryBytes: 16 * 1024,
+    minBytesToCompact: 64 * 1024,
+  });
+  assert.deepEqual(
+    first.map((m) => m.id),
+    ["architect-system", "architect-instructions", "phase-compaction:post-planning"]
+  );
+  const summaryBytes = Buffer.byteLength(JSON.stringify(first[2]));
+  assert.ok(summaryBytes <= 16 * 1024, `expected <= 16 KB summary, got ${summaryBytes}`);
+
+  // Appending post-plan messages and calling again must be a strict no-op (byte-identical prefix).
+  const withPostPlan: AgentMessage[] = [
+    ...first,
+    { id: "context:review-1", role: "user", content: "Review T1" },
+    { id: "assistant-review-1", role: "assistant", content: [{ type: "text", text: "Checking T1" }] },
+  ];
+  const second = compactMessagesToSummary(withPostPlan, {
+    markerId: "phase-compaction:post-planning",
+    header: "POST_PLANNING_PHASE_COMPACTION (ready plan revision rev-1)",
+    maxSummaryBytes: 16 * 1024,
+    minBytesToCompact: 64 * 1024,
+  });
+  assert.deepEqual(second, withPostPlan);
+});
+
+test("runAgentLoop injects DUPLICATE_READ_REMINDER after two identical consecutive read-only turns", async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    definition: {
+      name: "artifact.read",
+      description: "Read artifact slice",
+      readOnly: true,
+      effect: "none",
+      inputSchema: { type: "object", properties: { hash: { type: "string" }, offset: { type: "number" } } },
+    },
+    validate: (input) => ({ ok: true, value: input as { hash: string; offset: number } }),
+    execute: async (input) => ({
+      isError: false,
+      content: [{ type: "text", text: `slice:${input.hash}:${input.offset}` }],
+    }),
+  });
+  registry.register(submitPlanCritiqueTool({
+    critiqueId: "critique-dup",
+    blockingFindingCount: 0,
+  }));
+
+  const model = new ScriptedModel([
+    {
+      blocks: [{ type: "tool_call", callId: "c1", name: "artifact.read", arguments: { hash: "abc", offset: 0 } }],
+      stopReason: "tool_calls",
+    },
+    {
+      blocks: [{ type: "tool_call", callId: "c2", name: "artifact.read", arguments: { offset: 0, hash: "abc" } }],
+      stopReason: "tool_calls",
+    },
+    {
+      blocks: [{ type: "tool_call", callId: "c3", name: "submit_plan_critique", arguments: { findings: [] } }],
+      stopReason: "tool_calls",
+    },
+  ]);
+
+  const result = await runAgentLoop({
+    model,
+    registry,
+    context: {
+      runId: "run_dup",
+      sessionId: "verifier:dup",
+      workspacePath: process.cwd(),
+      actor: { role: "verifier", id: "verifier_1" },
+    },
+    initialMessages: [{ id: "sys", role: "system", content: "Review" }],
+    maxTurns: 6,
+  });
+
+  assert.equal(result.status, "plan_critique_submitted");
+  // Turn 2 saw no reminder (only 1 prior read); turn 3 saw DUPLICATE_READ_REMINDER.
+  assert.equal(
+    model.requests[1]!.messages.some((m) => m.id.startsWith("duplicate-read-reminder:")),
+    false
+  );
+  const reminder = model.requests[2]!.messages.find((m) => m.id.startsWith("duplicate-read-reminder:"));
+  assert.ok(reminder, "expected DUPLICATE_READ_REMINDER on turn 3");
+  assert.match(String(reminder.content), /DUPLICATE_READ_REMINDER/);
+});
+
+test("isReadOnlyProcessCommand classifies inspection shell scripts as read-only and mutations/tests as progress", () => {
+  // Inspection-only shell scripts should be treated as read-only.
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "cd /repo && sed -n '1,80p' runner-v2/src/worker-runtime.ts" } }), true);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "grep -rn 'submit_task' runner-v2/src | head -n 30 2>/dev/null" } }), true);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "git -C /repo status && git log -n 5 --oneline" } }), true);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { command: "ls", args: ["-la", "runner-v2/src"] } }), true);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "find runner-v2/src -name '*.ts' | sort" } }), true);
+
+  // Mutations, redirects, subshells, package managers, and test/build commands must count as progress.
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "sed -i 's/a/b/g' file.ts" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "echo hi > out.txt" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "npm ci --ignore-scripts" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "npx tsx --test runner-v2/test/agent-loop.test.ts" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "git commit -m 'msg'" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "find . -name '*.tmp' -delete" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "process.run", arguments: { script: "echo $(date)" } }), false);
+  assert.equal(isReadOnlyProcessCommand({ name: "fs.edit", arguments: { script: "ls" } }), false);
+});
+
+test("runAgentLoop triggers MECHANICAL_PROGRESS_REMINDER on read-only process.run loops and resets on test/build commands", async () => {
+  const registry = new ToolRegistry();
+  registry.register<{ script: string }>({
+    definition: {
+      name: "process.run",
+      description: "Run shell script",
+      readOnly: false,
+      effect: "workspace",
+      inputSchema: { type: "object", properties: { script: { type: "string" } } },
+    },
+    validate: (input) => ({ ok: true, value: input as { script: string } }),
+    execute: async (input) => ({
+      isError: false,
+      content: [{ type: "text", text: `ran:${input.script}` }],
+    }),
+  });
+  registry.register(submitTool());
+
+  const model = new ScriptedModel([
+    { blocks: [{ type: "tool_call", callId: "p1", name: "process.run", arguments: { script: "sed -n '1,20p' a.ts" } }], stopReason: "tool_calls" },
+    { blocks: [{ type: "tool_call", callId: "p2", name: "process.run", arguments: { script: "grep -n foo a.ts" } }], stopReason: "tool_calls" },
+    // After 2 read-only process.run turns (warnTurns=2), turn 3 should receive MECHANICAL_PROGRESS_REMINDER.
+    // Turn 3 runs a test command (counts as progress), resetting the streak so turn 4 does not suspend.
+    { blocks: [{ type: "tool_call", callId: "p3", name: "process.run", arguments: { script: "npx tsx --test a.test.ts" } }], stopReason: "tool_calls" },
+    { blocks: [{ type: "tool_call", callId: "p4", name: "process.run", arguments: { script: "cat a.ts" } }], stopReason: "tool_calls" },
+    { blocks: [{ type: "tool_call", callId: "p5", name: "submit_task", arguments: { changeSetId: "cs_ok" } }], stopReason: "tool_calls" },
+  ]);
+
+  const result = await runAgentLoop({
+    model,
+    registry,
+    context: context(),
+    initialMessages,
+    maxTurns: 8,
+    readOnlyStall: { warnTurns: 2, suspendTurns: 3 },
+  });
+
+  assert.equal(result.status, "submitted");
+  assert.equal(
+    model.requests[1]!.messages.some((m) => m.id.startsWith("progress-reminder:")),
+    false
+  );
+  const reminder = model.requests[2]!.messages.find((m) => m.id.startsWith("progress-reminder:"));
+  assert.ok(reminder, "expected MECHANICAL_PROGRESS_REMINDER after read-only process.run turns");
+  assert.match(String(reminder.content), /read-only shell commands/);
+});
+
+test("runAgentLoop appends postPendingMessages after interrupted pending tool calls settle", async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    definition: {
+      name: "fs.read",
+      description: "Read file",
+      readOnly: true,
+      effect: "none",
+      inputSchema: { type: "object", properties: { path: { type: "string" } } },
+    },
+    validate: (input) => ({ ok: true, value: input as { path: string } }),
+    execute: async () => ({
+      isError: true,
+      content: [{ type: "text", text: "rework required" }],
+      error: { code: "rework_unchanged_tree", message: "rework required" },
+    }),
+  });
+  registry.register(submitTool());
+
+  const model = new ScriptedModel([
+    {
+      blocks: [{ type: "tool_call", callId: "s1", name: "submit_task", arguments: { changeSetId: "cs_reworked" } }],
+      stopReason: "tool_calls",
+    },
+  ]);
+
+  const result = await runAgentLoop({
+    model,
+    registry,
+    context: context(),
+    initialMessages: [
+      { id: "sys", role: "system", content: "Worker" },
+      { id: "u1", role: "user", content: "Initial context" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: [{ type: "tool_call", callId: "pending_1", name: "fs.read", arguments: { path: "a.ts" } }],
+      },
+    ],
+    postPendingMessages: [
+      { id: "context:updated", role: "user", content: "## REVIEW-FEEDBACK: prior-review-feedback\nFix C2." },
+    ],
+    maxTurns: 4,
+  });
+
+  assert.equal(result.status, "submitted");
+  const roles = model.requests[0]!.messages.map((message) => message.role);
+  assert.deepEqual(roles, ["system", "user", "assistant", "tool", "user"]);
+  assert.equal(model.requests[0]!.messages[4]!.id, "context:updated");
+});
+
+test("runAgentLoop heals displaced tool_result past intervening user message and defers trailing user on pending tool_call", async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    definition: {
+      name: "fs.read",
+      description: "Read file",
+      readOnly: true,
+      effect: "none",
+      inputSchema: { type: "object", properties: { path: { type: "string" } } },
+    },
+    validate: (input) => ({ ok: true, value: input as { path: string } }),
+    execute: async () => ({
+      isError: false,
+      content: [{ type: "text", text: "settled after restart" }],
+    }),
+  });
+  registry.register(submitTool());
+
+  // Case 1: checkpoint already persisted assistant(tool_call) -> user(context) -> tool(tool_result)
+  const healedModel = new ScriptedModel([
+    {
+      blocks: [{ type: "tool_call", callId: "s1", name: "submit_task", arguments: { changeSetId: "cs_healed" } }],
+      stopReason: "tool_calls",
+    },
+  ]);
+  const healed = await runAgentLoop({
+    model: healedModel,
+    registry,
+    context: context(),
+    initialMessages: [
+      { id: "sys", role: "system", content: "Architect" },
+      { id: "u1", role: "user", content: "Initial context" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: [{ type: "tool_call", callId: "toolu_interrupted", name: "fs.read", arguments: { path: "a.ts" } }],
+      },
+      { id: "note:displaced", role: "user", content: "User note inserted before tool_result" },
+      {
+        id: "t1",
+        role: "tool",
+        content: { callId: "toolu_interrupted", toolName: "fs.read", isError: true, content: [{ type: "text", text: "interrupted" }] },
+      },
+    ],
+    postPendingMessages: [
+      { id: "context:new", role: "user", content: "New guidance context" },
+    ],
+    maxTurns: 4,
+  });
+  assert.equal(healed.status, "submitted");
+  assert.deepEqual(
+    healedModel.requests[0]!.messages.map((m) => `${m.role}:${m.id}`),
+    ["system:sys", "user:u1", "assistant:a1", "tool:t1", "user:note:displaced", "user:context:new"],
+  );
+
+  // Case 2: caller appended user message directly to initialMessages after an unsettled tool_call
+  const deferredModel = new ScriptedModel([
+    {
+      blocks: [{ type: "tool_call", callId: "s2", name: "submit_task", arguments: { changeSetId: "cs_deferred" } }],
+      stopReason: "tool_calls",
+    },
+  ]);
+  const deferred = await runAgentLoop({
+    model: deferredModel,
+    registry,
+    context: context(),
+    initialMessages: [
+      { id: "sys", role: "system", content: "Architect" },
+      { id: "u1", role: "user", content: "Initial context" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: [{ type: "tool_call", callId: "toolu_pending", name: "fs.read", arguments: { path: "a.ts" } }],
+      },
+      { id: "context:trailing", role: "user", content: "Appended before pending settled" },
+    ],
+    maxTurns: 4,
+  });
+  assert.equal(deferred.status, "submitted");
+  assert.deepEqual(
+    deferredModel.requests[0]!.messages.map((m) => m.role),
+    ["system", "user", "assistant", "tool", "user"],
+  );
+  assert.equal(deferredModel.requests[0]!.messages[4]!.id, "context:trailing");
+});
+
+test("architectExecutionCompactionEpoch advances across settled reviews, accepted tasks, boundary resolutions, and guidance", async () => {
+  const { architectExecutionCompactionEpoch } = await import("../src/native-architect-runtime.js");
+  const base = {
+    reviewHistory: { T1: [{ decision: "approved" }] },
+    delivery: {
+      taskAcceptances: { T1: { taskId: "T1" } },
+      boundaries: { T1: [{ resolution: { resolution: "recheck" }, resolutionHistory: [{ resolution: "recheck" }] }] },
+    },
+    userGuidance: {
+      g1: { status: "acknowledged" },
+      g2: { status: "pending" },
+    },
+  } as unknown as Parameters<typeof architectExecutionCompactionEpoch>[0];
+  const epoch = architectExecutionCompactionEpoch(base);
+  assert.equal(epoch.decidedReviews, 1);
+  assert.equal(epoch.acceptedTasks, 1);
+  assert.equal(epoch.boundaryResolutions, 2);
+  assert.equal(epoch.acknowledgedGuidance, 1);
+  assert.equal(epoch.total, 5);
+  assert.equal(epoch.markerId, "phase-compaction:execution:r1:a1:b2:g1");
+});
+
+test("read_only_stall warning states exact suspension cutoff and emits one final warning with 3 turns left", async () => {
+  const registry = new ToolRegistry();
+  registry.register(textTool("read_file", "content"));
+  registry.register(mutationTool());
+  registry.register(submitTool());
+  const model = new ScriptedModel(
+    Array.from({ length: 10 }, (_, index) => ({
+      blocks: [{
+        type: "tool_call" as const,
+        callId: `cutoff_read_${index}`,
+        name: "read_file",
+        arguments: { offset: index },
+      }],
+      stopReason: "tool_calls" as const,
+    })),
+  );
+  const result = await runAgentLoop({
+    model,
+    registry,
+    context: context(),
+    initialMessages,
+    readOnlyStall: { warnTurns: 4, suspendTurns: 10 },
+  });
+  assert.equal(result.status, "suspended");
+  assert.equal(result.reason, "read_only_stall");
+  assert.equal(model.requests.length, 10);
+
+  // Initial warning after turn 4 states exact remaining turns (6) and cutoff (10).
+  const initial = model.requests[4]!.messages.find((m) => m.id === "progress-reminder:4");
+  assert.ok(initial, "expected initial progress reminder after warnTurns=4");
+  assert.match(String(initial.content), /after 6 more read-only turns \(at 10 consecutive turns\)/);
+
+  // Final warning appears once after turn 7 (3 remaining) and does not repeat on turns 8-9.
+  assert.equal(
+    model.requests[6]!.messages.some((m) => m.id.startsWith("progress-reminder:final:")),
+    false,
+    "final warning should not fire with 4 turns remaining"
+  );
+  const finalWarn = model.requests[7]!.messages.find((m) => m.id === "progress-reminder:final:7");
+  assert.ok(finalWarn, "expected final warning with 3 turns remaining");
+  assert.match(String(finalWarn.content), /FINAL WARNING/);
+  assert.match(String(finalWarn.content), /Only 3 read-only turns remain/);
+  assert.equal(
+    model.requests[9]!.messages.filter((m) => m.id.startsWith("progress-reminder:final:")).length,
+    1,
+    "final warning fires once per streak"
+  );
 });

@@ -12,6 +12,10 @@ import Link from "next/link";
 import {
   Activity,
   ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  ClipboardList,
   FileCode2,
   LayoutDashboard,
   ListTodo,
@@ -21,6 +25,37 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { BuildTaskCriterionView, BuildTaskView } from "@/components/BuildTaskBoard";
+
+export interface WorkspaceTaskReviewFinding {
+  id: string;
+  severity?: string;
+  category?: string;
+  claim?: string;
+  location?: string;
+}
+
+export interface WorkspaceTaskReview {
+  reviewId: string;
+  stage?: string;
+  satisfied?: boolean;
+  summary?: string;
+  reviewer?: string;
+  findings: WorkspaceTaskReviewFinding[];
+  historicalCount: number;
+}
+
+export interface WorkspaceCriterionEvidenceMeta {
+  kind?: string;
+  label?: string;
+  command?: string;
+  exitCode?: number | null;
+  freshness?: string;
+  summary?: string;
+}
+
+export interface WorkspaceTaskCriterion extends BuildTaskCriterionView {
+  evidenceMeta?: WorkspaceCriterionEvidenceMeta;
+}
 
 export interface WorkspaceTask {
   id: string;
@@ -36,11 +71,21 @@ export interface WorkspaceTask {
   conflictPaths?: string[];
   changeSetId?: string;
   integrationRevision?: string;
-  criteria: BuildTaskCriterionView[];
+  criteria: WorkspaceTaskCriterion[];
+  phaseId?: string;
+  phasePurpose?: string;
+  requirementIds?: string[];
+  definitionOfDone?: string;
+  writableSurfaces?: string[];
+  forbiddenSurfaces?: string[];
+  unblocks?: string[];
+  revisionTag?: "added" | "modified";
+  latestReview?: WorkspaceTaskReview;
 }
 
 export type BuildView =
   | { kind: "overview" }
+  | { kind: "plan" }
   | { kind: "tasks" }
   | { kind: "task"; taskId: string }
   | { kind: "files" }
@@ -87,8 +132,16 @@ const RETIRED_STATUS: Record<
   superseded: { word: "Superseded", dot: "border-2 border-muted-foreground/30", tone: "text-muted-foreground" },
 };
 
-function taskMeta(task: Pick<WorkspaceTask, "status" | "retired">) {
-  return task.retired ? RETIRED_STATUS[task.retired] : TASK_STATUS[task.status];
+const PAUSED_TASK_STATUS = {
+  word: "Paused",
+  dot: "bg-warning",
+  tone: "text-warning",
+};
+
+function taskMeta(task: Pick<WorkspaceTask, "status" | "retired">, runPaused = false) {
+  if (task.retired) return RETIRED_STATUS[task.retired];
+  if (runPaused && task.status === "in_progress") return PAUSED_TASK_STATUS;
+  return TASK_STATUS[task.status];
 }
 
 export function taskStatusWord(status: BuildTaskView["status"]): string {
@@ -161,6 +214,8 @@ export function BuildWorkspace({
   view,
   onViewChange,
   overview,
+  plan,
+  planBadge,
   files,
   transcript,
   activity,
@@ -169,6 +224,7 @@ export function BuildWorkspace({
   decisions,
   composer,
   details,
+  runPaused = false,
 }: {
   topic: string;
   statusPill: ReactNode;
@@ -182,6 +238,8 @@ export function BuildWorkspace({
   view: BuildView;
   onViewChange: (view: BuildView) => void;
   overview: ReactNode;
+  plan?: ReactNode;
+  planBadge?: string;
   files: ReactNode;
   transcript: ReactNode;
   activity: ReactNode;
@@ -190,11 +248,42 @@ export function BuildWorkspace({
   decisions: WorkspaceDecision[];
   composer: ReactNode;
   details: ReactNode;
+  runPaused?: boolean;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [attentionOnly, setAttentionOnly] = useState(false);
+  const [decisionsExpanded, setDecisionsExpanded] = useState(view.kind === "overview");
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
+  const decisionsKey = decisions.map((decision) => decision.id).join("|");
+  const prevViewKindRef = useRef<BuildView["kind"]>(view.kind);
+  const prevDecisionsKeyRef = useRef<string>(decisionsKey);
   const wide = useMediaQuery("(min-width: 1280px)");
+
+  useEffect(() => {
+    const prevViewKind = prevViewKindRef.current;
+    const prevDecisionsKey = prevDecisionsKeyRef.current;
+    prevViewKindRef.current = view.kind;
+    prevDecisionsKeyRef.current = decisionsKey;
+
+    if (view.kind !== prevViewKind) {
+      setDecisionsExpanded(view.kind === "overview");
+      return;
+    }
+    if (view.kind === "overview" && decisionsKey && decisionsKey !== prevDecisionsKey) {
+      const prevIds = new Set(prevDecisionsKey ? prevDecisionsKey.split("|") : []);
+      const hasNewDecision = decisionsKey.split("|").some((id) => !prevIds.has(id));
+      if (hasNewDecision) {
+        setDecisionsExpanded(true);
+      }
+    }
+  }, [view.kind, decisionsKey]);
+
+  const activeTaskId = view.kind === "task" ? view.taskId : "";
+  useEffect(() => {
+    if (view.kind !== "overview") {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }, [view.kind, activeTaskId]);
 
   const implementation = tasks.filter((task) => task.kind !== "final_verification" && !task.retired);
   const doneCount = implementation.filter((task) => task.status === "done").length;
@@ -213,9 +302,11 @@ export function BuildWorkspace({
     label: string;
     icon: typeof LayoutDashboard;
     count?: number;
+    badge?: string;
     mobileOnly?: boolean;
   }> = [
     { view: { kind: "overview" }, label: "Overview", icon: LayoutDashboard },
+    { view: { kind: "plan" }, label: "Plan", icon: ClipboardList, badge: planBadge },
     {
       view: { kind: "tasks" },
       label: "Tasks",
@@ -233,6 +324,7 @@ export function BuildWorkspace({
       tasks={visibleTasks}
       selectedId={selectedTask?.id}
       onSelect={(taskId) => onViewChange({ kind: "task", taskId })}
+      runPaused={runPaused}
       empty={
         attentionOnly
           ? "Nothing needs attention."
@@ -243,12 +335,16 @@ export function BuildWorkspace({
 
   const main = (() => {
     switch (view.kind) {
+      case "plan":
+        return plan ?? <p className="text-sm text-muted-foreground">No plan recorded yet.</p>;
       case "task":
         return selectedTask ? (
           <TaskDetail
             task={selectedTask}
             tasks={tasks}
             onSelect={(taskId) => onViewChange({ kind: "task", taskId })}
+            onOpenPlan={() => onViewChange({ kind: "plan" })}
+            runPaused={runPaused}
           />
         ) : (
           <p className="text-sm text-muted-foreground">That task is no longer in the plan.</p>
@@ -285,7 +381,7 @@ export function BuildWorkspace({
       <div
         className={cn(
           "grid min-h-[calc(100dvh-3.5rem)] lg:grid-cols-[272px_minmax(0,1fr)]",
-          detailsOpen && wide && "xl:grid-cols-[272px_minmax(0,1fr)_360px]"
+          detailsOpen && wide && "xl:grid-cols-[272px_minmax(0,1fr)_400px] 2xl:grid-cols-[272px_minmax(0,1fr)_420px]"
         )}
       >
         <aside
@@ -412,18 +508,54 @@ export function BuildWorkspace({
             <div className="relative space-y-3">
               {decisions.length > 0 && (
                 <section aria-labelledby="needs-you-title" aria-live="polite" className="space-y-2">
-                  <h2
-                    id="needs-you-title"
-                    className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] text-warning"
-                  >
-                    <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
-                    Needs you · {decisions.length}
-                  </h2>
-                  <div className="max-h-[45vh] space-y-2 overflow-y-auto">
-                    {decisions.map((decision) => (
-                      <div key={decision.id}>{decision.node}</div>
-                    ))}
-                  </div>
+                  {decisionsExpanded ? (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <h2
+                          id="needs-you-title"
+                          className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] text-warning"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
+                          Needs you · {decisions.length}
+                        </h2>
+                        <button
+                          type="button"
+                          aria-expanded="true"
+                          onClick={() => setDecisionsExpanded(false)}
+                          className="inline-flex items-center gap-1 rounded-md border border-warning/30 bg-background/80 px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <span>Hide</span>
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div className="max-h-[38vh] space-y-2 overflow-y-auto">
+                        {decisions.map((decision) => (
+                          <div key={decision.id}>{decision.node}</div>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-warning/45 bg-warning-soft/90 px-3 py-2 shadow-sm">
+                      <h2
+                        id="needs-you-title"
+                        className="flex min-w-0 items-center gap-2 text-xs font-semibold text-warning"
+                      >
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                        <span className="truncate">
+                          Needs you · {decisions.length} — Action required
+                        </span>
+                      </h2>
+                      <button
+                        type="button"
+                        aria-expanded="false"
+                        onClick={() => setDecisionsExpanded(true)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-background/80 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                      >
+                        <span>Show</span>
+                        <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
                 </section>
               )}
               {composer}
@@ -435,7 +567,7 @@ export function BuildWorkspace({
           <aside
             id="run-details"
             aria-labelledby="run-details-title"
-            className="glass-bar sticky top-14 h-[calc(100dvh-3.5rem)] overflow-y-auto border-l px-5 py-5"
+            className="glass-bar sticky top-14 h-[calc(100dvh-3.5rem)] overflow-y-auto border-l px-5 pb-5 pt-0"
             onKeyDown={(event) => {
               if (event.key === "Escape") closeDetails();
             }}
@@ -459,7 +591,7 @@ function DetailsHeader({ onClose, autoFocus = true }: { onClose: () => void; aut
     if (autoFocus) headingRef.current?.focus();
   }, [autoFocus]);
   return (
-    <div className="flex items-center justify-between gap-3">
+    <div className="sticky top-0 z-10 -mx-5 flex items-center justify-between gap-3 border-b bg-background/95 px-5 py-3.5 backdrop-blur-md">
       <h2
         id="run-details-title"
         ref={headingRef}
@@ -519,7 +651,7 @@ function DetailsSheet({ onClose, children }: { onClose: () => void; children: Re
         aria-modal="true"
         aria-labelledby="run-details-title"
         onKeyDown={onKeyDown}
-        className="glass-strong absolute inset-y-0 right-0 w-full max-w-md overflow-y-auto border-l px-5 py-5"
+        className="glass-strong absolute inset-y-0 right-0 w-full max-w-md overflow-y-auto border-l px-5 pb-5 pt-0"
       >
         <DetailsHeader onClose={onClose} />
         <div className="mt-4 space-y-5">{children}</div>
@@ -561,7 +693,13 @@ function NavList({
   view,
   onViewChange,
 }: {
-  items: Array<{ view: BuildView; label: string; icon: typeof LayoutDashboard; count?: number }>;
+  items: Array<{
+    view: BuildView;
+    label: string;
+    icon: typeof LayoutDashboard;
+    count?: number;
+    badge?: string;
+  }>;
   view: BuildView;
   onViewChange: (view: BuildView) => void;
 }) {
@@ -582,7 +720,13 @@ function NavButton({
   onViewChange,
   compact = false,
 }: {
-  item: { view: BuildView; label: string; icon: typeof LayoutDashboard; count?: number };
+  item: {
+    view: BuildView;
+    label: string;
+    icon: typeof LayoutDashboard;
+    count?: number;
+    badge?: string;
+  };
   view: BuildView;
   onViewChange: (view: BuildView) => void;
   compact?: boolean;
@@ -602,9 +746,16 @@ function NavButton({
     >
       <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
       <span className="truncate">{item.label}</span>
-      {item.count !== undefined && item.count > 0 && (
-        <span className={cn("text-xs tabular-nums text-muted-foreground", !compact && "ml-auto")}>
-          {item.count}
+      {(item.badge || (item.count !== undefined && item.count > 0)) && (
+        <span className={cn("inline-flex shrink-0 items-center gap-1.5", !compact && "ml-auto")}>
+          {item.badge && (
+            <span className="rounded bg-foreground/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+              {item.badge}
+            </span>
+          )}
+          {item.count !== undefined && item.count > 0 && (
+            <span className="text-xs tabular-nums text-muted-foreground">{item.count}</span>
+          )}
         </span>
       )}
     </button>
@@ -655,11 +806,13 @@ function TaskList({
   selectedId,
   onSelect,
   empty,
+  runPaused = false,
 }: {
   tasks: WorkspaceTask[];
   selectedId?: string;
   onSelect: (taskId: string) => void;
   empty: string;
+  runPaused?: boolean;
 }) {
   if (tasks.length === 0) {
     return <p className="px-2 text-sm text-muted-foreground">{empty}</p>;
@@ -667,7 +820,7 @@ function TaskList({
   return (
     <ul className="space-y-0.5">
       {tasks.map((task) => {
-        const meta = taskMeta(task);
+        const meta = taskMeta(task, runPaused);
         const selected = task.id === selectedId;
         return (
           <li key={task.id}>
@@ -682,7 +835,24 @@ function TaskList({
             >
               <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", meta.dot)} aria-hidden="true" />
               <span className="min-w-0 flex-1">
-                <span className="line-clamp-2 text-sm leading-snug text-foreground">{task.title}</span>
+                <span className="flex items-center gap-1.5">
+                  <span className="truncate font-mono text-[11px] font-medium text-muted-foreground">
+                    {task.id}
+                  </span>
+                  {task.revisionTag && (
+                    <span
+                      className={cn(
+                        "shrink-0 rounded px-1 py-0.5 text-[10px] font-medium leading-none",
+                        task.revisionTag === "added"
+                          ? "bg-primary/15 text-primary"
+                          : "bg-warning/15 text-warning"
+                      )}
+                    >
+                      {task.revisionTag === "added" ? "New" : "Updated"}
+                    </span>
+                  )}
+                </span>
+                <span className="mt-0.5 line-clamp-2 text-sm leading-snug text-foreground">{task.title}</span>
                 <span className="mt-0.5 block truncate text-xs text-muted-foreground">
                   <span className={meta.tone}>{meta.word}</span>
                   {task.kind === "final_verification" && " · Final verification"}
@@ -702,25 +872,69 @@ function TaskDetail({
   task,
   tasks,
   onSelect,
+  onOpenPlan,
+  runPaused = false,
 }: {
   task: WorkspaceTask;
   tasks: WorkspaceTask[];
   onSelect: (taskId: string) => void;
+  onOpenPlan?: () => void;
+  runPaused?: boolean;
 }) {
-  const meta = taskMeta(task);
+  const meta = taskMeta(task, runPaused);
   const satisfied = task.criteria.filter((criterion) => criterion.verdict?.verdict === "satisfied").length;
+  const hasScope =
+    Boolean(task.definitionOfDone) ||
+    Boolean(task.writableSurfaces && task.writableSurfaces.length > 0) ||
+    Boolean(task.forbiddenSurfaces && task.forbiddenSurfaces.length > 0);
+  const latestReview = task.latestReview;
+
   return (
     <article aria-labelledby="task-detail-title" className="space-y-5">
-      <header className="space-y-2">
-        <p className="font-mono text-xs text-muted-foreground">
-          {task.id}
-          {task.kind === "final_verification" && " · final verification"}
-          {task.kind === "verification_repair" && " · verification repair"}
-        </p>
+      <header className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs font-medium text-muted-foreground">
+              {task.id}
+              {task.kind === "final_verification" && " · final verification"}
+              {task.kind === "verification_repair" && " · verification repair"}
+            </span>
+            {task.phaseId && (
+              <span
+                title={task.phasePurpose}
+                className="rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-foreground"
+              >
+                {task.phaseId}
+              </span>
+            )}
+            {task.revisionTag && (
+              <span
+                className={cn(
+                  "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                  task.revisionTag === "added"
+                    ? "border-primary/30 bg-primary/10 text-primary"
+                    : "border-warning/40 bg-warning-soft text-warning"
+                )}
+              >
+                {task.revisionTag === "added" ? "New in plan" : "Updated in plan"}
+              </span>
+            )}
+          </div>
+          {onOpenPlan && (
+            <button
+              type="button"
+              onClick={onOpenPlan}
+              className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <span>View in Plan</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
         <h2 id="task-detail-title" className="font-display text-2xl font-semibold tracking-tight">
           {task.title}
         </h2>
-        <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
+        <dl className="flex flex-wrap items-baseline gap-x-6 gap-y-1.5 text-sm">
           <div className="flex gap-1.5">
             <dt className="text-muted-foreground">Status</dt>
             <dd className={cn("font-medium", meta.tone)}>{meta.word}</dd>
@@ -731,10 +945,36 @@ function TaskDetail({
               <dd>{task.worker}</dd>
             </div>
           )}
-          {task.attempt !== undefined && task.attempt > 1 && (
+          {task.attempt !== undefined && task.attempt >= 1 && (
             <div className="flex gap-1.5">
               <dt className="text-muted-foreground">Attempt</dt>
-              <dd>{task.attempt}</dd>
+              <dd className="tabular-nums">{task.attempt}</dd>
+            </div>
+          )}
+          {task.phaseId && (
+            <div className="flex items-baseline gap-1.5">
+              <dt className="text-muted-foreground">Phase</dt>
+              <dd className="flex flex-wrap items-baseline gap-1.5">
+                <span className="font-mono text-xs">{task.phaseId}</span>
+                {task.phasePurpose && (
+                  <span className="text-xs text-muted-foreground">{task.phasePurpose}</span>
+                )}
+              </dd>
+            </div>
+          )}
+          {task.requirementIds && task.requirementIds.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <dt className="text-muted-foreground">Requirements</dt>
+              <dd className="flex flex-wrap gap-1">
+                {task.requirementIds.map((reqId) => (
+                  <span
+                    key={reqId}
+                    className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                  >
+                    {reqId}
+                  </span>
+                ))}
+              </dd>
             </div>
           )}
         </dl>
@@ -756,6 +996,152 @@ function TaskDetail({
         </div>
       )}
 
+      {hasScope && (
+        <section aria-labelledby="task-scope-title" className="glass space-y-3 rounded-2xl border p-5">
+          <h3 id="task-scope-title" className="text-sm font-semibold">
+            Definition of done &amp; scope
+          </h3>
+          {task.definitionOfDone && (
+            <p className="text-sm leading-relaxed text-foreground/90">{task.definitionOfDone}</p>
+          )}
+          {task.writableSurfaces && task.writableSurfaces.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">Owned surfaces</p>
+              <ul className="flex flex-wrap gap-1.5">
+                {task.writableSurfaces.map((surface) => (
+                  <li
+                    key={surface}
+                    className="rounded-md border border-border bg-background/60 px-2 py-0.5 font-mono text-xs text-foreground"
+                  >
+                    {surface}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {task.forbiddenSurfaces && task.forbiddenSurfaces.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">Excluded surfaces</p>
+              <ul className="flex flex-wrap gap-1.5">
+                {task.forbiddenSurfaces.map((surface) => (
+                  <li
+                    key={surface}
+                    className="rounded-md border border-destructive/25 bg-destructive/5 px-2 py-0.5 font-mono text-xs text-muted-foreground"
+                  >
+                    {surface}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {latestReview && (
+        <section
+          aria-labelledby="task-review-title"
+          className={cn(
+            "glass space-y-3 rounded-2xl border p-5",
+            latestReview.satisfied === false && "border-destructive/40",
+            latestReview.satisfied === true && "border-success/35"
+          )}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 id="task-review-title" className="text-sm font-semibold">
+                Latest verifier review
+              </h3>
+              <span className="font-mono text-xs text-muted-foreground">
+                {latestReview.reviewId}
+              </span>
+              {latestReview.stage && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                  {latestReview.stage.replaceAll("_", " ")}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {latestReview.reviewer && (
+                <span className="text-muted-foreground">{latestReview.reviewer}</span>
+              )}
+              <span
+                className={cn(
+                  "rounded-full border px-2 py-0.5 font-medium",
+                  latestReview.satisfied === true
+                    ? "border-success/40 bg-success/10 text-success"
+                    : latestReview.satisfied === false
+                      ? "border-destructive/40 bg-destructive/10 text-destructive"
+                      : "border-warning/40 bg-warning-soft text-warning"
+                )}
+              >
+                {latestReview.satisfied === true
+                  ? "Satisfied"
+                  : latestReview.satisfied === false
+                    ? "Unsatisfied"
+                    : "In progress"}
+              </span>
+              {latestReview.historicalCount > 0 && (
+                <span className="text-muted-foreground">
+                  ({latestReview.historicalCount} prior{" "}
+                  {latestReview.historicalCount === 1 ? "review" : "reviews"})
+                </span>
+              )}
+            </div>
+          </div>
+
+          {latestReview.summary && (
+            <p className="text-sm leading-relaxed text-foreground/90">{latestReview.summary}</p>
+          )}
+
+          {latestReview.findings.length > 0 && (
+            <ul className="space-y-2">
+              {latestReview.findings.map((finding) => {
+                const isBlocking = finding.severity?.toLowerCase() === "blocking";
+                return (
+                  <li
+                    key={finding.id}
+                    className={cn(
+                      "rounded-xl border px-3.5 py-2.5 text-xs",
+                      isBlocking
+                        ? "border-destructive/35 bg-destructive/5"
+                        : "border-border bg-background/40"
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {finding.severity && (
+                        <span
+                          className={cn(
+                            "rounded border px-1.5 py-0.5 text-[11px] font-medium",
+                            isBlocking
+                              ? "border-destructive/40 bg-destructive/15 text-destructive"
+                              : "border-border bg-muted text-muted-foreground"
+                          )}
+                        >
+                          {finding.severity}
+                        </span>
+                      )}
+                      {finding.category && (
+                        <span className="rounded bg-muted/70 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          {finding.category}
+                        </span>
+                      )}
+                      {finding.location && (
+                        <span className="break-all font-mono text-[11px] text-muted-foreground">
+                          {finding.location}
+                        </span>
+                      )}
+                    </div>
+                    {finding.claim && (
+                      <p className="mt-1.5 text-sm leading-snug text-foreground">{finding.claim}</p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
       <section aria-labelledby="task-criteria-title" className="glass rounded-2xl border p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 id="task-criteria-title" className="text-sm font-semibold">
@@ -771,41 +1157,75 @@ function TaskDetail({
           <p className="mt-2 text-sm text-muted-foreground">No acceptance criteria were recorded for this task.</p>
         ) : (
           <ol className="mt-3 space-y-3">
-            {task.criteria.map((criterion) => (
-              <li key={criterion.id} className="rounded-xl border bg-background/40 px-4 py-3">
-                <p className="text-sm">
-                  <span className="mr-2 font-mono text-xs text-muted-foreground">{criterion.id}</span>
-                  {criterion.text}
-                </p>
-                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-                  <span className={criterion.evidence ? "text-foreground" : "text-muted-foreground"}>
-                    {criterion.evidence
-                      ? `Evidence ${criterion.evidence.evidenceId.slice(0, 12)}`
-                      : "No evidence yet"}
-                  </span>
-                  <span
-                    className={
-                      criterion.verdict?.verdict === "satisfied"
-                        ? "font-medium text-success"
-                        : criterion.verdict?.verdict === "unsatisfied"
-                          ? "font-medium text-destructive"
-                          : "text-muted-foreground"
-                    }
-                  >
-                    {criterion.verdict?.verdict === "satisfied"
-                      ? "Accepted"
-                      : criterion.verdict?.verdict === "unsatisfied"
-                        ? "Rejected"
-                        : "Not reviewed"}
-                  </span>
-                </div>
-                {criterion.verdict?.rationale && (
-                  <p className="mt-2 border-l-2 pl-3 text-xs text-muted-foreground">
-                    {criterion.verdict.rationale}
+            {task.criteria.map((criterion) => {
+              const evMeta = criterion.evidenceMeta;
+              const commandFailed =
+                evMeta?.exitCode !== undefined && evMeta.exitCode !== null && evMeta.exitCode !== 0;
+              return (
+                <li key={criterion.id} className="rounded-xl border bg-background/40 px-4 py-3">
+                  <p className="text-sm">
+                    <span className="mr-2 font-mono text-xs text-muted-foreground">{criterion.id}</span>
+                    {criterion.text}
                   </p>
-                )}
-              </li>
-            ))}
+                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
+                    <span
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 font-medium",
+                        criterion.verdict?.verdict === "satisfied"
+                          ? "border-success/40 bg-success/10 text-success"
+                          : criterion.verdict?.verdict === "unsatisfied"
+                            ? "border-destructive/40 bg-destructive/10 text-destructive"
+                            : "border-border bg-muted/40 text-muted-foreground"
+                      )}
+                    >
+                      {criterion.verdict?.verdict === "satisfied"
+                        ? "Accepted"
+                        : criterion.verdict?.verdict === "unsatisfied"
+                          ? "Rejected"
+                          : "Not reviewed"}
+                    </span>
+                    {criterion.evidence ? (
+                      <span className="flex flex-wrap items-center gap-1.5 text-foreground">
+                        {evMeta?.command ? (
+                          <code className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                            {evMeta.command}
+                          </code>
+                        ) : evMeta?.label ? (
+                          <span>{evMeta.label}</span>
+                        ) : null}
+                        {evMeta?.summary && (
+                          <span
+                            className={cn(
+                              "font-medium",
+                              commandFailed
+                                ? "text-destructive"
+                                : evMeta.exitCode === 0
+                                  ? "text-success"
+                                  : "text-muted-foreground"
+                            )}
+                          >
+                            {evMeta.summary}
+                          </span>
+                        )}
+                        {evMeta?.freshness && (
+                          <span className="text-muted-foreground">({evMeta.freshness})</span>
+                        )}
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {evMeta ? `· ${criterion.evidence.evidenceId.slice(0, 12)}` : `Evidence ${criterion.evidence.evidenceId.slice(0, 12)}`}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">No evidence yet</span>
+                    )}
+                  </div>
+                  {criterion.verdict?.rationale && (
+                    <p className="mt-2 border-l-2 pl-3 text-xs text-muted-foreground">
+                      {criterion.verdict.rationale}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
           </ol>
         )}
       </section>
@@ -823,16 +1243,57 @@ function TaskDetail({
                   <button
                     type="button"
                     onClick={() => onSelect(dependencyId)}
-                    className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs hover:bg-accent"
+                    className="inline-flex max-w-full items-center gap-2 rounded-full border px-3 py-1 text-left text-xs transition-colors hover:bg-accent"
                   >
                     <span
                       className={cn(
-                        "h-1.5 w-1.5 rounded-full",
-                        dependency ? taskMeta(dependency).dot : "bg-muted-foreground"
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        dependency ? taskMeta(dependency, runPaused).dot : "bg-muted-foreground"
                       )}
                       aria-hidden="true"
                     />
-                    {dependency?.title ?? dependencyId}
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                      {dependencyId}
+                    </span>
+                    {dependency?.title && (
+                      <span className="truncate text-foreground">{dependency.title}</span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {task.unblocks && task.unblocks.length > 0 && (
+        <section aria-labelledby="task-unblocks-title" className="space-y-2">
+          <h3 id="task-unblocks-title" className="text-sm font-semibold">
+            Unblocks
+          </h3>
+          <ul className="flex flex-wrap gap-2">
+            {task.unblocks.map((childId) => {
+              const child = tasks.find((candidate) => candidate.id === childId);
+              return (
+                <li key={childId}>
+                  <button
+                    type="button"
+                    onClick={() => onSelect(childId)}
+                    className="inline-flex max-w-full items-center gap-2 rounded-full border px-3 py-1 text-left text-xs transition-colors hover:bg-accent"
+                  >
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        child ? taskMeta(child, runPaused).dot : "bg-muted-foreground"
+                      )}
+                      aria-hidden="true"
+                    />
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                      {childId}
+                    </span>
+                    {child?.title && (
+                      <span className="truncate text-foreground">{child.title}</span>
+                    )}
                   </button>
                 </li>
               );

@@ -22,6 +22,7 @@ import type {
 import type { PermissionProfile } from "./contracts.js";
 import {
   ExecutionGrantError,
+  MAX_EXECUTION_GRANT_TTL_MS,
   createExecutionGrantAuthority,
   type ExecutionGrantAuthority,
   type OpaqueExecutionGrant,
@@ -436,7 +437,12 @@ export class ToolBroker implements AgentToolRuntime {
       ? AbortSignal.any([context.signal, timeoutController.signal])
       : timeoutController.signal;
     let timeout: NodeJS.Timeout | undefined;
-    const timeoutMs = Math.max(this.toolTimeoutMs, tool.timeoutMs?.(input) ?? 0);
+    const rawToolTimeoutMs = extensionId === undefined ? tool.timeoutMs?.(input) : undefined;
+    const toolTimeoutOverrideMs =
+      typeof rawToolTimeoutMs === "number" && Number.isFinite(rawToolTimeoutMs) && rawToolTimeoutMs > 0
+        ? Math.trunc(rawToolTimeoutMs)
+        : undefined;
+    const timeoutMs = Math.max(this.toolTimeoutMs, toolTimeoutOverrideMs ?? 0);
     let executionGrant: OpaqueExecutionGrant | undefined;
     let grantDisposition: "completed" | "cancelled" | "timed_out" = "completed";
     try {
@@ -471,6 +477,12 @@ export class ToolBroker implements AgentToolRuntime {
           access.network === true &&
           (this.permissionProfile === "full" ||
             this.decisions.get(callId)?.decision === "approved"),
+        // Align grant expiry with bounded per-tool timeouts (e.g., run_evidence_command
+        // with timeoutMs > 120 s or submit_task) so CommandGrantScope does not silently
+        // cancel commands at the default 120 s TTL before their own timeout expires.
+        ...(toolTimeoutOverrideMs !== undefined && timeoutMs > this.toolTimeoutMs
+          ? { ttlMs: Math.min(timeoutMs, MAX_EXECUTION_GRANT_TTL_MS) }
+          : {}),
         signal,
       });
       const filesystemMutation = effectiveCapture ? authorizeFilesystemMutation(effectiveCapture, {

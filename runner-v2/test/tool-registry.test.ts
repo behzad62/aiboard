@@ -187,3 +187,28 @@ test("an unknown tool named after another tool's argument points to that tool (t
   const other = await registry.invoke({ type: "tool_call", callId: "c2", name: "nothing", arguments: {} }, { runId: "r", sessionId: "s", actor: { role: "architect", id: "a" } });
   assert.match(JSON.stringify(other.content), /Tool nothing is not registered\.(?!;)/);
 });
+
+test("tool calls truncated at max_tokens report truncation instead of missing fields", async () => {
+  const { ToolRegistry } = await import("../src/tool-registry.js");
+  const { parseToolArgumentsJson } = await import("../src/provider-model-utils.js");
+  const registry = new ToolRegistry();
+  let executed = 0;
+  registry.register({
+    definition: { name: "draft_planning_plan", description: "Draft", inputSchema: { type: "object" }, readOnly: false, effect: "workspace" },
+    validate: stringValue,
+    execute: async () => { executed += 1; return { content: [], isError: false }; },
+  });
+  const truncatedArgs = parseToolArgumentsJson('{"revision":{"revisionId":"plan-1","tasks":[{"id":"t1"', {
+    truncatedAtMaxTokens: true,
+  });
+  const result = await registry.invoke(
+    { type: "tool_call", callId: "c_trunc", name: "draft_planning_plan", arguments: truncatedArgs },
+    { runId: "r", sessionId: "s", actor: { role: "architect", id: "a" } },
+  );
+  assert.equal(executed, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.error?.code, "invalid_arguments_json");
+  assert.match(result.error?.message ?? "", /hit max_tokens mid-JSON/);
+  assert.match(result.error?.message ?? "", /54 bytes received before truncation/);
+  assert.match(result.error?.message ?? "", /more concise payload/);
+});

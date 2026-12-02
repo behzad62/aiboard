@@ -245,7 +245,7 @@ export interface NativeDeliverableReviewRuntimeOptions {
   permissions?: SqlitePermissionStore;
   /** Background processes for the command-capable findings pass; stopped when its session ends. */
   managedProcesses?: ManagedProcessService;
-  router: Pick<RuntimeRouter, "selectVerifier">;
+  router: Pick<RuntimeRouter, "selectVerifier"> & Partial<Pick<RuntimeRouter, "recordFailure" | "recordSuccess">>;
   candidates: readonly AgentRuntimeCandidate[];
   models: ReadonlyMap<string, AgentModel>;
   reviewerRuntimeIds: readonly string[];
@@ -464,135 +464,174 @@ export class NativeDeliverableReviewRuntime {
       ...currentAttemptCoauthors,
       inputs.authorRuntimeId,
     ])];
-    const selection = this.options.router.selectVerifier({
-      requiredCapabilities: ["code"],
-      candidateRuntimeIds: [...this.options.reviewerRuntimeIds],
-      architectRuntimeId,
-      acceptedChangeAuthorRuntimeIds: authors,
-    });
-    if (selection.status === "unavailable") {
-      return { status: "unavailable", reason: "delivery_reviewer_unavailable", detail: selection.reason };
-    }
-    const candidate = this.candidateById.get(selection.runtime.runtimeId);
-    const model = this.options.models.get(selection.runtime.runtimeId);
-    if (!candidate || !model) {
-      return { status: "unavailable", reason: "delivery_reviewer_unavailable", runtimeId: selection.runtime.runtimeId };
-    }
-    const independence = selection.independence;
-    // W1 (F1): exact-key reuse. The CURRENT key above already
-    // recomputed every verdict-affecting dimension (contract, actual
-    // trees, real diff bytes, verified evidence content, claim
-    // bindings, test-integrity reference, tier, reviewer policy).
-    // The same exact key returns the PRIOR actual durable verdict: no
-    // new review opens, no model or depth workspace work runs, and no
-    // new repair cycle is charged. Original verdict/finding/read/depth
-    // provenance is preserved; nothing is re-minted and no
-    // current-session citation is invented. A different or unknown key
-    // (including legacy no-key reviews) is a conservative miss.
-    const reuseKey = await this.computeReviewKey(request.runId, task, inputs, authority.contract, authority.ref, risk.tier, authorIdentity);
-    if (reuseKey) {
-      const prior = findCompletedReviewByKey(projection.delivery, task.id, reuseKey.key);
-      if (prior) {
-        this.append(request.runId, "delivery.review_reused", `${task.id}:${task.attempt}:${reuseKey.key.slice(0, 16)}`, {
+    const maxFailoverAttempts = Math.max(1, this.options.reviewerRuntimeIds.length);
+    const failedRuntimeIds = new Set<string>();
+    const remainingCandidateRuntimeIds = () =>
+      this.options.reviewerRuntimeIds.filter((runtimeId) => !failedRuntimeIds.has(runtimeId));
+    let reuseKeyComputed = false;
+    let reuseKey: Awaited<ReturnType<NativeDeliverableReviewRuntime["computeReviewKey"]>>;
+    let fullInputsLoaded = !this.options.peekInputs;
+    for (let failoverAttempt = 0; failoverAttempt < maxFailoverAttempts; failoverAttempt += 1) {
+      const currentProjection = failoverAttempt === 0 ? projection : this.projection(request.runId);
+      const currentExisting = failoverAttempt === 0 ? existing : currentSubmissionReview(currentProjection.delivery, task);
+      const selection = this.options.router.selectVerifier({
+        requiredCapabilities: ["code"],
+        candidateRuntimeIds: remainingCandidateRuntimeIds(),
+        architectRuntimeId,
+        acceptedChangeAuthorRuntimeIds: authors,
+      });
+      if (selection.status === "unavailable") {
+        return { status: "unavailable", reason: "delivery_reviewer_unavailable", detail: selection.reason };
+      }
+      const candidate = this.candidateById.get(selection.runtime.runtimeId);
+      const model = this.options.models.get(selection.runtime.runtimeId);
+      if (!candidate || !model) {
+        return { status: "unavailable", reason: "delivery_reviewer_unavailable", runtimeId: selection.runtime.runtimeId };
+      }
+      const independence = selection.independence;
+      // W1 (F1): exact-key reuse. The CURRENT key above already
+      // recomputed every verdict-affecting dimension (contract, actual
+      // trees, real diff bytes, verified evidence content, claim
+      // bindings, test-integrity reference, tier, reviewer policy).
+      // The same exact key returns the PRIOR actual durable verdict: no
+      // new review opens, no model or depth workspace work runs, and no
+      // new repair cycle is charged. Original verdict/finding/read/depth
+      // provenance is preserved; nothing is re-minted and no
+      // current-session citation is invented. A different or unknown key
+      // (including legacy no-key reviews) is a conservative miss.
+      if (!reuseKeyComputed) {
+        reuseKeyComputed = true;
+        reuseKey = await this.computeReviewKey(request.runId, task, inputs, authority.contract, authority.ref, risk.tier, authorIdentity);
+        if (reuseKey) {
+          const prior = findCompletedReviewByKey(currentProjection.delivery, task.id, reuseKey.key);
+          if (prior) {
+            this.append(request.runId, "delivery.review_reused", `${task.id}:${task.attempt}:${reuseKey.key.slice(0, 16)}`, {
+              taskId: task.id,
+              attempt: task.attempt,
+              changeSetId: task.changeSetId,
+              criteriaIds: inputs.criteria.map((criterion) => criterion.id),
+              authorRuntimeId: inputs.authorRuntimeId,
+              authorModelIdentity: authorIdentity,
+              architectRuntimeId,
+              architectModelIdentity: canonicalModelIdentity(architect.modelId),
+              priorReviewId: prior.reviewId,
+              reviewKey: reuseKey.key,
+            });
+            return {
+              status: "reviewed",
+              reviewId: prior.reviewId,
+              runtimeId: prior.reviewerRuntimeId!,
+              independence: prior.independence!,
+              tier: prior.risk!.tier,
+              replayed: true,
+            };
+          }
+        }
+      }
+      // W1 (F3): an interrupted review resumes at its FIRST MISSING
+      // durable stage when the same exact KNOWN reviewer runtime/model/
+      // key and eligible identity continue. A different reviewer,
+      // runtime, model, independence, identity or key starts a new
+      // generation instead (the unfinished review is abandoned and stays
+      // immutable). An unknown previous key never continues: without a
+      // proven prior identity the review restarts at its first stage in
+      // a new generation once the actual tree is known. Completed stages
+      // keep their original sessions and never veto a resume; a missing
+      // stage whose session already carries partial tool calls is
+      // retried in a NEW genuinely fresh retry session after the partial
+      // work — only durably completed stages are ever reused, partial
+      // reads are never borrowed. A completed current submission without
+      // an exact key match is never resumed here: it is archived
+      // unchanged and a fresh generation opens below.
+      const unfinished = currentExisting && currentExisting.stage !== "completed" ? currentExisting : undefined;
+      const keyContinues = reuseKey !== undefined &&
+        unfinished?.reviewKey !== undefined && unfinished.reviewKey === reuseKey.key;
+      let outcome: NativeDeliverableReviewResult;
+      if (
+        unfinished &&
+        keyContinues &&
+        unfinished.reviewerRuntimeId === candidate.runtimeId &&
+        unfinished.reviewerModelIdentity === canonicalModelIdentity(candidate.modelId) &&
+        unfinished.independence === independence &&
+        unfinished.risk?.tier === risk.tier &&
+        !unfinished.reusedFrom &&
+        firstMissingResumePass(unfinished) !== undefined
+      ) {
+        if (!fullInputsLoaded) {
+          inputs = await this.ensureFullInputs(request.runId, task, currentProjection, inputs, authority);
+          fullInputsLoaded = true;
+        }
+        // W2: a resumed re-review rebuilds the same deterministic delta-first
+        // input (same prior, same actual trees) before its remaining stages.
+        const resumeFixDelta = await this.assembleFixDelta(task, inputs, latestCompletedReview(this.projection(request.runId).delivery, task.id), reuseKey?.inputs.headTree, risk.tier);
+        if (resumeFixDelta) inputs = { ...inputs, fixDelta: resumeFixDelta };
+        const context: PassContext = { request, reviewId: unfinished.reviewId, inputs, candidate, model, independence, tier: risk.tier, ...(currentProjection.reviewIntegrityPolicyVersion === 1 ? { reviewIntegrityPolicyVersion: 1 } : {}), defectClasses: this.resolveDefectClasses(), retryOrdinals: {} };
+        // W1 (F3): durably completed stages whose sessions lack
+        // session.complete (close/reopen between the lifecycle event and
+        // completion) are reconciled WITHOUT re-executing their passes.
+        this.reconcileCompletedStageSessions(unfinished);
+        outcome = await this.runRemainingStages(context, unfinished.reviewId);
+      } else {
+        const generation = nextGeneration(currentProjection, task.id);
+        const reviewId = deliveryReviewId(task.id, task.attempt, generation);
+        this.append(request.runId, "delivery.review_started", `${reviewId}:started`, {
           taskId: task.id,
+          reviewId,
+          generation,
           attempt: task.attempt,
           changeSetId: task.changeSetId,
+          diffArtifactHash: inputs.diffArtifactHash,
           criteriaIds: inputs.criteria.map((criterion) => criterion.id),
           authorRuntimeId: inputs.authorRuntimeId,
           authorModelIdentity: authorIdentity,
           architectRuntimeId,
           architectModelIdentity: canonicalModelIdentity(architect.modelId),
-          priorReviewId: prior.reviewId,
-          reviewKey: reuseKey.key,
         });
-        return {
-          status: "reviewed",
-          reviewId: prior.reviewId,
-          runtimeId: prior.reviewerRuntimeId!,
-          independence: prior.independence!,
-          tier: prior.risk!.tier,
-          replayed: true,
-        };
+        const prior = latestCompletedReview(this.projection(request.runId).delivery, task.id);
+        // W2 (AR-R28): delta-first input for a fix re-review, assembled from
+        // the prior completed review and the audited actual trees before any
+        // new reviewer session opens. Initial reviews carry no delta.
+        const fixDelta = await this.assembleFixDelta(task, inputs, prior, reuseKey?.inputs.headTree, risk.tier);
+        if (fixDelta) inputs = { ...inputs, fixDelta };
+        this.append(request.runId, "delivery.review_requested", `${reviewId}:requested`, {
+          taskId: task.id,
+          reviewId,
+          reviewerRuntimeId: candidate.runtimeId,
+          reviewerModelIdentity: canonicalModelIdentity(candidate.modelId),
+          independence,
+          reviewTier: risk.tier,
+          riskDigest: risk.digest,
+          riskInput,
+          ...(prior ? { priorReviewId: prior.reviewId } : {}),
+          ...(await this.reviewKeyRequestFields(request.runId, task, inputs, reuseKey)),
+          ...(fixDelta ? { delta: toDurableReviewDelta(fixDelta) } : {}),
+        });
+        const tier = risk.tier;
+        if (!fullInputsLoaded) {
+          inputs = await this.ensureFullInputs(request.runId, task, currentProjection, inputs, authority);
+          fullInputsLoaded = true;
+        }
+        const context: PassContext = { request, reviewId, inputs, candidate, model, independence, tier, ...(currentProjection.reviewIntegrityPolicyVersion === 1 ? { reviewIntegrityPolicyVersion: 1 } : {}), defectClasses: this.resolveDefectClasses() };
+        outcome = await this.runRemainingStages(context, reviewId);
       }
+      if (outcome.status === "suspended" && outcome.reason === "provider_error" && !request.signal?.aborted) {
+        failedRuntimeIds.add(candidate.runtimeId);
+        const remaining = remainingCandidateRuntimeIds();
+        if (remaining.length > 0) {
+          const nextSelection = this.options.router.selectVerifier({
+            requiredCapabilities: ["code"],
+            candidateRuntimeIds: remaining,
+            architectRuntimeId,
+            acceptedChangeAuthorRuntimeIds: authors,
+          });
+          if (nextSelection.status === "assigned" && nextSelection.runtime.runtimeId !== candidate.runtimeId) {
+            continue;
+          }
+        }
+      }
+      return outcome;
     }
-    // W1 (F3): an interrupted review resumes at its FIRST MISSING
-    // durable stage when the same exact KNOWN reviewer runtime/model/
-    // key and eligible identity continue. A different reviewer,
-    // runtime, model, independence, identity or key starts a new
-    // generation instead (the unfinished review is abandoned and stays
-    // immutable). An unknown previous key never continues: without a
-    // proven prior identity the review restarts at its first stage in
-    // a new generation once the actual tree is known. Completed stages
-    // keep their original sessions and never veto a resume; a missing
-    // stage whose session already carries partial tool calls is
-    // retried in a NEW genuinely fresh retry session after the partial
-    // work — only durably completed stages are ever reused, partial
-    // reads are never borrowed. A completed current submission without
-    // an exact key match is never resumed here: it is archived
-    // unchanged and a fresh generation opens below.
-    const unfinished = existing && existing.stage !== "completed" ? existing : undefined;
-    const keyContinues = reuseKey !== undefined &&
-      unfinished?.reviewKey !== undefined && unfinished.reviewKey === reuseKey.key;
-    if (
-      unfinished &&
-      keyContinues &&
-      unfinished.reviewerRuntimeId === candidate.runtimeId &&
-      unfinished.reviewerModelIdentity === canonicalModelIdentity(candidate.modelId) &&
-      unfinished.independence === independence &&
-      unfinished.risk?.tier === risk.tier &&
-      !unfinished.reusedFrom &&
-      firstMissingResumePass(unfinished) !== undefined
-    ) {
-      inputs = await this.ensureFullInputs(request.runId, task, projection, inputs, authority);
-      // W2: a resumed re-review rebuilds the same deterministic delta-first
-      // input (same prior, same actual trees) before its remaining stages.
-      const resumeFixDelta = await this.assembleFixDelta(task, inputs, latestCompletedReview(this.projection(request.runId).delivery, task.id), reuseKey?.inputs.headTree, risk.tier);
-      if (resumeFixDelta) inputs = { ...inputs, fixDelta: resumeFixDelta };
-      const context: PassContext = { request, reviewId: unfinished.reviewId, inputs, candidate, model, independence, tier: risk.tier, ...(projection.reviewIntegrityPolicyVersion === 1 ? { reviewIntegrityPolicyVersion: 1 } : {}), defectClasses: this.resolveDefectClasses(), retryOrdinals: {} };
-      // W1 (F3): durably completed stages whose sessions lack
-      // session.complete (close/reopen between the lifecycle event and
-      // completion) are reconciled WITHOUT re-executing their passes.
-      this.reconcileCompletedStageSessions(unfinished);
-      return await this.runRemainingStages(context, unfinished.reviewId);
-    }
-    const generation = nextGeneration(projection, task.id);
-    const reviewId = deliveryReviewId(task.id, task.attempt, generation);
-    this.append(request.runId, "delivery.review_started", `${reviewId}:started`, {
-      taskId: task.id,
-      reviewId,
-      generation,
-      attempt: task.attempt,
-      changeSetId: task.changeSetId,
-      diffArtifactHash: inputs.diffArtifactHash,
-      criteriaIds: inputs.criteria.map((criterion) => criterion.id),
-      authorRuntimeId: inputs.authorRuntimeId,
-      authorModelIdentity: authorIdentity,
-      architectRuntimeId,
-      architectModelIdentity: canonicalModelIdentity(architect.modelId),
-    });
-    const prior = latestCompletedReview(this.projection(request.runId).delivery, task.id);
-    // W2 (AR-R28): delta-first input for a fix re-review, assembled from
-    // the prior completed review and the audited actual trees before any
-    // new reviewer session opens. Initial reviews carry no delta.
-    const fixDelta = await this.assembleFixDelta(task, inputs, prior, reuseKey?.inputs.headTree, risk.tier);
-    if (fixDelta) inputs = { ...inputs, fixDelta };
-    this.append(request.runId, "delivery.review_requested", `${reviewId}:requested`, {
-      taskId: task.id,
-      reviewId,
-      reviewerRuntimeId: candidate.runtimeId,
-      reviewerModelIdentity: canonicalModelIdentity(candidate.modelId),
-      independence,
-      reviewTier: risk.tier,
-      riskDigest: risk.digest,
-      riskInput,
-      ...(prior ? { priorReviewId: prior.reviewId } : {}),
-      ...(await this.reviewKeyRequestFields(request.runId, task, inputs, reuseKey)),
-      ...(fixDelta ? { delta: toDurableReviewDelta(fixDelta) } : {}),
-    });
-    const tier = risk.tier;
-    inputs = await this.ensureFullInputs(request.runId, task, projection, inputs, authority);
-    const context: PassContext = { request, reviewId, inputs, candidate, model, independence, tier, ...(projection.reviewIntegrityPolicyVersion === 1 ? { reviewIntegrityPolicyVersion: 1 } : {}), defectClasses: this.resolveDefectClasses() };
-    return await this.runRemainingStages(context, reviewId);
+    return { status: "unavailable", reason: "delivery_reviewer_unavailable" };
   }
   /** Runs one pass; returns a terminal result when the pass did not record its stage. */
   private async runPass(
@@ -623,7 +662,7 @@ export class NativeDeliverableReviewRuntime {
     const limits = this.options.contextLimits ?? { ...DELIVERABLE_REVIEW_CONTEXT_LIMITS };
     let pack: ContextPack;
     try {
-      pack = new ContextAssembler(limits).assemble(this.sections(context, pass));
+      pack = this.assemblePassContext(context, pass, limits);
     } catch (error) {
       if (error instanceof ProtectedContextOverflowError) {
         return { status: "unavailable", reviewId, reason: `delivery_${pass}_context_overflow`, detail: message(error), runtimeId: candidate.runtimeId };
@@ -678,7 +717,7 @@ export class NativeDeliverableReviewRuntime {
         signal: request.signal,
       },
       initialMessages: messages,
-      maxTurns: this.options.maxTurns ?? 24,
+      maxTurns: this.options.maxTurns ?? 48,
       signal: request.signal,
       providerRetry: {
         runtimeId: candidate.runtimeId,
@@ -710,7 +749,7 @@ export class NativeDeliverableReviewRuntime {
           initialMessages: [...result.messages, {
             id: `delivery-${pass}-continue-${continuation + 1}`,
             role: "user",
-            content: `You ended your turn without calling ${lifecycleToolForPass(pass)}. Continue the ${pass} pass and finish it by calling ${lifecycleToolForPass(pass)} exactly once.`,
+            content: `You ended your turn without calling ${lifecycleToolForPass(pass)}. Continue the ${pass} pass and finish it by calling ${lifecycleToolForPass(pass)} exactly once. If an earlier lifecycle tool call was mechanically rejected, fix the exact issue reported in that tool error and resubmit.`,
           }],
         });
       }
@@ -726,6 +765,15 @@ export class NativeDeliverableReviewRuntime {
       return undefined;
     }
     if (result.status === "suspended") {
+      if (result.reason === "provider_error") {
+        this.options.router.recordFailure?.(
+          candidate.runtimeId,
+          classifyProviderFailure({
+            ...(result.providerError as Record<string, never>),
+            message: result.error ?? "Deliverable reviewer provider failed.",
+          }),
+        );
+      }
       return {
         status: "suspended",
         reviewId,
@@ -743,7 +791,42 @@ export class NativeDeliverableReviewRuntime {
     };
   }
 
-  private sections(context: PassContext, pass: Pass): ContextSection[] {
+  /**
+   * Assembles the required context pack for one delivery review pass.
+   * When an oversized inline diff causes the required sections to exceed
+   * `limits` on `findings` or `verdict`, spills inline diff prose to its
+   * authoritative content-addressed `artifact.read` / `git` references
+   * (cumulative diff first so fix-delta stays inline on re-reviews, then
+   * fix-delta if still over cap). Still fails closed with
+   * `ProtectedContextOverflowError` if non-diff protected sections exceed cap.
+   */
+  private assemblePassContext(context: PassContext, pass: Pass, limits: ContextLimits): ContextPack {
+    const assembler = new ContextAssembler(limits);
+    try {
+      return assembler.assemble(this.sections(context, pass));
+    } catch (error) {
+      if (!(error instanceof ProtectedContextOverflowError) || pass === "obligations") {
+        throw error;
+      }
+      const delta = context.inputs.fixDelta;
+      if (delta && delta.cumulativeIncludedUpFront) {
+        try {
+          return assembler.assemble(this.sections(context, pass, { spillCumulativeDiff: true }));
+        } catch (secondError) {
+          if (!(secondError instanceof ProtectedContextOverflowError)) throw secondError;
+        }
+      }
+      return assembler.assemble(
+        this.sections(context, pass, { spillCumulativeDiff: true, spillFixDelta: true }),
+      );
+    }
+  }
+
+  private sections(
+    context: PassContext,
+    pass: Pass,
+    diffSpill: { spillCumulativeDiff?: boolean; spillFixDelta?: boolean } = {},
+  ): ContextSection[] {
     const { inputs } = context;
     const durable = this.projection(context.request.runId).delivery?.reviews[inputs.taskId];
     const sections: ContextSection[] = [
@@ -799,18 +882,21 @@ export class NativeDeliverableReviewRuntime {
     // -> allowed cumulative). Prior findings stay withheld until durable
     // own findings exist.
     if (!inputs.fixDelta) {
-      sections.push(section(
-        "submitted-diff",
-        "diff",
-        `Submitted change ${inputs.changeSetId} (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}).\n` +
-          this.changedFilesAndDiff(context),
-      ));
+      sections.push({
+        ...section(
+          "submitted-diff",
+          "diff",
+          `Submitted change ${inputs.changeSetId} (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}).\n` +
+            this.changedFilesAndDiff(context, diffSpill.spillCumulativeDiff),
+        ),
+        artifactHash: inputs.diffArtifactHash,
+      });
     }
     // W2 (AR-R28): delta-first re-review input rides both the findings
     // and the verdict pass (each pass runs in a fresh session). Prior
     // findings are never included here — the verdict context releases
     // them only after the reviewer records its own findings.
-    for (const deltaSection of this.deltaContextSections(context)) sections.push(deltaSection);
+    for (const deltaSection of this.deltaContextSections(context, diffSpill)) sections.push(deltaSection);
     // IV-1: the worker's scope report rides findings and verdict (this
     // code is past the obligations early-return). A claim to check against
     // the diff and the task validation rationales — never evidence.
@@ -860,7 +946,11 @@ export class NativeDeliverableReviewRuntime {
       `The worker's report (a claim, not evidence):\nSummary: ${inputs.workerSummary}\n` +
         `Unresolved concerns:\n${inputs.unresolvedConcerns.length > 0 ? inputs.unresolvedConcerns.map((item) => `- ${item}`).join("\n") : "- none"}`,
     ));
-    if (durable?.reviewEvidencePolicyVersion === 1) sections.push(section("review-evidence-policy", "contract", "Every verified claim requires citations: [{path, line}] or [{evidenceId}], backed by successful fs.read, an fs.search match line, inspect_evidence or complete artifact.read in THIS fresh verdict session. Earlier pass reads and context prose grant no citation authority. Surviving mutants are reserved blocking findings. Release only with survivorDispositions: [{findingId, disposition: \"not_a_real_gap\", rationale}] explaining why each survivor is not a real gap; otherwise return unsatisfied."));
+    if (durable?.reviewEvidencePolicyVersion === 1) sections.push(section(
+      "review-evidence-policy",
+      "contract",
+      "Every verified claim requires citations: [{path, line}] or [{evidenceId}], backed by successful fs.read, an fs.search match line, inspect_evidence or complete artifact.read in THIS fresh verdict session. Earlier pass reads and context prose grant no citation authority. Surviving mutants are reserved blocking findings (`mutation-survivor:*` from own-findings, plus any prior reserved survivor marked `outstanding` in priorFindingChecks which carries forward as `carried:<priorId>`). `survivorDispositions: [{findingId, disposition: \"not_a_real_gap\", rationale}]` accepts ONLY those active reserved survivor IDs—never non-reserved reviewer finding IDs (judge those in priorFindingChecks only) and never prior survivors marked `resolved`. Release each active reserved survivor only when concrete evidence shows it is not a real gap (e.g., equivalent mutant or proven killed by inspected passing tests when the runner's probe test command did not target the mutated file); otherwise return unsatisfied.",
+    ));
     sections.push(section(
       "worker-claims",
       "claims",
@@ -892,18 +982,25 @@ export class NativeDeliverableReviewRuntime {
    * fix delta as the primary surface. Initial reviews always include
    * the full diff.
    */
-  private changedFilesAndDiff(context: PassContext): string {
+  private changedFilesAndDiff(context: PassContext, spillCumulativeDiff = false): string {
     const { inputs } = context;
     if (inputs.changedPaths.length === 0) {
       return "Changed files: none. The worker submitted no file changes, so the task revision equals the baseline. " +
         "Judge whether the task's criteria are met by the existing code and the submitted evidence, and whether making no change was right.";
     }
-    return `Changed files:\n${inputs.changedPaths.map((path) => `- ${path}`).join("\n")}\n\n${this.cumulativeDiffTail(context)}`;
+    return `Changed files:\n${inputs.changedPaths.map((path) => `- ${path}`).join("\n")}\n\n${this.cumulativeDiffTail(context, spillCumulativeDiff)}`;
   }
 
-  private cumulativeDiffTail(context: PassContext): string {
+  private cumulativeDiffTail(context: PassContext, spillCumulativeDiff = false): string {
     const { inputs } = context;
     const delta = inputs.fixDelta;
+    if (spillCumulativeDiff) {
+      const diffBytes = Buffer.byteLength(inputs.diffText, "utf8");
+      return `Unified diff: spilled to artifact reference (${diffBytes} bytes exceeds the inline protected-context budget). ` +
+        `The complete cumulative diff (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}) is durably stored and authoritative: ` +
+        `read it with artifact.read at hash ${inputs.diffArtifactHash} (paging with offset/maxBytes as needed), or inspect the task-revision checkout with your fs/git tools.` +
+        (delta ? " Judge the fix delta above first." : "");
+    }
     if (!delta || delta.cumulativeIncludedUpFront) return `Unified diff:\n${inputs.diffText}`;
     return `Unified diff: withheld up front on this fix re-review (ordinary ${context.tier}-tier repair with no over-correction signal). ` +
       `The complete cumulative diff (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}) remains available: ` +
@@ -921,18 +1018,31 @@ export class NativeDeliverableReviewRuntime {
    * Prior findings are NEVER included here: the verdict context releases
    * them only after the reviewer records its own findings.
    */
-  private deltaContextSections(context: PassContext): ContextSection[] {
+  private deltaContextSections(
+    context: PassContext,
+    diffSpill: { spillCumulativeDiff?: boolean; spillFixDelta?: boolean } = {},
+  ): ContextSection[] {
     const { inputs } = context;
     const delta = inputs.fixDelta;
     if (!delta) return [];
     const fixBody = delta.fallback
       ? `Explicit conservative fallback (${delta.fallback}): prior trees, artifacts or evidence were unavailable, so the available full cumulative input stands in. ` +
         `Treat every unknown surface as unreviewed; do not assume the repair is small.`
-      : `Fix delta (prior reviewed head ${delta.priorHeadTree ?? "unknown"} -> current head ${delta.headTree ?? "unknown"}).\n` +
-        `Changed files:\n${delta.deltaFiles.map((path) => `- ${path}`).join("\n")}\n\nUnified fix diff:\n${delta.deltaText}` +
-        (delta.deltaArtifactHash ? `\nFix-delta bytes are also stored at artifact hash ${delta.deltaArtifactHash}.` : "");
+      : diffSpill.spillFixDelta
+        ? `Fix delta (prior reviewed head ${delta.priorHeadTree ?? "unknown"} -> current head ${delta.headTree ?? "unknown"}).\n` +
+          `Changed files:\n${delta.deltaFiles.map((path) => `- ${path}`).join("\n")}\n\n` +
+          `Unified fix diff: spilled to artifact reference (${Buffer.byteLength(delta.deltaText, "utf8")} bytes exceeds the inline protected-context budget). ` +
+          (delta.deltaArtifactHash
+            ? `Read the complete fix delta with artifact.read at hash ${delta.deltaArtifactHash} (paging with offset/maxBytes as needed), or inspect changed files with your fs/git tools.`
+            : `Inspect the fix delta between ${delta.priorHeadTree ?? "prior"} and ${delta.headTree ?? "current"} with your fs/git tools.`)
+        : `Fix delta (prior reviewed head ${delta.priorHeadTree ?? "unknown"} -> current head ${delta.headTree ?? "unknown"}).\n` +
+          `Changed files:\n${delta.deltaFiles.map((path) => `- ${path}`).join("\n")}\n\nUnified fix diff:\n${delta.deltaText}` +
+          (delta.deltaArtifactHash ? `\nFix-delta bytes are also stored at artifact hash ${delta.deltaArtifactHash}.` : "");
     return [
-      section("fix-delta", "diff", fixBody),
+      {
+        ...section("fix-delta", "diff", fixBody),
+        ...(delta.deltaArtifactHash ? { artifactHash: delta.deltaArtifactHash } : {}),
+      },
       section(
         "delta-files-without-findings",
         "diff",
@@ -940,7 +1050,11 @@ export class NativeDeliverableReviewRuntime {
           (delta.filesWithoutPriorFindings.length > 0
             ? delta.filesWithoutPriorFindings.map((path) => `- ${path}`).join("\n")
             : "- none") +
-          (delta.overCorrection ? "\nThe delta touches files outside prior finding locations: the full cumulative diff is included up front." : ""),
+          (delta.overCorrection
+            ? diffSpill.spillCumulativeDiff
+              ? "\nThe delta touches files outside prior finding locations: the cumulative diff is linked via artifact.read below because its inline bytes exceeded the protected-context budget."
+              : "\nThe delta touches files outside prior finding locations: the full cumulative diff is included up front."
+            : ""),
       ),
       section(
         "invalidated-evidence",
@@ -948,12 +1062,15 @@ export class NativeDeliverableReviewRuntime {
         `Evidence facts invalidated by changed tree/content identity (re-verify them; prior reads grant no authority):\n` +
           (delta.invalidatedEvidenceIds.length > 0 ? delta.invalidatedEvidenceIds.map((id) => `- ${id}`).join("\n") : "- none"),
       ),
-      section(
-        "submitted-diff",
-        "diff",
-        `Submitted change ${inputs.changeSetId} (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}).\n` +
-          this.changedFilesAndDiff(context),
-      ),
+      {
+        ...section(
+          "submitted-diff",
+          "diff",
+          `Submitted change ${inputs.changeSetId} (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}).\n` +
+            this.changedFilesAndDiff(context, diffSpill.spillCumulativeDiff),
+        ),
+        artifactHash: inputs.diffArtifactHash,
+      },
     ];
   }
 
@@ -1230,6 +1347,7 @@ export class NativeDeliverableReviewRuntime {
     }
     const finished = durable();
     if (finished?.reviewId === reviewId && finished.stage === "completed") {
+      this.options.router.recordSuccess?.(candidate.runtimeId);
       return { status: "reviewed", reviewId, runtimeId: candidate.runtimeId, independence, tier, replayed: false };
     }
     return { status: "unavailable", reviewId, reason: "delivery_review_incomplete", detail: `Review ${reviewId} ended at stage ${finished?.stage ?? "unknown"}.`, runtimeId: candidate.runtimeId };

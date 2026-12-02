@@ -1,6 +1,6 @@
 /** Strict SSE decoder for provider-side streaming, with the same timeout as JSON calls. */
 import { ProviderTransportError } from "./account-runner-model.js";
-import { PROVIDER_REQUEST_TIMEOUT_MS } from "./provider-model-utils.js";
+import { PROVIDER_REQUEST_TIMEOUT_MS, providerError, retryAfter } from "./provider-model-utils.js";
 
 export async function* readProviderSse(
   fetchImpl: typeof fetch,
@@ -14,9 +14,14 @@ export async function* readProviderSse(
   try {
     const response = await fetchImpl(url, { ...init, signal });
     if (!response.ok) {
-      const payload = await response.json().catch(() => ({})) as { error?: { message?: string; code?: string } | string };
-      const detail = typeof payload.error === "string" ? payload.error : payload.error?.message;
-      throw new ProviderTransportError(detail ?? `Provider stream failed (HTTP ${response.status})`, response.status);
+      const payload = await response.json().catch(() => ({})) as unknown;
+      const error = providerError(payload);
+      throw new ProviderTransportError(
+        error.message ?? `Provider stream failed (HTTP ${response.status})`,
+        response.status,
+        error.code,
+        retryAfter(response.headers.get("retry-after")),
+      );
     }
     if (!response.body) throw new ProviderTransportError("Provider stream has no body", response.status);
     reader = response.body.getReader();
@@ -49,7 +54,14 @@ export async function* readProviderSse(
     if (timeout.signal.aborted && !init.signal?.aborted) {
       throw new ProviderTransportError("Provider streaming request timed out", undefined, "timeout");
     }
-    throw error;
+    if (init.signal?.aborted || error instanceof ProviderTransportError || (error instanceof Error && error.name === "AbortError")) {
+      throw error;
+    }
+    throw new ProviderTransportError(
+      error instanceof Error ? error.message : "Provider streaming request failed.",
+      undefined,
+      "network_error"
+    );
   } finally {
     clearTimeout(timer);
     await reader?.cancel().catch(() => {});

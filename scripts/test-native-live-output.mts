@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { followNativeLiveModelOutput } from "../lib/client/native-model-output";
-import { applyLiveModelEvent } from "../lib/client/live-model-feed";
+import {
+  applyLiveModelEvent,
+  retainActiveLiveModelTurns,
+  visibleLiveModelTurns,
+} from "../lib/client/live-model-feed";
 import type { NativeLiveModelEvent } from "../lib/client/native-model-output";
 
 const base: NativeLiveModelEvent = {
@@ -64,4 +68,24 @@ assert.deepEqual(channelTurns[0]?.segments, [
 const restored = applyLiveModelEvent([], { ...base, sessionId: "s3", sequence: 9, phase: "delta", text: "Reading.",
   segments: [{ channel: "reasoning", text: "x" }, { channel: "text", text: "Reading." }] }, true);
 assert.equal(restored[0]?.segments.length, 2, "a reconnect snapshot restores the segment structure");
-console.log("PASS native live browser: retry isolation, snapshots, SSE authorization, fragmented frames");
+
+// Tool-only turn (reasoning + tool, empty answer text) stays visible and survives checkpoint polls
+// while its session is still actively running tools, then is superseded cleanly when the next turn starts.
+let toolLoop = applyLiveModelEvent([], { ...base, sessionId: "w1", actor: { role: "worker", id: "worker_1" }, turn: 1, sequence: 10, phase: "reset" });
+toolLoop = applyLiveModelEvent(toolLoop, { ...base, sessionId: "w1", actor: { role: "worker", id: "worker_1" }, turn: 1, sequence: 11, phase: "delta", text: "Checking file", channel: "reasoning" });
+toolLoop = applyLiveModelEvent(toolLoop, { ...base, sessionId: "w1", actor: { role: "worker", id: "worker_1" }, turn: 1, sequence: 12, phase: "delta", text: "fs.read", channel: "tool" });
+toolLoop = applyLiveModelEvent(toolLoop, { ...base, sessionId: "w1", actor: { role: "worker", id: "worker_1" }, turn: 1, sequence: 13, phase: "finish" });
+const activeSet = new Set(["w1"]);
+assert.equal(visibleLiveModelTurns(toolLoop, activeSet).length, 1, "active tool-only turn stays visible while tools execute");
+assert.equal(retainActiveLiveModelTurns(toolLoop, activeSet).length, 1, "checkpoint poll keeps active tool-only turn between model calls");
+assert.equal(visibleLiveModelTurns(toolLoop, new Set()).length, 0, "idle session drops finished textless turn");
+assert.equal(retainActiveLiveModelTurns(toolLoop, new Set()).length, 0, "checkpoint poll drops finished textless turn once session stops working");
+toolLoop = applyLiveModelEvent(toolLoop, { ...base, sessionId: "w1", actor: { role: "worker", id: "worker_1" }, turn: 2, sequence: 14, phase: "reset" });
+assert.deepEqual(toolLoop.map((item) => item.id), ["live:w1:2"], "starting turn 2 supersedes the finished textless turn 1 stub");
+// Finalized text turns are still cleared on checkpoint reconciliation so durable messages never duplicate.
+let textTurn = applyLiveModelEvent([], { ...base, sessionId: "w2", turn: 1, sequence: 20, phase: "reset" });
+textTurn = applyLiveModelEvent(textTurn, { ...base, sessionId: "w2", turn: 1, sequence: 21, phase: "delta", text: "Done." });
+textTurn = applyLiveModelEvent(textTurn, { ...base, sessionId: "w2", turn: 1, sequence: 22, phase: "finish" });
+assert.equal(retainActiveLiveModelTurns(textTurn, new Set(["w2"])).length, 0, "checkpoint poll clears finalized text turns");
+
+console.log("PASS native live browser: retry isolation, snapshots, SSE authorization, fragmented frames, steady tool-turn handoff");

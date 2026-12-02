@@ -102,11 +102,11 @@ export class ToolRegistry implements AgentToolRuntime {
         ? `Tool ${call.name} is not registered; ${call.name} is an argument of ${owner.definition.name}. Call ${owner.definition.name} with it.`
         : `Tool ${call.name} is not registered.`);
     }
-    const malformed = malformedArgumentsJson(call.arguments);
+    const malformed = malformedArgumentsInfo(call.arguments);
     if (malformed !== undefined) {
-      // The provider sent arguments that are not valid JSON. Validating the wrapper object would
-      // report a missing field ("revision ... is required"), which told a model nothing about its
-      // real mistake (tunnel test run: a bracket missing deep inside a 68k-character plan).
+      // The provider sent arguments that are not valid JSON (or truncated mid-JSON at max_tokens).
+      // Validating the wrapper object would report a missing field ("revision ... is required"),
+      // which told a model nothing about its real mistake.
       const message = malformedArgumentsMessage(call.name, malformed);
       return {
         ...failure(call, "invalid_arguments_json", message),
@@ -189,16 +189,35 @@ function failure(
   };
 }
 
-function malformedArgumentsJson(value: unknown): string | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record);
-  return keys.length === 1 && typeof record._malformedArgumentsJson === "string"
-    ? record._malformedArgumentsJson
-    : undefined;
+interface MalformedArgumentsInfo {
+  raw: string;
+  truncatedAtMaxTokens: boolean;
+  truncatedBytes?: number;
 }
 
-function malformedArgumentsMessage(toolName: string, raw: string): string {
+function malformedArgumentsInfo(value: unknown): MalformedArgumentsInfo | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record._malformedArgumentsJson !== "string") return undefined;
+  const keys = Object.keys(record);
+  const allowedKeys = new Set(["_malformedArgumentsJson", "_truncatedAtMaxTokens", "_truncatedBytes"]);
+  if (!keys.every((key) => allowedKeys.has(key))) return undefined;
+  return {
+    raw: record._malformedArgumentsJson,
+    truncatedAtMaxTokens: record._truncatedAtMaxTokens === true,
+    ...(typeof record._truncatedBytes === "number" ? { truncatedBytes: record._truncatedBytes } : {}),
+  };
+}
+
+function malformedArgumentsMessage(toolName: string, info: MalformedArgumentsInfo): string {
+  if (info.truncatedAtMaxTokens) {
+    const size = info.truncatedBytes !== undefined ? info.truncatedBytes : info.raw.length;
+    const hint = size === 0
+      ? "Keep your internal reasoning brief and emit a concise JSON payload so reasoning plus arguments fit comfortably within the output limit."
+      : "Retry with a much more concise payload (shorter descriptions, compact acceptance criteria, no repeated prose) so reasoning plus the full JSON object fit comfortably within the output limit.";
+    return `Tool call ${toolName} was NOT executed because the model response hit max_tokens mid-JSON (${size} bytes received before truncation; reasoning/thinking and tool arguments share the output token cap). ${hint}`;
+  }
+  const raw = info.raw;
   let detail = "the arguments could not be parsed";
   try {
     JSON.parse(raw);

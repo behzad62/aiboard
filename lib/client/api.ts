@@ -37,6 +37,7 @@ import {
   insertDiscussion,
   isInitialized,
   listDiscussions,
+  syncRunnerStorageAdapter,
   updateDiscussion,
   upsertBuildCheckpoint,
 } from "./store";
@@ -53,6 +54,7 @@ import { queueBuildNote } from "./build-notes";
 import { homeSettled, saveHomeSettings, startHomeSync } from "./home-client";
 import {
   getLauncherConnection,
+  inheritLauncherSessionFromOpenTabs,
   resolveRunnerConnection,
   sanitizeRunnerTokenForPersistence,
 } from "./local-runner-handoff";
@@ -524,13 +526,19 @@ export function updateDiscussionConfig(
 
 /** Load the client store (idempotent). Returns needsPassphrase when locked. */
 export async function ensureReady(): Promise<{ needsPassphrase: boolean }> {
+  // If this is a newly opened tab, inherit the active Runner session from any
+  // already-connected same-origin tab before storage/home bootstrap runs.
+  await inheritLauncherSessionFromOpenTabs();
   // Settings and keys come from the AIBoard home once the store is ready (HM4b).
   startHomeSync();
   const result = isInitialized() ? { needsPassphrase: false } : await initStore();
   // With a Runner connected, nothing reads settings before the first home read settles: a page
   // that ran a chat first would see neither the home's rows nor the old browser ones (removed by
   // an earlier page) and report the provider as not configured.
-  if (!result.needsPassphrase && getLauncherConnection()) await homeSettled();
+  if (!result.needsPassphrase && getLauncherConnection()) {
+    await homeSettled();
+    await syncRunnerStorageAdapter().catch(() => undefined);
+  }
   return result;
 }
 

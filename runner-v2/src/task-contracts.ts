@@ -103,6 +103,10 @@ export interface BuildTask {
   kind?: BuildTaskKind;
   objective: string;
   dependencies: string[];
+  /** Optional contract-first worker dispatch dependencies (defaults to `dependencies`). */
+  implementationDependencies?: string[];
+  /** Optional ordered integration dependencies (unioned with `dependencies`). */
+  integrationDependencies?: string[];
   status: TaskStatus;
   requiredCapabilities: string[];
   /** Immutable for an active attempt; absent only on legacy pre-P1 plans. */

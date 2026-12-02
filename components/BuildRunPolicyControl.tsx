@@ -30,6 +30,54 @@ const POLICIES: Array<{
   },
 ];
 
+const REVIEW_LEVELS: Array<{
+  id: "focused" | "balanced" | "thorough";
+  label: string;
+  badge: string;
+  description: string;
+  evidenceGatedPlanning: boolean;
+  alwaysRequireIndependentVerifier: boolean;
+}> = [
+  {
+    id: "focused",
+    label: "Focused",
+    badge: "High-risk only",
+    description:
+      "Fastest for small & medium work. The Architect plans and reviews tasks directly; independent plan critique and final verification run for high-risk builds only.",
+    evidenceGatedPlanning: false,
+    alwaysRequireIndependentVerifier: false,
+  },
+  {
+    id: "balanced",
+    label: "Balanced",
+    badge: "Risk-tiered",
+    description:
+      "Approve the spec and plan first. Low/medium tasks get lightweight independent inspection; deep checks, affected tests, and mutation probes run for high-risk core changes only.",
+    evidenceGatedPlanning: true,
+    alwaysRequireIndependentVerifier: false,
+  },
+  {
+    id: "thorough",
+    label: "Thorough",
+    badge: "Every build",
+    description:
+      "Maximum verification. Independent plan critique, per-task independent review, and independent final verification run on every build, including low-risk ones.",
+    evidenceGatedPlanning: true,
+    alwaysRequireIndependentVerifier: true,
+  },
+];
+
+export function activeReviewLevel(
+  value: Pick<BuildRunPolicyValue, "evidenceGatedPlanning" | "alwaysRequireIndependentVerifier">
+): "focused" | "balanced" | "thorough" | "custom" {
+  const gated = value.evidenceGatedPlanning === true;
+  const strict = value.alwaysRequireIndependentVerifier === true;
+  if (!gated && !strict) return "focused";
+  if (gated && !strict) return "balanced";
+  if (gated && strict) return "thorough";
+  return "custom";
+}
+
 export interface BuildRunPolicyValue {
   runPolicy: BuildRunPolicy;
   skillMode: BuildSkillMode;
@@ -113,6 +161,52 @@ export function BuildRunPolicyControl({
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
                   {policy.description}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <Label>Review &amp; verification level</Label>
+          {activeReviewLevel(value) === "custom" && (
+            <span className="text-[11px] font-medium text-muted-foreground">Custom</span>
+          )}
+        </div>
+        <div className="grid gap-2 sm:grid-cols-3">
+          {REVIEW_LEVELS.map((level) => {
+            const selected = activeReviewLevel(value) === level.id;
+            const locked = disabled || planningOptionsLocked;
+            return (
+              <button
+                key={level.id}
+                type="button"
+                disabled={locked}
+                aria-pressed={selected}
+                onClick={() =>
+                  onChange({
+                    ...value,
+                    evidenceGatedPlanning: level.evidenceGatedPlanning,
+                    alwaysRequireIndependentVerifier: level.alwaysRequireIndependentVerifier,
+                  })
+                }
+                className={cn(
+                  "rounded-lg border px-3 py-3 text-left text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                  selected
+                    ? "border-primary bg-primary/5 ring-2 ring-primary"
+                    : "border-border hover:bg-accent"
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">{level.label}</span>
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    {level.badge}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {level.description}
                 </p>
               </button>
             );

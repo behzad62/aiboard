@@ -72,10 +72,14 @@ test("Repository intelligence uses its injected runner for every Git query", asy
     const recorded = args as string[][];
     const repository = new RepositoryIntelligence(async (options) => {
       assert.equal(options.cwd, root); recorded.push([...options.args]);
-      return { exitCode: 0, stdout: options.args[0] === "rev-parse" ? "true\n" : "", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
     });
     assert.deepEqual(await repository.snapshot(root), { root, source: "git", entries: [], truncated: false });
-    assert.deepEqual(recorded.map((entry) => entry[0]), ["rev-parse", "ls-files", "ls-files"]);
+    assert.deepEqual(recorded.map((entry) => entry[0]), ["ls-files"]);
+    assert.deepEqual(await repository.snapshot(root, { includeIgnored: true, pathPrefix: "src" }), { root, source: "git", entries: [], truncated: false });
+    assert.deepEqual(recorded.map((entry) => entry[0]), ["ls-files", "ls-files", "ls-files"]);
+    assert.ok(recorded[1]!.includes("--") && recorded[1]!.at(-1)!.endsWith("src"));
+    assert.ok(recorded[2]!.includes("--") && recorded[2]!.at(-1)!.endsWith("src"));
     passed = true;
   } finally { if (passed) { await rm(root, { recursive: true }); t.diagnostic(`exact caller fixture removed: ${root}`); } }
 });

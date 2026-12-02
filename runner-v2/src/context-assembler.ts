@@ -176,6 +176,36 @@ export function neutralizeFraming(content: string): string {
   return content.replace(/^## /gm, "##\u200B ");
 }
 
+/**
+ * Splits static `## INSTRUCTIONS: ...` blocks (e.g. AGENTS.md, CLAUDE.md) out of an assembled
+ * context pack so callers can place them in a stable `system` message for provider prompt-cache
+ * reuse across turn/phase transitions while leaving dynamic sections in the user context message.
+ * Because `neutralizeFraming` escapes `^## ` inside section bodies, top-level `^## ` headers
+ * unambiguously delimit sections.
+ */
+export function splitStaticInstructionSections(packText: string): {
+  staticInstructions: string;
+  dynamicText: string;
+} {
+  if (!packText.includes("## INSTRUCTIONS: ")) {
+    return { staticInstructions: "", dynamicText: packText };
+  }
+  const blocks = packText.split(/\n\n(?=## [A-Z][A-Z0-9_-]*: )/);
+  const staticBlocks: string[] = [];
+  const dynamicBlocks: string[] = [];
+  for (const block of blocks) {
+    if (block.startsWith("## INSTRUCTIONS: ")) staticBlocks.push(block);
+    else dynamicBlocks.push(block);
+  }
+  if (staticBlocks.length === 0) {
+    return { staticInstructions: "", dynamicText: packText };
+  }
+  return {
+    staticInstructions: staticBlocks.join("\n\n"),
+    dynamicText: dynamicBlocks.join("\n\n"),
+  };
+}
+
 function joinedLength(values: readonly string[]): number {
   return values.reduce(
     (total, value, index) =>

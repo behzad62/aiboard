@@ -6,6 +6,7 @@ import { BuildTranscriptFeed, buildActorRole, buildModelDisplayName, buildDispla
 import { buildCrewFromDiscussion, selectBuildCrewRuntimes } from "../lib/client/build-crew";
 import { BuildWorkspace } from "../components/build/BuildWorkspace";
 import { BuildEventCenter, alertsFromDiagnostics } from "../components/build/BuildEventCenter";
+import { buildNativeBuildAlerts } from "../lib/client/build-alerts";
 import { EnvironmentInventoryPanel } from "../components/build/EnvironmentInventoryPanel";
 import { CliAttemptsPanel } from "../components/build/CliAttemptsPanel";
 import { cliAttemptViews } from "../lib/client/cli-workers";
@@ -65,6 +66,8 @@ const qualifiedFeed = renderToStaticMarkup(createElement(BuildTranscriptFeed, {
 }));
 assert.deepEqual(buildModelIdentityParts("openrouter / deepseek/flash"), { provider: "OpenRouter", model: "deepseek/flash" });
 assert.deepEqual(buildModelIdentityParts("deepseek / deepseek/deepseek-chat"), { provider: "DeepSeek", model: "deepseek/deepseek-chat" });
+assert.deepEqual(buildModelIdentityParts("anthropic:claude-opus-5-5#default"), { provider: "Anthropic", model: "claude-opus-5-5" });
+assert.deepEqual(buildModelIdentityParts("github-copilot:mai-code-2#xhigh"), { provider: "GitHub Copilot", model: "mai-code-2" });
 assert.deepEqual(buildModelIdentityParts("GPT-6"), { provider: null, model: "GPT-6" });
 assert.ok(qualifiedFeed.includes("openrouter / deepseek/flash"));
 assert.ok(qualifiedFeed.includes("border-sky-400/25 bg-sky-500/10"), "Model identity is in a filled blue chip");
@@ -210,4 +213,179 @@ console.log("PASS build UI overhaul: Run details tool inventory");
     assert.ok(section.includes(expected), expected);
   }
   console.log("PASS build UI overhaul: Run details CLI workers (CW9)");
+}
+
+// Human-friendly native build alerts: filter routine manual/cascade pauses, classify guidance handoffs and recoverable
+// tool errors as readable warnings with context, and reserve red errors for real failures.
+{
+  const nativeAlerts = buildNativeBuildAlerts({
+    runId: "run-ui-1",
+    diagnostics: [
+      { id: "native:run-ui-1:1", at: "12:00:00", phase: "model_streaming", message: "user local-user: run.paused" },
+      { id: "native:run-ui-1:2", at: "12:00:01", phase: "model_streaming", message: "runner native-architect-runtime: run.paused" },
+    ],
+    events: [
+      {
+        sequence: 10, type: "run.paused", occurredAt: "2026-11-22T07:43:43.000Z",
+        actor: { role: "runner", id: "build-runtime" },
+        payload: { reason: "plan_start_required", detail: "The plan is ready." },
+      },
+      {
+        sequence: 11, type: "guidance.requested", occurredAt: "2026-11-22T08:01:57.000Z",
+        actor: { role: "worker", id: "worker_T-SB1_1" },
+        payload: {
+          requestId: "T-SB1-attempt1-budget-handoff",
+          question: "I ran out of turns on T-SB1 attempt 1 before I could change any code. Please reschedule.",
+        },
+      },
+      {
+        sequence: 12, type: "run.paused", occurredAt: "2026-11-22T08:05:55.000Z",
+        actor: { role: "user", id: "local-user" },
+        payload: { reason: "user" },
+      },
+      {
+        sequence: 13, type: "run.paused", occurredAt: "2026-11-22T08:05:56.000Z",
+        actor: { role: "runner", id: "native-architect-runtime" },
+        payload: { reason: "cancelled:Build run-ui-1 paused." },
+      },
+    ],
+    projection: {
+      guidance: {
+        "T-SB1-attempt1-budget-handoff": {
+          requestId: "T-SB1-attempt1-budget-handoff",
+          taskId: "T-SB1",
+          blocking: true,
+          question: "I ran out of turns on T-SB1 attempt 1 before I could change any code.",
+          evidenceSequence: 0,
+          version: 1,
+          status: "open",
+        },
+      },
+    } as never,
+    observability: {
+      planning: { startAuthorized: true },
+      agents: [
+        {
+          sessionId: "worker:run-ui-1:T-SB1:1",
+          actor: { role: "worker", id: "worker_T-SB1_1" },
+          status: "suspended",
+          turns: 48,
+          suspensionReason: "waiting_for_architect",
+          error: "T-SB1-attempt1-budget-handoff",
+          lastSequence: 11,
+        },
+      ],
+      tools: [
+        {
+          sequence: 5,
+          sessionId: "architect:run-ui-1",
+          callId: "call-1",
+          toolName: "fs.search",
+          status: "completed",
+          occurredAt: "2026-11-21T21:26:45.000Z",
+          isError: true,
+          errorCode: "invalid_glob",
+        },
+        {
+          sequence: 6,
+          sessionId: "worker:run-ui-1:T-SB1:1",
+          callId: "call-2",
+          toolName: "process.run",
+          status: "completed",
+          occurredAt: "2026-11-22T07:50:00.000Z",
+          isError: true,
+          errorCode: "process_timeout",
+          errorMessage: "Command exceeded 90000 ms. A longer job belongs in process.start.",
+          errorDetail: "The command ran past its 90000 ms limit.",
+          durationMs: 91_580,
+        },
+      ],
+    } as never,
+    formatTime: () => "12:05:00",
+  });
+  const warnings = nativeAlerts.filter((item) => item.kind === "warning");
+  const errors = nativeAlerts.filter((item) => item.kind === "error");
+  assert.equal(warnings.length, 3, `expected plan pause + guidance + recoverable fs.search warning, got ${JSON.stringify(warnings)}`);
+  assert.deepEqual(
+    warnings.map((item) => item.title),
+    [
+      "File search skipped an invalid pattern",
+      "Plan approved and started",
+      "Worker requested Architect guidance",
+    ],
+    "alerts stay ordered oldest-to-newest so BuildEventCenter reverses them to newest-first"
+  );
+  assert.ok(warnings.some((item) => item.title === "Plan approved and started" && item.statusLabel === "Started"));
+  assert.ok(warnings.some((item) => item.title === "Worker requested Architect guidance" && item.taskId === "T-SB1" && item.message.includes("I ran out of turns")));
+  assert.ok(warnings.some((item) => item.title === "File search skipped an invalid pattern" && item.statusLabel === "Recoverable"));
+  assert.equal(errors.length, 1, "only genuine permission/runtime/timeout errors stay in Errors");
+  assert.equal(errors[0]!.title, "Command run timed out");
+  assert.equal(errors[0]!.message, "Command exceeded 90000 ms. A longer job belongs in process.start.");
+  assert.equal(errors[0]!.taskId, "T-SB1");
+  assert.ok(errors[0]!.technicalDetail?.includes("Duration: 1m 32s"), errors[0]!.technicalDetail);
+  assert.ok(errors[0]!.technicalDetail?.includes("The command ran past its 90000 ms limit."), errors[0]!.technicalDetail);
+  assert.ok(warnings[2]!.technicalDetail?.includes("Worker message:\nI ran out of turns"), warnings[2]!.technicalDetail);
+  assert.ok(!nativeAlerts.some((item) => item.message.includes("user local-user: run.paused")), "raw manual pause never surfaces");
+  assert.ok(!nativeAlerts.some((item) => item.message.includes("worker worker_T-SB1_1: T-SB1-attempt1-budget-handoff")), "raw guidance id never surfaces as error");
+  console.log("PASS build UI overhaul: human-friendly native build alerts");
+}
+
+// Active worker card stays in one bordered card shell across thinking -> tool execution -> next turn
+// instead of disappearing and swapping to a flat unbordered divider row.
+{
+  const toolRunningFeed = renderToStaticMarkup(createElement(BuildTranscriptFeed, {
+    messages: [
+      {
+        id: "live:worker:run:T-SB7:4:70",
+        sessionId: "worker:run:T-SB7:4",
+        round: 1,
+        modelId: "deepseek:deepseek-flash",
+        modelName: "Worker · deepseek / deepseek-flash",
+        taskId: "T-SB7",
+        taskTitle: "Users keep, export, apply or discard task work",
+        content: "",
+        segments: [
+          { channel: "reasoning", text: "Inspecting workspace manager before patching." },
+          { channel: "tool", text: "fs.read" },
+        ],
+        streaming: false,
+        liveActive: true,
+      },
+    ],
+    active: true,
+    activeActors: [
+      {
+        id: "worker:run:T-SB7:4",
+        role: "worker",
+        name: "deepseek / deepseek-flash",
+        modelId: "deepseek:deepseek-flash",
+        taskId: "T-SB7",
+        taskTitle: "Users keep, export, apply or discard task work",
+      },
+    ],
+    onDownload() {},
+  }));
+  assert.equal((toolRunningFeed.match(/<article/g) ?? []).length, 1, "active tool-running turn renders one card and suppresses duplicate activeActors row");
+  assert.ok(toolRunningFeed.includes("Working…"), "header reflects active tool execution");
+  assert.ok(toolRunningFeed.includes("Thought"), "finished reasoning line stays rendered without pulsing Thinking");
+  assert.ok(toolRunningFeed.includes("fs.read"), "tool segment stays visible while the tool executes");
+
+  const unstreamedOnlyFeed = renderToStaticMarkup(createElement(BuildTranscriptFeed, {
+    messages: [],
+    active: true,
+    activeActors: [
+      {
+        id: "worker:run:T-SB7:4",
+        role: "worker",
+        name: "deepseek / deepseek-flash",
+        modelId: "deepseek:deepseek-flash",
+        taskId: "T-SB7",
+        taskTitle: "Users keep, export, apply or discard task work",
+      },
+    ],
+    onDownload() {},
+  }));
+  assert.equal((unstreamedOnlyFeed.match(/<article/g) ?? []).length, 1, "unstreamed active actor uses the same bordered card shell inside the timeline");
+  assert.ok(unstreamedOnlyFeed.includes("rounded-xl border bg-card/70"));
+  console.log("PASS build UI overhaul: steady active worker card without turn-boundary flicker");
 }

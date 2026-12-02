@@ -651,6 +651,297 @@ test("a late binding needs an unresolved host duty, and a takeover can never sta
   assert.deepEqual(parseHostLaunchRecord(structuredClone(bound)), bound);
 });
 
+test("settled launches and released sessions do not exhaust active host or session capacity (in-memory and SQLite)", async () => {
+  const adoptOnly = (
+    writer: ReturnType<typeof getStreamingSessionKernelWriter>,
+    launchId: string,
+    sessionId: string,
+  ) => {
+    const rec = { ...hostRecord(), launchId, sessionId, effects: [{ ...hostRecord().effects[0], effectId: `isolate:${launchId}` }] };
+    writer.prepareLaunch(rec);
+    writer.transitionLaunch({ type: "bind_isolation", launchId, ownerId: "host:run-1", fencingToken: 1, expectedRevision: 0, lease: leaseBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_launch", launchId, ownerId: "host:run-1", fencingToken: 1, expectedRevision: 1, at: now });
+    writer.transitionLaunch({ type: "bind_backend", launchId, ownerId: "host:run-1", fencingToken: 1, expectedRevision: 2, backendBinding: backendBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_channel", launchId, ownerId: "host:run-1", fencingToken: 1, expectedRevision: 3, at: now });
+    writer.claimHostOutputCheckpoint({ launchId, ownerId: "host:run-1", fencingToken: 1, expectedRevision: 4, at: now, record: { ...outputCheckpointRecord(), sessionId } });
+    const verified = writer.transitionLaunch({ type: "verify_handshake", launchId, ownerId: "host:run-1", fencingToken: 1, expectedRevision: 5, handshakeDigest: "b".repeat(64), at: now });
+    return writer.commitAdoption({
+      launchId, ownerId: verified.ownerId, fencingToken: verified.fencingToken,
+      expectedRevision: verified.revision, at: now, sessionRecord: activeSessionRecord(sessionId),
+    });
+  };
+
+  const releaseSession = (
+    writer: ReturnType<typeof getStreamingSessionKernelWriter>,
+    sessionId: string,
+    revision: number,
+  ) => {
+    let cleaning = writer.apply({
+      type: "begin_cleanup", sessionId, expectedRevision: revision,
+      ownerId: "session-owner", fencingToken: 1, at: now, effectId: `cleanup:${sessionId}`,
+    });
+    for (const resource of [
+      "workload_quiescence",
+      "retained_output_settlement",
+      "evidence",
+      "channel_detach",
+      "backend_release",
+      "isolation_release",
+    ] as const) {
+      cleaning = writer.apply({
+        type: "begin_cleanup_resource", sessionId, ownerId: cleaning.ownerId,
+        fencingToken: cleaning.fencingToken, expectedRevision: cleaning.revision,
+        effectId: `cleanup:${sessionId}`, resource,
+        startedAt: now, deadlineAt: "2026-08-30T00:00:30.000Z", at: now,
+      });
+      const attempt = cleaning.effects.find((effect) => effect.kind === "cleanup")!.progress!.resources.find((fact) => fact.resource === resource)!.attempt!;
+      cleaning = writer.apply({
+        type: "settle_cleanup_resource", sessionId, ownerId: cleaning.ownerId,
+        fencingToken: cleaning.fencingToken, expectedRevision: cleaning.revision,
+        effectId: `cleanup:${sessionId}`, resource,
+        attemptId: attempt.attemptId, attemptOwnerId: attempt.ownerId,
+        attemptFencingToken: attempt.fencingToken, result: "verified",
+        ...(resource === "evidence" ? { evidence: { kind: "same_runtime_finalization", digest: "e".repeat(64), lossy: false } } : {}),
+        at: now,
+      });
+    }
+    const released = writer.apply({
+      type: "acknowledge_cleanup", sessionId, expectedRevision: cleaning.revision,
+      ownerId: "session-owner", fencingToken: 1, at: now, effectId: `cleanup:${sessionId}`,
+    });
+    assert.equal(released.state, "released");
+  };
+
+  const runScenario = (kernel: ReturnType<typeof createInMemoryStreamingSessionStore>) => {
+    const writer = getStreamingSessionKernelWriter(kernel);
+    // While an adopted session is still active, its handed_off launch still counts against launch capacity.
+    const first = adoptOnly(writer, "launch-1", "stream-1");
+    assert.throws(
+      () => writer.prepareLaunch({ ...hostRecord(), launchId: "launch-2", sessionId: "stream-2", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-2" }] }),
+      (error) => error instanceof StreamingSessionStoreError && error.code === "capacity_exceeded",
+    );
+    releaseSession(writer, "stream-1", first.session.revision);
+
+    // Once stream-1 settles to released, launch-2 + stream-2 succeed even with capacity=1.
+    const second = adoptOnly(writer, "launch-2", "stream-2");
+    releaseSession(writer, "stream-2", second.session.revision);
+    assert.equal(kernel.store.listHostLaunchIds().length, 2, "settled historical launches remain intact");
+    assert.equal(kernel.store.listSessionIds().length, 2, "settled historical sessions remain intact");
+
+    // While launch-3 is still active/unsettled, launch-4 MUST be refused with capacity_exceeded.
+    const launch3 = { ...hostRecord(), launchId: "launch-3", sessionId: "stream-3", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-3" }] };
+    const launch4 = { ...hostRecord(), launchId: "launch-4", sessionId: "stream-4", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-4" }] };
+    writer.prepareLaunch(launch3);
+    assert.throws(
+      () => writer.prepareLaunch(launch4),
+      (error) => error instanceof StreamingSessionStoreError && error.code === "capacity_exceeded",
+    );
+    assert.equal(kernel.store.readHostLaunch("launch-3")?.state, "prepared");
+    assert.equal(kernel.store.readHostLaunch("launch-4"), undefined);
+  };
+
+  runScenario(createInMemoryStreamingSessionStore({ maxRecords: 1, maxHostLaunchRecords: 1 }));
+
+  const root = await mkdtemp(join(tmpdir(), "runner-v2-active-cap-"));
+  const dbPath = join(root, "sessions.sqlite");
+  const key = new Uint8Array(32).fill(9);
+  let sqliteKernel: ReturnType<typeof openSqliteStreamingSessionStore> | undefined;
+  try {
+    sqliteKernel = openSqliteStreamingSessionStore(dbPath, key, { maxRecords: 1, maxHostLaunchRecords: 1 });
+    runScenario(sqliteKernel);
+
+    // Tampering with a settled SQLite row to forge state without valid HMAC fails closed on capacity scan.
+    const raw = readRawHostRow(dbPath, "launch-1");
+    const database = new DatabaseSync(dbPath);
+    try {
+      const tampered = raw.record_json.replace("\"handed_off\"", "\"released\"");
+      database.prepare("UPDATE streaming_host_launches SET record_json = ? WHERE launch_id = ?").run(tampered, "launch-1");
+    } finally {
+      database.close();
+    }
+    const writer = getStreamingSessionKernelWriter(sqliteKernel);
+    assert.throws(
+      () => writer.prepareLaunch({ ...hostRecord(), launchId: "launch-5", sessionId: "stream-5", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-5" }] }),
+      (error) => error instanceof StreamingSessionStoreError && error.code === "invalid_record",
+    );
+  } finally {
+    try { sqliteKernel?.store.close(); } catch {}
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLite atomic adoption retains host ownership with capacity_exceeded when active session capacity is full", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-v2-adopt-cap-"));
+  const dbPath = join(root, "sessions.sqlite");
+  const key = new Uint8Array(32).fill(11);
+  let kernel: ReturnType<typeof openSqliteStreamingSessionStore> | undefined;
+  try {
+    kernel = openSqliteStreamingSessionStore(dbPath, key, { maxRecords: 1, maxHostLaunchRecords: 2 });
+    const writer = getStreamingSessionKernelWriter(kernel);
+    writer.claim(activeSessionRecord("existing-active"));
+    writer.prepareLaunch(hostRecord());
+    writer.transitionLaunch({ type: "bind_isolation", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 0, lease: leaseBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_launch", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 1, at: now });
+    writer.transitionLaunch({ type: "bind_backend", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 2, backendBinding: backendBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_channel", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 3, at: now });
+    writer.claimHostOutputCheckpoint({ launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 4, at: now, record: outputCheckpointRecord() });
+    const host = writer.transitionLaunch({ type: "verify_handshake", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 5, handshakeDigest: "b".repeat(64), at: now });
+    assert.throws(
+      () => writer.commitAdoption({ launchId: "launch-1", ownerId: host.ownerId, fencingToken: host.fencingToken, expectedRevision: host.revision, at: now, sessionRecord: activeSessionRecord("stream-1") }),
+      (error) => error instanceof StreamingSessionStoreError && error.code === "capacity_exceeded",
+    );
+    assert.equal(kernel.store.readHostLaunch("launch-1")?.state, "handshake_verified");
+    assert.equal(kernel.store.readBySession("stream-1"), undefined);
+  } finally {
+    try { kernel?.store.close(); } catch {}
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLite row verification binds primary keys against signed row-substitution attacks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-v2-pk-binding-"));
+  const dbPath = join(root, "sessions.sqlite");
+  const key = new Uint8Array(32).fill(13);
+  let kernel: ReturnType<typeof openSqliteStreamingSessionStore> | undefined;
+  try {
+    kernel = openSqliteStreamingSessionStore(dbPath, key, { maxRecords: 1, maxHostLaunchRecords: 1 });
+    const writer = getStreamingSessionKernelWriter(kernel);
+    const first = { ...hostRecord(), launchId: "launch-settled", sessionId: "stream-settled", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-settled" }] };
+    writer.prepareLaunch(first);
+    const cleaningLaunch = writer.transitionLaunch({ type: "begin_cleanup", launchId: "launch-settled", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 0, at: now });
+    writer.transitionLaunch({ type: "settle_cleanup_cleaned", launchId: "launch-settled", ownerId: "host:run-1", fencingToken: 1, expectedRevision: cleaningLaunch.revision, results: [{ resource: "host", identity: "host:launch-settled", ownerId: "host:run-1", fencingToken: 1, status: "succeeded" }], at: now });
+    writer.prepareLaunch({ ...hostRecord(), launchId: "launch-active", sessionId: "stream-active", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-active" }] });
+
+    writer.claim(activeSessionRecord("session-settled"));
+    let sClean = writer.apply({ type: "begin_cleanup", sessionId: "session-settled", expectedRevision: 1, ownerId: "session-owner", fencingToken: 1, at: now, effectId: "cleanup:session-settled" });
+    for (const resource of ["workload_quiescence", "retained_output_settlement", "evidence", "channel_detach", "backend_release", "isolation_release"] as const) {
+      sClean = writer.apply({ type: "begin_cleanup_resource", sessionId: "session-settled", ownerId: sClean.ownerId, fencingToken: sClean.fencingToken, expectedRevision: sClean.revision, effectId: "cleanup:session-settled", resource, startedAt: now, deadlineAt: "2026-08-30T00:00:30.000Z", at: now });
+      const attempt = sClean.effects.find((effect) => effect.kind === "cleanup")!.progress!.resources.find((fact) => fact.resource === resource)!.attempt!;
+      sClean = writer.apply({ type: "settle_cleanup_resource", sessionId: "session-settled", ownerId: sClean.ownerId, fencingToken: sClean.fencingToken, expectedRevision: sClean.revision, effectId: "cleanup:session-settled", resource, attemptId: attempt.attemptId, attemptOwnerId: attempt.ownerId, attemptFencingToken: attempt.fencingToken, result: "verified", ...(resource === "evidence" ? { evidence: { kind: "same_runtime_finalization", digest: "e".repeat(64), lossy: false } } : {}), at: now });
+    }
+    writer.apply({ type: "acknowledge_cleanup", sessionId: "session-settled", expectedRevision: sClean.revision, ownerId: "session-owner", fencingToken: 1, at: now, effectId: "cleanup:session-settled" });
+    writer.claim(activeSessionRecord("session-active"));
+
+    // Substitute legitimately signed settled row payloads onto active PKs in both tables.
+    const database = new DatabaseSync(dbPath);
+    try {
+      const settledLaunch = database.prepare("SELECT record_json, integrity, revision FROM streaming_host_launches WHERE launch_id = ?").get("launch-settled") as { record_json: string; integrity: string; revision: number };
+      database.prepare("UPDATE streaming_host_launches SET record_json = ?, integrity = ?, revision = ? WHERE launch_id = ?")
+        .run(settledLaunch.record_json, settledLaunch.integrity, settledLaunch.revision, "launch-active");
+      const settledSession = database.prepare("SELECT record_json, integrity, revision FROM streaming_sessions WHERE session_id = ?").get("session-settled") as { record_json: string; integrity: string; revision: number };
+      database.prepare("UPDATE streaming_sessions SET record_json = ?, integrity = ?, revision = ? WHERE session_id = ?")
+        .run(settledSession.record_json, settledSession.integrity, settledSession.revision, "session-active");
+    } finally {
+      database.close();
+    }
+
+    assert.throws(() => kernel!.store.readHostLaunch("launch-active"), (error) => error instanceof StreamingSessionStoreError && error.code === "invalid_record");
+    assert.throws(() => writer.prepareLaunch({ ...hostRecord(), launchId: "launch-new", sessionId: "stream-new", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-new" }] }), (error) => error instanceof StreamingSessionStoreError && error.code === "invalid_record");
+    assert.throws(() => kernel!.store.readBySession("session-active"), (error) => error instanceof StreamingSessionStoreError && error.code === "invalid_record");
+    assert.throws(() => writer.claim(activeSessionRecord("session-new")), (error) => error instanceof StreamingSessionStoreError && error.code === "invalid_record");
+  } finally {
+    try { kernel?.store.close(); } catch {}
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLite commitAdoption brackets actual insert with adoptionFault past settled capacity and enforces parity/tamper checks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-v2-adopt-fault-"));
+  const dbPath = join(root, "sessions.sqlite");
+  const key = new Uint8Array(32).fill(15);
+  let kernel: ReturnType<typeof openSqliteStreamingSessionStore> | undefined;
+  try {
+    let faultTriggered = false;
+    let shouldFault = false;
+    kernel = openSqliteStreamingSessionStore(dbPath, key, {
+      maxRecords: 1,
+      maxHostLaunchRecords: 1,
+      adoptionFault: (point) => {
+        if (shouldFault && point === "after_session_insert") {
+          faultTriggered = true;
+          throw new Error("injected:after_session_insert");
+        }
+      },
+    });
+    const writer = getStreamingSessionKernelWriter(kernel);
+    // Fill table with 1 settled historical session so COUNT(*) >= maxRecords (1) while active count = 0.
+    writer.claim(activeSessionRecord("stream-settled"));
+    let sClean = writer.apply({ type: "begin_cleanup", sessionId: "stream-settled", expectedRevision: 1, ownerId: "session-owner", fencingToken: 1, at: now, effectId: "cleanup:stream-settled" });
+    for (const resource of ["workload_quiescence", "retained_output_settlement", "evidence", "channel_detach", "backend_release", "isolation_release"] as const) {
+      sClean = writer.apply({ type: "begin_cleanup_resource", sessionId: "stream-settled", ownerId: sClean.ownerId, fencingToken: sClean.fencingToken, expectedRevision: sClean.revision, effectId: "cleanup:stream-settled", resource, startedAt: now, deadlineAt: "2026-08-30T00:00:30.000Z", at: now });
+      const attempt = sClean.effects.find((effect) => effect.kind === "cleanup")!.progress!.resources.find((fact) => fact.resource === resource)!.attempt!;
+      sClean = writer.apply({ type: "settle_cleanup_resource", sessionId: "stream-settled", ownerId: sClean.ownerId, fencingToken: sClean.fencingToken, expectedRevision: sClean.revision, effectId: "cleanup:stream-settled", resource, attemptId: attempt.attemptId, attemptOwnerId: attempt.ownerId, attemptFencingToken: attempt.fencingToken, result: "verified", ...(resource === "evidence" ? { evidence: { kind: "same_runtime_finalization", digest: "e".repeat(64), lossy: false } } : {}), at: now });
+    }
+    writer.apply({ type: "acknowledge_cleanup", sessionId: "stream-settled", expectedRevision: sClean.revision, ownerId: "session-owner", fencingToken: 1, at: now, effectId: "cleanup:stream-settled" });
+
+    // Prepare launch-1 to handshake_verified, then inject after_session_insert fault past settled capacity.
+    writer.prepareLaunch(hostRecord());
+    writer.transitionLaunch({ type: "bind_isolation", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 0, lease: leaseBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_launch", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 1, at: now });
+    writer.transitionLaunch({ type: "bind_backend", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 2, backendBinding: backendBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_channel", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 3, at: now });
+    writer.claimHostOutputCheckpoint({ launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 4, at: now, record: outputCheckpointRecord() });
+    const verified = writer.transitionLaunch({ type: "verify_handshake", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 5, handshakeDigest: "b".repeat(64), at: now });
+
+    shouldFault = true;
+    assert.throws(
+      () => writer.commitAdoption({ launchId: "launch-1", ownerId: verified.ownerId, fencingToken: verified.fencingToken, expectedRevision: verified.revision, at: now, sessionRecord: activeSessionRecord("stream-1") }),
+      /injected:after_session_insert/,
+    );
+    assert.equal(faultTriggered, true);
+    assert.equal(kernel.store.readHostLaunch("launch-1")?.state, "handshake_verified");
+    assert.equal(kernel.store.readBySession("stream-1"), undefined);
+
+    // Retry without fault succeeds atomically.
+    shouldFault = false;
+    const adopted = writer.commitAdoption({ launchId: "launch-1", ownerId: verified.ownerId, fencingToken: verified.fencingToken, expectedRevision: verified.revision, at: now, sessionRecord: activeSessionRecord("stream-1") });
+    assert.equal(adopted.launch.state, "handed_off");
+    assert.equal(adopted.session.state, "active");
+
+    // Deleting the paired session of a handed_off launch fails closed during prepareLaunch capacity check.
+    const database = new DatabaseSync(dbPath);
+    try {
+      database.prepare("DELETE FROM streaming_sessions WHERE session_id = ?").run("stream-1");
+    } finally {
+      database.close();
+    }
+    assert.throws(
+      () => writer.prepareLaunch({ ...hostRecord(), launchId: "launch-2", sessionId: "stream-2", effects: [{ ...hostRecord().effects[0], effectId: "isolate:launch-2" }] }),
+      (error) => error instanceof StreamingSessionStoreError && error.code === "identity_conflict",
+    );
+  } finally {
+    try { kernel?.store.close(); } catch {}
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLite commitAdoption rejects identical existing session when launch is still handshake_verified (in-memory parity)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-v2-adopt-parity-"));
+  const dbPath = join(root, "sessions.sqlite");
+  const key = new Uint8Array(32).fill(17);
+  let kernel: ReturnType<typeof openSqliteStreamingSessionStore> | undefined;
+  try {
+    kernel = openSqliteStreamingSessionStore(dbPath, key, { maxRecords: 2, maxHostLaunchRecords: 2 });
+    const writer = getStreamingSessionKernelWriter(kernel);
+    writer.claim(activeSessionRecord("stream-1"));
+    writer.prepareLaunch(hostRecord());
+    writer.transitionLaunch({ type: "bind_isolation", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 0, lease: leaseBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_launch", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 1, at: now });
+    writer.transitionLaunch({ type: "bind_backend", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 2, backendBinding: backendBinding(), at: now });
+    writer.transitionLaunch({ type: "begin_channel", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 3, at: now });
+    writer.claimHostOutputCheckpoint({ launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 4, at: now, record: outputCheckpointRecord() });
+    const verified = writer.transitionLaunch({ type: "verify_handshake", launchId: "launch-1", ownerId: "host:run-1", fencingToken: 1, expectedRevision: 5, handshakeDigest: "b".repeat(64), at: now });
+    assert.throws(
+      () => writer.commitAdoption({ launchId: "launch-1", ownerId: verified.ownerId, fencingToken: verified.fencingToken, expectedRevision: verified.revision, at: now, sessionRecord: activeSessionRecord("stream-1") }),
+      (error) => error instanceof StreamingSessionStoreError && error.code === "invalid_state",
+    );
+    assert.equal(kernel.store.readHostLaunch("launch-1")?.state, "handshake_verified");
+  } finally {
+    try { kernel?.store.close(); } catch {}
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 function hostRecord() {
   return {
     recordKind: "runner.host-launch" as const, schemaVersion: HOST_LAUNCH_RECORD_VERSION,

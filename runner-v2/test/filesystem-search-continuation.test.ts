@@ -170,5 +170,8 @@ test("glob compiler matches basenames, paths, braces and character classes", () 
   assert.ok(match("docs/readme.md")); assert.ok(match("src/test-1.ts")); assert.ok(match("src/a/b/test-x.js"));
   assert.ok(match("lib/alpha.ts")); assert.ok(!match("lib/gamma.ts")); assert.ok(!match("src/test-10.ts"));
   assert.equal(compileGlobs([], "include"), undefined);
+  const singleString = compileGlobs("*.ts", "include")!;
+  assert.ok(singleString("runner-v2/src/app.ts"));
+  assert.ok(!singleString("runner-v2/src/app.md"));
   assert.throws(() => compileGlobs(["a{b"], "include"), /Unbalanced/);
 });

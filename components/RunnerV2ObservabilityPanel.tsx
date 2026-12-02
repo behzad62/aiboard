@@ -28,7 +28,9 @@ import {
   type NativeFinalVerificationObservability,
   type NativeIndependentVerifierObservability,
   type NativePlanCritiqueState,
+  type NativeRunnerConnection,
 } from "@/lib/client/runner-v2";
+import { BuildPerformanceInspector } from "@/components/BuildPerformanceInspector";
 import { projectNativeAcceptanceContract } from "@/lib/client/runner-v2";
 import {
   finalVerificationCheckRows,
@@ -1207,11 +1209,13 @@ export function RunnerV2SteeringPanel({
 export function RunnerV2ObservabilityPanel({
   snapshot,
   projection,
+  connection,
   onDownloadAudit,
   onExtendRepairCycles,
 }: {
   snapshot: NativeBuildObservability | null;
   projection?: NativeBuildProjection | null;
+  connection?: NativeRunnerConnection;
   onDownloadAudit?: () => void;
   onExtendRepairCycles?: (additionalRepairPlans: number, idempotencyKey: string) => Promise<void>;
 }) {
@@ -1436,6 +1440,12 @@ export function RunnerV2ObservabilityPanel({
           )}
         </UserSection>
       </div>
+
+      <BuildPerformanceInspector
+        runId={snapshot.runId}
+        performance={snapshot.performance}
+        connection={connection}
+      />
 
       <details className="border-t">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium outline-none marker:content-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5">

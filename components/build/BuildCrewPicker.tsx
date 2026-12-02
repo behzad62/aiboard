@@ -88,8 +88,8 @@ export function reviewerDuties(planning: BuildCrewPlanningContext): Array<{ step
       detail: planOnly
         ? "Skipped: plan-only runs do not start workers."
         : planning.evidenceGatedPlanning
-          ? "Every submitted task is checked. Low-risk tasks get lighter inspection; high-risk tasks get deeper checks and tests."
-          : "Off: the Architect reviews submitted tasks; no mandatory separate task Reviewer runs.",
+          ? "Every submitted task is checked. Low/medium-risk tasks get lightweight inspection; deep checks, affected tests, and mutation probes run for high-risk core changes only."
+          : "Off: the Architect reviews submitted tasks directly; no mandatory separate task Reviewer runs.",
       runs: !planOnly && planning.evidenceGatedPlanning,
     },
     {

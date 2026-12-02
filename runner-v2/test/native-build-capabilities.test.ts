@@ -1119,16 +1119,16 @@ test("NativeBuildFactory handle close releases owned stores while retaining reco
 
     assert.deepEqual(released, [
       "subprocess_runtime",
-      "budget_ledger",
-      "tool_ledger",
-      "session_store",
-      "scheduler_store",
-      "evidence_store",
       "capabilities",
       "execution_isolation",
       // The certified Windows portable host owns both the semantic-probe
       // inspection session and the run's portable-backend inspection session.
       ...(process.platform === "win32" ? ["process_inspection", "process_inspection"] : []),
+      "budget_ledger",
+      "tool_ledger",
+      "session_store",
+      "scheduler_store",
+      "evidence_store",
     ]);
     const root = runRoot(fixture.state, runId);
     for (const database of [

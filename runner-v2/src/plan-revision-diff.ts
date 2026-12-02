@@ -20,6 +20,8 @@ export interface PlanRevisionDiff {
   revisionId: string;
   note: string;
   tasks: PlanSectionDiff;
+  /** Pre-revision versions of tasks in `tasks.changed`, so a re-reviewer can inspect the exact before/after contract. */
+  priorChangedTasks?: unknown[];
   phases: PlanSectionDiff;
   requirements: PlanSectionDiff;
   planningDecisions: PlanSectionDiff;
@@ -28,21 +30,90 @@ export interface PlanRevisionDiff {
 
 /**
  * What a coverage re-review needs from a revised plan: everything that changed since the revision the
- * prior review judged, in full, and only the ids of what did not. Re-sending the whole plan on every
- * revision made each re-review a full-plan review (tunnel run: ~118 KB per pass).
+ * prior review judged, in full, plus the prior versions of changed tasks and the full records of any
+ * unchanged tasks directly coupled to or referenced by added/changed items (so relocated work or
+ * dependency neighbors are never truncated away). Unrelated unchanged items stay compact by id.
  */
 export function planRevisionDiff(prior: ExecutionPlanRevision, current: ExecutionPlanRevision): PlanRevisionDiff {
+  const phases = diffSection(prior.phases, current.phases, (phase) => without(phase, DERIVED_PHASE_FIELDS));
+  const requirements = diffSection(prior.requirements, current.requirements, (requirement) => without(requirement, DERIVED_REQUIREMENT_FIELDS));
+  const planningDecisions = diffSection(prior.planningDecisions, current.planningDecisions);
+
+  const priorTasksById = new Map(prior.tasks.map((task) => [task.id, task]));
+  const nextTaskIds = new Set(current.tasks.map((task) => task.id));
+  const addedTasks: ExecutionPlanRevision["tasks"][number][] = [];
+  const changedTasks: ExecutionPlanRevision["tasks"][number][] = [];
+  const unchangedTasks: ExecutionPlanRevision["tasks"][number][] = [];
+  const priorChangedTasks: unknown[] = [];
+  const removedTaskIds: string[] = [];
+
+  for (const task of current.tasks) {
+    const earlier = priorTasksById.get(task.id);
+    if (!earlier) {
+      addedTasks.push(task);
+    } else if (stableJson(without(earlier, RESTAMPED_TASK_FIELDS)) !== stableJson(without(task, RESTAMPED_TASK_FIELDS))) {
+      changedTasks.push(task);
+      priorChangedTasks.push(without(earlier, RESTAMPED_TASK_FIELDS));
+    } else {
+      unchangedTasks.push(task);
+    }
+  }
+  for (const task of prior.tasks) {
+    if (!nextTaskIds.has(task.id)) removedTaskIds.push(task.id);
+  }
+
+  // Any unchanged task that depends on an added/changed task, is depended on by one,
+  // or is named anywhere in the added/changed tasks, requirements, or planning decisions
+  // rides in full so the coverage reviewer can verify relocated work and dependency edges.
+  const touchedTaskIds = new Set<string>([
+    ...addedTasks.map((t) => t.id),
+    ...changedTasks.map((t) => t.id),
+    ...removedTaskIds,
+  ]);
+  const touchedDeps = new Set<string>();
+  for (const task of [...addedTasks, ...changedTasks]) {
+    for (const dep of task.dependencies ?? []) touchedDeps.add(dep);
+  }
+  const changedPayloadText = JSON.stringify([
+    addedTasks,
+    changedTasks,
+    priorChangedTasks,
+    requirements.added,
+    requirements.changed,
+    planningDecisions.added,
+    planningDecisions.changed,
+  ]);
+
+  const isCoupledUnchanged = (task: ExecutionPlanRevision["tasks"][number]): boolean => {
+    if (touchedDeps.has(task.id)) return true;
+    if ((task.dependencies ?? []).some((dep) => touchedTaskIds.has(dep))) return true;
+    if (task.id.length >= 2 && changedPayloadText.includes(task.id)) return true;
+    return false;
+  };
+
+  const tasks: PlanSectionDiff = {
+    added: addedTasks.map((task) => without(task, RESTAMPED_TASK_FIELDS)),
+    changed: changedTasks.map((task) => without(task, RESTAMPED_TASK_FIELDS)),
+    removed: removedTaskIds,
+    unchanged: unchangedTasks.map((task) =>
+      isCoupledUnchanged(task)
+        ? without(task, RESTAMPED_TASK_FIELDS)
+        : {
+            id: task.id,
+            outcome: truncate((task as { outcome?: { user?: string } }).outcome?.user ?? "", 120),
+          }
+    ),
+  };
+
   return {
     priorRevisionId: prior.revisionId,
     revisionId: current.revisionId,
-    note: "Only what changed since the revision the prior review judged. Added and changed items are complete; removed and unchanged items are listed by id (unchanged tasks with their outcome).",
-    tasks: diffSection(prior.tasks, current.tasks, (task) => without(task, RESTAMPED_TASK_FIELDS), (task) => ({
-      id: task.id,
-      outcome: truncate((task as { outcome?: { user?: string } }).outcome?.user ?? "", 120),
-    })),
-    phases: diffSection(prior.phases, current.phases, (phase) => without(phase, DERIVED_PHASE_FIELDS)),
-    requirements: diffSection(prior.requirements, current.requirements, (requirement) => without(requirement, DERIVED_REQUIREMENT_FIELDS)),
-    planningDecisions: diffSection(prior.planningDecisions, current.planningDecisions),
+    note: "Only what changed since the revision the prior review judged. Added and changed items are complete (priorChangedTasks holds the prior version of each changed task); unchanged tasks referenced by or coupled via dependencies to changed items are also included in full, while unrelated unchanged items are listed by id (tasks with a summary outcome).",
+    tasks,
+    ...(priorChangedTasks.length > 0 ? { priorChangedTasks } : {}),
+    phases,
+    requirements,
+    planningDecisions,
     validationObligations: stableJson(prior.validationObligations) === stableJson(current.validationObligations)
       ? { changed: false }
       : { changed: true, before: prior.validationObligations, after: current.validationObligations },

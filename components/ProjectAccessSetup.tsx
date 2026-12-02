@@ -3,7 +3,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { RunnerSetup, type RunnerSelection } from "@/components/RunnerSetup";
 import { getToolRuntimeRunnerIfLoaded, notifyToolRuntimeChanged, saveToolRuntimeRunner } from "@/lib/client/tool-runtime";
-import { getLauncherConnection } from "@/lib/client/local-runner-handoff";
+import {
+  getLauncherConnection,
+  onLauncherSessionChange,
+} from "@/lib/client/local-runner-handoff";
 import { isInitialized } from "@/lib/client/store";
 import { useStoreLoaded } from "@/lib/client/use-store-loaded";
 
@@ -19,6 +22,16 @@ export function ProjectAccessSetup({ onRunnerChange }: ProjectAccessSetupProps) 
   // is readable only once the store has loaded: until then the picker waits (disabled, since saving needs the
   // store) and starts again with the saved Runner.
   const [launcher, setLauncher] = useState(() => getLauncherConnection());
+  useEffect(() => {
+    const sync = () => {
+      const next = getLauncherConnection();
+      setLauncher((prev) =>
+        prev?.url === next?.url && prev?.token === next?.token ? prev : next
+      );
+    };
+    sync();
+    return onLauncherSessionChange(sync);
+  }, []);
   const storeLoaded = useStoreLoaded();
   const savedRunnerReadable = !launcher && storeLoaded;
   const initialSelection = useMemo(() => {

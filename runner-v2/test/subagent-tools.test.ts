@@ -358,3 +358,42 @@ test("a subagent's managed processes are stopped under its own owner, and its cl
     assert.deepEqual(closes, [owner, owner]);
   } finally { sessions.close(); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("subagent tools declare a bounded multi-turn timeoutMs above ToolBroker's 120 s single-tool default", () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-subagent-timeout-"));
+  const workspace = join(root, "workspace");
+  const state = join(root, "state");
+  mkdirSync(workspace);
+  mkdirSync(state);
+  const artifacts = new ArtifactStore(join(state, "artifacts"));
+  const ledger = new SqliteToolLedger(join(state, "tool-ledger.sqlite"));
+  const sessions = new SqliteAgentSessionStore(join(state, "sessions.sqlite"), artifacts);
+  const model: AgentModel = { complete: async () => ({ blocks: [], stopReason: "end_turn" }) };
+  try {
+    const tools = createSubagentTools({
+      model,
+      runId: "run_1",
+      parentSessionId: "worker",
+      taskId: "T1",
+      parentActorId: "worker",
+      permissionProfile: "full",
+      workspacePath: workspace,
+      artifacts,
+      ledger,
+      sessions,
+    });
+    const readonlyTool = tools.find((tool) => tool.definition.name === "spawn_readonly_subagent");
+    const workspaceTool = tools.find((tool) => tool.definition.name === "spawn_subagent");
+    assert.ok(readonlyTool?.timeoutMs);
+    assert.ok(workspaceTool?.timeoutMs);
+    assert.equal(readonlyTool.timeoutMs({ assignment: "read", maxTurns: 8 }), 10 * 60_000);
+    assert.equal(readonlyTool.timeoutMs({ assignment: "read", maxTurns: 20 }), 10 * 60_000);
+    assert.equal(readonlyTool.timeoutMs({ assignment: "read", maxTurns: 3 }), 270_000);
+    assert.equal(workspaceTool.timeoutMs({ assignment: "edit", maxTurns: 8 }), 720_000);
+    assert.equal(workspaceTool.timeoutMs({ assignment: "edit", maxTurns: 20 }), 20 * 60_000);
+  } finally {
+    sessions.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

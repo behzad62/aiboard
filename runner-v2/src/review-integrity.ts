@@ -87,12 +87,67 @@ export async function captureReviewSignals(input: {
     if (!safePath(path)) throw new Error("Review-integrity tree path is invalid.");
     if (sourceExtension.test(path) && !isTestFile(path) && !isReviewTestConfig(path)) sources.push(path);
   }
-  // Contents only answer whether an added source file is referenced. One supervised Git process per
-  // source file in the whole tree, in sequence, made submit_task scale with repository size and time
-  // out (tunnel run): read nothing when no source file was added, and read in bounded parallel.
-  if (files.some((file) => file.added && sourceExtension.test(file.path) && !isTestFile(file.path) && !isReviewTestConfig(file.path))) {
-    for (let index = 0; index < sources.length; index += REVIEW_SOURCE_READ_CONCURRENCY) {
-      const batch = sources.slice(index, index + REVIEW_SOURCE_READ_CONCURRENCY);
+  // Contents only answer whether an added source file is referenced. Use one `git grep` over the
+  // immutable tree to find source files that mention any added candidate's stem (or parent dir for
+  // index files) instead of spawning one supervised `git show` per source file in the entire repo.
+  const addedSources = files.filter(
+    (file) => file.added && sourceExtension.test(file.path) && !isTestFile(file.path) && !isReviewTestConfig(file.path)
+  );
+  if (addedSources.length > 0) {
+    const needles = new Set<string>();
+    const indexDirs = new Set<string>();
+    for (const file of addedSources) {
+      const withoutExtension = file.path.replace(sourceExtension, "");
+      const stem = posix.basename(withoutExtension);
+      if (stem) needles.add(stem);
+      if (stem === "index") {
+        const dir = posix.dirname(file.path);
+        indexDirs.add(dir);
+        const dirName = posix.basename(dir);
+        if (dirName && dirName !== ".") needles.add(dirName);
+      }
+    }
+    let sourcesToRead = sources;
+    if (needles.size > 0) {
+      const grepArgs = ["grep", "-l", "-F", "-z"];
+      for (const needle of needles) grepArgs.push("-e", needle);
+      grepArgs.push(input.taskRevision, "--");
+      let grepResult: { exitCode: number; stdout: string } | undefined;
+      try {
+        grepResult = await input.git({ cwd: input.workspacePath, args: grepArgs, maxOutputBytes: 64 * 1024 * 1024 });
+      } catch (error) {
+        const result = (error as { result?: { exitCode?: number; stdout?: string } })?.result;
+        if (result?.exitCode === 1) {
+          grepResult = { exitCode: 1, stdout: typeof result.stdout === "string" ? result.stdout : "" };
+        }
+      }
+      if (grepResult && (grepResult.exitCode === 0 || grepResult.exitCode === 1)) {
+        const sourceSet = new Set(sources);
+        const matched = new Set<string>();
+        const revisionPrefix = `${input.taskRevision}:`;
+        if (grepResult.exitCode === 0) {
+          for (const rawEntry of grepResult.stdout.split("\0")) {
+            if (!rawEntry) continue;
+            const candidate = rawEntry.startsWith(revisionPrefix) ? rawEntry.slice(revisionPrefix.length) : rawEntry;
+            if (sourceSet.has(candidate)) matched.add(candidate);
+          }
+        }
+        // An index.* file can be imported as "." or ".." from its own directory or descendants.
+        if (indexDirs.size > 0) {
+          for (const path of sources) {
+            for (const dir of indexDirs) {
+              if (dir === "." || path.startsWith(`${dir}/`)) {
+                matched.add(path);
+                break;
+              }
+            }
+          }
+        }
+        sourcesToRead = [...matched];
+      }
+    }
+    for (let index = 0; index < sourcesToRead.length; index += REVIEW_SOURCE_READ_CONCURRENCY) {
+      const batch = sourcesToRead.slice(index, index + REVIEW_SOURCE_READ_CONCURRENCY);
       const read = await Promise.all(batch.map((path) => git(["show", `${input.taskRevision}:${path}`])));
       batch.forEach((path, position) => contents.set(path, read[position]!));
     }

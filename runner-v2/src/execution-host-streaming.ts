@@ -40,6 +40,7 @@ import type {
   StreamingSessionLease,
   StreamingSessionStoreKernel,
 } from "./streaming-session-store.js";
+import { assertWindowsBatchArgumentsSafeForLaunch } from "./windows-process-backend.js";
 
 const HOST_GRACEFUL_SETTLEMENT_MS = 5_000;
 const HOST_CLEANUP_POLL_MS = 25;
@@ -299,6 +300,13 @@ export function createExecutionHostStreamingGraph(
         prepared.capability,
         (value) => Object.freeze({ ...value }),
       );
+      if (
+        options.permissionProfile === "full" &&
+        request.intent.requiredLifecycleScope === "process_group" &&
+        (options.channelBackends.has("runner-windows-job-v1") || options.channelBackends.has("runner-windows-supervisor-v1"))
+      ) {
+        assertWindowsBatchArgumentsSafeForLaunch(request.intent, environment);
+      }
       const context: PendingLaunchContext = {
         intent: Object.freeze({
           ...request.intent,

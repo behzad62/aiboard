@@ -41,6 +41,7 @@ import {
   createDeliveryWorkspaceSlot,
   currentWorkerAuthor,
   loadDeliverableReviewInputs,
+  projectCheckCommandsForCategory,
   submitTaskSummary,
   type DurableSubmission,
 } from "./delivery-execution.js";
@@ -69,6 +70,7 @@ import type {
 } from "./build-observability.js";
 import {
   loadFinalVerificationDiagnostics,
+  projectBuildPerformanceObservability,
   projectExecutionSafetyObservability,
   projectFinalVerificationObservability,
   projectIndependentVerifierObservability,
@@ -218,7 +220,7 @@ import type { ProcessHostSemanticFact } from "./process-host-semantic-probes.js"
 import { runnerProviderRetryDeadlineMs } from "./provider-call-retry.js";
 import { RuntimeRouter, type AgentRuntimeCandidate } from "./runtime-router.js";
 import { canonicalModelIdentity } from "./verifier-contracts.js";
-import { isSensitiveKey } from "./sensitive-redaction.js";
+import { isSensitiveKey, redactSensitiveText } from "./sensitive-redaction.js";
 import {
   readyPlanIdentity,
   rebuildSchedulerProjection,
@@ -264,9 +266,10 @@ import {
   createExecutionGrantAuthority,
   type ExecutionGrantAuthority,
 } from "./execution-grants.js";
-import type {
-  ExecutionHost,
-  ExecutionHostRunBinding,
+import {
+  DEFAULT_STREAMING_RECOVERY_MAX_RECORDS,
+  type ExecutionHost,
+  type ExecutionHostRunBinding,
 } from "./execution-host.js";
 import type {
   McpConfigurationAttestation,
@@ -607,13 +610,16 @@ export class NativeBuildFactory {
       );
       ownedExecutionHostBindingCleanup = retryableNativeBuildCleanup(
         async () => {
+          const wasQuarantined = executionHostBinding!.isQuarantined?.() === true;
           await executionHostBinding!.close();
-          // VF7b: every owned process has stopped; the run's CLI state folders go with it.
-          await this.options.playwrightCli?.removeRun(spec.runId);
+          // VF7b: only remove Playwright CLI state folders once owned processes are proven stopped (not when quarantined).
+          if (!wasQuarantined) {
+            await this.options.playwrightCli?.removeRun(spec.runId);
+          }
         },
       );
       const hostRecovery = await executionHostBinding.recover({
-        maxRecords: 1_024,
+        maxRecords: DEFAULT_STREAMING_RECOVERY_MAX_RECORDS,
         timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
       });
       assertIsolationRecoveryClear(hostRecovery.isolation);
@@ -1304,7 +1310,24 @@ export class NativeBuildFactory {
       ? createExtensionManagementTools({ service: extensions.service, conversationId: () => spec.runId, canMutate: (context) => context.actor.role === "architect" })
       : undefined;
     initializationStage = "models";
-    const providerModelFactory = this.options.providerModelFactory ?? createProviderModel;
+    const resolveAccountConnection = (runtimeId: string) => {
+      try {
+        const live = this.options.providerConfigs.load().find((candidate) => candidate.runtimeId === runtimeId);
+        if (!live || live.transport !== "account-runner" || !live.baseUrl) return undefined;
+        const runnerToken = live.runnerToken ?? live.secret;
+        if (!runnerToken) return undefined;
+        return {
+          baseUrl: live.baseUrl,
+          runnerToken,
+          ...(live.runnerToken ? { providerApiKey: live.secret } : {}),
+        };
+      } catch {
+        return undefined;
+      }
+    };
+    const providerModelFactory = this.options.providerModelFactory
+      ?? ((config: RunnerProviderConfig, artifacts?: ArtifactStore) =>
+        createProviderModel(config, artifacts, resolveAccountConnection));
     const userVisuals = new BuildUserMediaStore(join(this.options.stateDirectory, "user-input-media"));
     // CW4: a CLI worker runs its own CLI and gets no AgentModel (§3.13); the driver's CLI branch (CW5) runs it.
     const models = new Map<string, AgentModel>(
@@ -1331,7 +1354,10 @@ export class NativeBuildFactory {
       validationBudgetMsForTask: async ({ baselineRevision, workspacePath }) =>
         readValidationBudgetMsAtRevision({ git: requireGitRunner(gitContext).lifecycle("inspection").run, cwd: workspacePath, revision: baselineRevision }),
       health,
-      candidates: workerCandidates,
+      // workerRouter restricts new assignments and handoffs to workerCandidates; the driver's
+      // candidate map keeps selected.all (including architect and retired runtimes) so an
+      // in-flight attempt continues on the runtime it started with after a crew change.
+      candidates,
       models,
       permissionProfile: spec.permissionProfile,
       workspaceManager,
@@ -1877,7 +1903,7 @@ export class NativeBuildFactory {
             try {
               const candidateProfile = await inspectFinalVerificationExecutionProfile({ repositoryRoot: candidateWorkspace.path, targetRevision: inputs.taskRevision, execute: deliveryGit });
               return await inspectTestIntegrityPin({ git: deliveryGit, repositoryRoot: candidateWorkspace.path,
-                revision: inputs.taskRevision, commands: candidateProfile.commands.tests ?? [] });
+                revision: inputs.taskRevision, commands: projectCheckCommandsForCategory(candidateProfile, "tests") ?? candidateProfile.commands.tests ?? [] });
             } finally { await deliveryReviewWorkspace.cleanup(); }
           })();
           inputs.testIntegrityReference = { planRevisionId: resolved.ref.revisionId, planDigest: resolved.ref.digest,
@@ -1979,14 +2005,38 @@ export class NativeBuildFactory {
     });
     const deliveryReviewDriver: DeliveryReviewDriver = {
       review: async (input) => {
+        const beforeHealth = new Map(
+          health.snapshot().map((state) => [state.providerId, state] as const),
+        );
         const result = await nativeDeliverableReview.review(input);
+        const persistedProviders = new Set<string>();
+        for (const runtimeId of spec.verifierRuntimeIds) {
+          const candidate = candidates.find((item) => item.runtimeId === runtimeId);
+          if (!candidate || persistedProviders.has(candidate.providerId)) continue;
+          const current = health.get(candidate.providerId);
+          const before = beforeHealth.get(candidate.providerId);
+          const changed = before
+            ? before.status !== current.status ||
+              before.consecutiveFailures !== current.consecutiveFailures ||
+              before.updatedAt !== current.updatedAt
+            : current.status !== "healthy" || current.consecutiveFailures > 0;
+          if (changed) {
+            persistedProviders.add(candidate.providerId);
+            persistProviderHealth(
+              schedulerStore,
+              spec.runId,
+              current,
+              `delivery:${candidate.runtimeId}`,
+            );
+          }
+        }
         if (
           (result.status === "reviewed" ||
             (result.status === "suspended" && result.reason === "provider_error")) &&
           result.runtimeId
         ) {
           const candidate = candidates.find((item) => item.runtimeId === result.runtimeId);
-          if (candidate) {
+          if (candidate && !persistedProviders.has(candidate.providerId)) {
             persistProviderHealth(
               schedulerStore,
               spec.runId,
@@ -2640,6 +2690,15 @@ export class NativeBuildFactory {
           baselineRevision: workspace.baselineRevision,
         };
       },
+      reclaimTaskWorkspaces: async (input) => {
+        const result = await workspaceManager.reclaimTaskWorkspaces(input);
+        for (const path of result.reclaimedPaths) {
+          try {
+            tempRecorders.cleared(path);
+          } catch { /* bookkeeping never breaks worktree reclamation */ }
+        }
+        return result;
+      },
       renewBudgetWindow: (idempotencyKey, occurredAt) => {
         budgetLedger.startWindow({
           scopeId: spec.runId,
@@ -2741,6 +2800,18 @@ export class NativeBuildFactory {
             })
           : undefined;
         const observedBudget = budgetLedger.snapshot(spec.runId);
+        const agents = agentSessions.map((session) => ({
+          sessionId: session.sessionId,
+          actor: { ...session.actor },
+          status: session.status,
+          turns: session.checkpoint?.turns ?? 0,
+          ...(session.suspensionReason
+            ? { suspensionReason: session.suspensionReason }
+            : {}),
+          ...(session.error ? { error: session.error } : {}),
+          ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
+          lastSequence: session.lastSequence,
+        }));
         return {
           runId: spec.runId,
           taskDecomposition: projectTaskDecompositionObservability(
@@ -2748,18 +2819,7 @@ export class NativeBuildFactory {
           ),
           budget: observedBudget,
           toolCallCount: toolCalls.length,
-          agents: agentSessions.map((session) => ({
-            sessionId: session.sessionId,
-            actor: { ...session.actor },
-            status: session.status,
-            turns: session.checkpoint?.turns ?? 0,
-            ...(session.suspensionReason
-              ? { suspensionReason: session.suspensionReason }
-              : {}),
-            ...(session.error ? { error: session.error } : {}),
-            ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
-            lastSequence: session.lastSequence,
-          })),
+          agents,
           tools: toolCalls.slice(-1_000),
           evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
           memories: [...rebuildProjectMemories(
@@ -2778,7 +2838,9 @@ export class NativeBuildFactory {
           git: {
             integrationBranch: integrationManager.integrationBranch,
             integrationRevision: integrationManager.revision,
-            commits: await cachedIntegrationHistory(integrationManager, 50),
+            commits: executionHostBinding?.isQuarantined?.()
+              ? []
+              : await cachedIntegrationHistory(integrationManager, 50),
           },
           capabilities: {
             extensions: runCapabilities.registry.manifests(),
@@ -2795,6 +2857,18 @@ export class NativeBuildFactory {
             projectIndependentVerifierObservability(schedulerProjection),
           contextManifestCount: contextManifests.listRun(spec.runId).length,
           planning: projectPlanningObservability(schedulerProjection),
+          performance: projectBuildPerformanceObservability({
+            runId: spec.runId,
+            events: schedulerEvents,
+            evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
+            budget: observedBudget,
+            tools: toolCalls,
+            agents,
+            projection: schedulerProjection,
+            maxConcurrency: spec.maxConcurrency,
+            workerRuntimeCount: spec.workerRuntimeIds.length,
+            includeLiveEvidence: true,
+          }),
         };
       },
       contextManifests: () => contextManifests.listRun(spec.runId),
@@ -2820,6 +2894,15 @@ export class NativeBuildFactory {
         choice === "apply_to_project"
           ? await integrationManager.applyToProject()
           : integrationManager.descriptor(false),
+      ...(executionHostBinding?.inspectOwnerRecovery && executionHostBinding?.acknowledgeOwnerRecovery && executionHostBinding?.setQuarantined
+        ? {
+            ownerRecovery: {
+              inspect: () => executionHostBinding.inspectOwnerRecovery!(),
+              acknowledge: (input) => executionHostBinding.acknowledgeOwnerRecovery!(input),
+              setQuarantined: (next) => executionHostBinding.setQuarantined!(next),
+            },
+          }
+        : {}),
       cleanup: async () => {
         if (ownedMcpCleanup && !ownedMcpCleanup.isComplete()) {
           await this.options.runtimeConstructionHooks?.beforeCleanup?.("mcp_manager");
@@ -3242,6 +3325,18 @@ export class NativeBuildFactory {
           const integrationRevision = schedulerProjection.projectHandoff?.integrationRevision
             ?? schedulerProjection.integrationRevision;
           const observedBudget = historicalUsage();
+          const agents = agentSessions.map((session) => ({
+            sessionId: session.sessionId,
+            actor: { ...session.actor },
+            status: session.status,
+            turns: session.checkpoint?.turns ?? 0,
+            ...(session.suspensionReason
+              ? { suspensionReason: session.suspensionReason }
+              : {}),
+            ...(session.error ? { error: session.error } : {}),
+            ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
+            lastSequence: session.lastSequence,
+          }));
           return {
             runId: spec.runId,
             ...(schedulerStore ? {
@@ -3251,18 +3346,7 @@ export class NativeBuildFactory {
             } : {}),
             budget: observedBudget,
             toolCallCount: toolCalls.length,
-            agents: agentSessions.map((session) => ({
-              sessionId: session.sessionId,
-              actor: { ...session.actor },
-              status: session.status,
-              turns: session.checkpoint?.turns ?? 0,
-              ...(session.suspensionReason
-                ? { suspensionReason: session.suspensionReason }
-                : {}),
-              ...(session.error ? { error: session.error } : {}),
-              ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
-              lastSequence: session.lastSequence,
-            })),
+            agents,
             tools: toolCalls.slice(-1_000),
             evidence: evidenceProvenance() === "unavailable"
               ? []
@@ -3324,6 +3408,18 @@ export class NativeBuildFactory {
             independentVerifier:
               projectIndependentVerifierObservability(schedulerProjection),
             contextManifestCount: contextManifestStore?.listRun(spec.runId).length ?? 0,
+            performance: projectBuildPerformanceObservability({
+              runId: spec.runId,
+              events: schedulerEvents,
+              evidence: evidenceStore ? evidenceStore.list({ runId: spec.runId, limit: 1_000 }) : [],
+              budget: historicalUsage(),
+              tools: toolCalls,
+              agents,
+              projection: schedulerProjection,
+              maxConcurrency: spec.maxConcurrency,
+              workerRuntimeCount: spec.workerRuntimeIds.length,
+              includeLiveEvidence: false,
+            }),
           };
         },
         contextManifests: () => contextManifestStore?.listRun(spec.runId) ?? [],
@@ -3528,15 +3624,38 @@ class NativeBuildResourceCleanupStack {
     }
   }
 
+  private isHandleStoreStage(stage: NativeBuildRuntimeResourceStage): boolean {
+    return (
+      stage === "evidence_store" ||
+      stage === "scheduler_store" ||
+      stage === "session_store" ||
+      stage === "tool_ledger" ||
+      stage === "budget_ledger"
+    );
+  }
+
   private async closeEntries(mode: NativeBuildResourceCleanupMode): Promise<void> {
     const failures: unknown[] = [];
-    const ordered = [
-      ...this.entries.filter(entry => entry.stage !== "process_inspection").reverse(),
-      ...this.entries.filter(entry => entry.stage === "process_inspection").reverse(),
-    ];
+    // On handle close, retire live execution, capability, isolation and inspection resources before closing the
+    // durable SQLite stores: if a live resource fails to close, rebuildRuntime keeps the handle registered and its
+    // stores must stay open so projections and crew/credential retries keep working until restart or a clean retry.
+    const ordered = mode === "handle"
+      ? [
+          ...this.entries.filter(entry => entry.stage !== "process_inspection" && !this.isHandleStoreStage(entry.stage)).reverse(),
+          ...this.entries.filter(entry => entry.stage === "process_inspection").reverse(),
+          ...this.entries.filter(entry => this.isHandleStoreStage(entry.stage)).reverse(),
+        ]
+      : [
+          ...this.entries.filter(entry => entry.stage !== "process_inspection").reverse(),
+          ...this.entries.filter(entry => entry.stage === "process_inspection").reverse(),
+        ];
+    let liveHandleCleanupFailed = false;
     for (const entry of ordered) {
       if (mode === "handle" && !entry.closeOnHandle) continue;
       if (mode === "failure" ? entry.completedOnFailure : entry.completedOnHandle) continue;
+      if (mode === "handle" && this.isHandleStoreStage(entry.stage) && liveHandleCleanupFailed) {
+        continue;
+      }
       try {
         if (entry.stage === "execution_host_binding" && failures.length > 0) {
           throw new Error("Execution-host binding is retained while dependent cleanup remains incomplete.");
@@ -3552,6 +3671,9 @@ class NativeBuildResourceCleanupStack {
           entry.completedOnHandle = true;
         }
       } catch (error) {
+        if (mode === "handle" && !this.isHandleStoreStage(entry.stage)) {
+          liveHandleCleanupFailed = true;
+        }
         failures.push(error);
       }
     }
@@ -4285,13 +4407,94 @@ function acceptedChangeSessions(
   );
 }
 
+function extractToolErrorDetails(
+  event: ReturnType<SqliteToolLedger["listRun"]>[number]
+): {
+  errorMessage?: string;
+  errorDetail?: string;
+  targetPath?: string;
+} {
+  const targetFromAccess = event.access?.paths?.[0]?.path;
+  let targetPath = typeof targetFromAccess === "string" && targetFromAccess.trim()
+    ? redactSensitiveText(targetFromAccess.trim(), 260)
+    : undefined;
+
+  if (!event.result?.isError) {
+    return targetPath ? { targetPath } : {};
+  }
+
+  let errorMessage = typeof event.result.error?.message === "string" && event.result.error.message.trim()
+    ? redactSensitiveText(event.result.error.message.trim(), 400)
+    : undefined;
+
+  const detailParts: string[] = [];
+  for (const block of event.result.content ?? []) {
+    if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+      const cleaned = redactSensitiveText(block.text.trim(), 600);
+      if (!errorMessage) {
+        errorMessage = cleaned.slice(0, 400);
+      } else if (cleaned !== errorMessage) {
+        detailParts.push(cleaned);
+      }
+      continue;
+    }
+    if (block.type === "json" && block.value && typeof block.value === "object" && !Array.isArray(block.value)) {
+      const record = block.value as Record<string, unknown>;
+      if (!targetPath && typeof record.path === "string" && record.path.trim()) {
+        targetPath = redactSensitiveText(record.path.trim(), 260);
+      }
+      if (!errorMessage && typeof record.error === "string" && record.error.trim()) {
+        errorMessage = redactSensitiveText(record.error.trim(), 400);
+      }
+      const shell = record.shellSession && typeof record.shellSession === "object" && !Array.isArray(record.shellSession)
+        ? (record.shellSession as Record<string, unknown>)
+        : undefined;
+      if (typeof shell?.ended === "string" && shell.ended.trim()) {
+        detailParts.push(redactSensitiveText(shell.ended.trim(), 400));
+      }
+      if (typeof record.exitCode === "number") {
+        detailParts.push(`exitCode=${record.exitCode}`);
+      }
+      if (typeof record.stderr === "string" && record.stderr.trim()) {
+        detailParts.push(`stderr: ${redactSensitiveText(record.stderr.trim(), 400)}`);
+      }
+      if (typeof record.stdout === "string" && record.stdout.trim() && detailParts.length === 0) {
+        detailParts.push(`stdout: ${redactSensitiveText(record.stdout.trim(), 300)}`);
+      }
+    }
+  }
+
+  const errorDetail = detailParts.length > 0
+    ? redactSensitiveText(detailParts.join("\n"), 800)
+    : undefined;
+  return {
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(errorDetail && errorDetail !== errorMessage ? { errorDetail } : {}),
+    ...(targetPath ? { targetPath } : {}),
+  };
+}
+
 function summarizeToolCalls(
   events: ReturnType<SqliteToolLedger["listRun"]>
 ): BuildToolObservation[] {
   const calls = new Map<string, BuildToolObservation>();
+  const startedAtByKey = new Map<string, number>();
   for (const event of events) {
     if (!event.sessionId || !event.callId || !event.toolName) continue;
+    const eventMs = Date.parse(event.occurredAt);
+    if (event.type === "tool.started" && Number.isFinite(eventMs) && !startedAtByKey.has(event.key)) {
+      startedAtByKey.set(event.key, eventMs);
+    }
+    const startedMs = startedAtByKey.get(event.key);
+    const durationMs =
+      event.type === "tool.completed" && startedMs !== undefined && Number.isFinite(eventMs)
+        ? Math.max(0, eventMs - startedMs)
+        : undefined;
     const previous = calls.get(event.key);
+    const details = extractToolErrorDetails(event);
+    const errorMessage = details.errorMessage ?? previous?.errorMessage;
+    const errorDetail = details.errorDetail ?? previous?.errorDetail;
+    const targetPath = details.targetPath ?? previous?.targetPath;
     calls.set(event.key, {
       sequence: event.sequence,
       sessionId: event.sessionId,
@@ -4315,6 +4518,14 @@ function summarizeToolCalls(
         ? { errorCode: event.result.error.code }
         : previous?.errorCode
           ? { errorCode: previous.errorCode }
+          : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+      ...(errorDetail ? { errorDetail } : {}),
+      ...(targetPath ? { targetPath } : {}),
+      ...(durationMs !== undefined
+        ? { durationMs }
+        : previous?.durationMs !== undefined
+          ? { durationMs: previous.durationMs }
           : {}),
     });
   }
@@ -4496,12 +4707,17 @@ function withContextWindow(model: AgentModel, contextWindowTokens: number | unde
 
 export function createProviderModel(
   config: RunnerProviderConfig,
-  artifacts?: ArtifactStore
+  artifacts?: ArtifactStore,
+  resolveAccountConnection?: (runtimeId: string) => {
+    baseUrl: string;
+    runnerToken: string;
+    providerApiKey?: string;
+  } | undefined
 ): AgentModel {
   // Tool-produced images (image.inspect, browser.screenshot) reach image-capable models as native
   // image input in the continuation that answers the producing call; text-only models never get bytes.
   const image = config.inputCapabilities?.image === true && artifacts !== undefined;
-  const transport = createTransportModel(config, artifacts);
+  const transport = createTransportModel(config, artifacts, resolveAccountConnection);
   if (!image) return transport;
   return wrapModelWithToolVisuals(transport, {
     image,
@@ -4512,7 +4728,12 @@ export function createProviderModel(
 
 function createTransportModel(
   config: RunnerProviderConfig,
-  artifacts?: ArtifactStore
+  artifacts?: ArtifactStore,
+  resolveAccountConnection?: (runtimeId: string) => {
+    baseUrl: string;
+    runnerToken: string;
+    providerApiKey?: string;
+  } | undefined
 ): AgentModel {
   if (config.transport === "cli") {
     // A CLI worker runs its own CLI and has no model; it never reaches a provider adapter (CLI workers plan §3.13).
@@ -4528,6 +4749,9 @@ function createTransportModel(
       runnerToken: config.runnerToken ?? config.secret,
       modelId: config.modelId,
       ...(config.runnerToken ? { providerApiKey: config.secret } : {}),
+      ...(resolveAccountConnection
+        ? { resolveConnection: () => resolveAccountConnection(config.runtimeId) }
+        : {}),
       ...(config.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}),
       ...(config.inputCapabilities
         ? { inputCapabilities: { ...config.inputCapabilities } }

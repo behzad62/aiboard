@@ -638,6 +638,18 @@ export interface ExecutionTaskContract {
   readonly forbiddenSurfaces: readonly string[];
   readonly sharedResourceClaims?: readonly string[];
   readonly dependencies: readonly string[];
+  /**
+   * Optional contract-first worker dispatch dependencies (P1-1). When set, the task's
+   * worker may start once these tasks are integrated, even while integration-only
+   * dependencies are still running in parallel isolated worktrees. Defaults to `dependencies`.
+   */
+  readonly implementationDependencies?: readonly string[];
+  /**
+   * Optional ordered integration dependencies (P1-1). The task's approved ChangeSet
+   * cannot integrate until every task in `dependencies` AND `integrationDependencies`
+   * is integrated.
+   */
+  readonly integrationDependencies?: readonly string[];
   readonly requiredBase: string;
   readonly inputs: readonly string[];
   readonly outputs: readonly string[];
@@ -695,6 +707,12 @@ export function validateExecutionTaskContract(task: ExecutionTaskContract): Plan
     if (!isNonBlankStringArray(value) || (value as string[]).length === 0) missing(String(field));
   }
   if (!isNonBlankStringArray(task.dependencies)) missing("dependencies");
+  if (task.implementationDependencies !== undefined && !isNonBlankStringArray(task.implementationDependencies)) {
+    missing("implementationDependencies");
+  }
+  if (task.integrationDependencies !== undefined && !isNonBlankStringArray(task.integrationDependencies)) {
+    missing("integrationDependencies");
+  }
   if (!nonEmpty(task.requiredBase)) missing("requiredBase");
 
   // I3: criteria now carry stable ids so requirementCriteriaMap can resolve
@@ -811,6 +829,176 @@ export function assertExecutionTaskContract(task: ExecutionTaskContract): void {
 
 export type TaskGraphCycleIssue = { readonly code: "dependency_cycle"; readonly cycle: readonly string[]; readonly message: string };
 
+export function effectiveImplementationDependencies(
+  task: Pick<ExecutionTaskContract, "dependencies" | "implementationDependencies">,
+): readonly string[] {
+  if (isNonBlankStringArray(task.implementationDependencies)) {
+    return unique(task.implementationDependencies);
+  }
+  return isNonBlankStringArray(task.dependencies) ? unique(task.dependencies) : [];
+}
+
+export function effectiveIntegrationDependencies(
+  task: Pick<ExecutionTaskContract, "dependencies" | "integrationDependencies">,
+): readonly string[] {
+  const base = isNonBlankStringArray(task.dependencies) ? task.dependencies : [];
+  const extra = isNonBlankStringArray(task.integrationDependencies) ? task.integrationDependencies : [];
+  return unique([...base, ...extra]);
+}
+
+export interface PlanParallelismWildcard {
+  readonly taskId: string;
+  readonly surface: string;
+}
+
+export interface PlanParallelismConflict {
+  readonly taskA: string;
+  readonly taskB: string;
+  readonly overlap: string;
+}
+
+export interface PlanParallelismReport {
+  readonly taskCount: number;
+  readonly criticalPathLength: number;
+  readonly maxWidth: number;
+  readonly parallelismRatio: number;
+  readonly wildcardSurfaces: readonly PlanParallelismWildcard[];
+  readonly concurrentClaimConflicts: readonly PlanParallelismConflict[];
+  readonly hints: readonly string[];
+}
+
+function isWildcardOrRootSurface(surface: string): boolean {
+  const s = surface.trim().replace(/\\/g, "/");
+  return s === "." || s === "./" || s === "*" || s === "**" || s.endsWith("/**") || s.endsWith("/*");
+}
+
+function surfacesCouldOverlap(a: string, b: string): boolean {
+  const na = a.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  const nb = b.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na === "." || nb === "." || na === "*" || nb === "*" || na === "**" || nb === "**") return true;
+  const prefixA = na.endsWith("/**") ? na.slice(0, -3) : na.endsWith("/*") ? na.slice(0, -2) : undefined;
+  const prefixB = nb.endsWith("/**") ? nb.slice(0, -3) : nb.endsWith("/*") ? nb.slice(0, -2) : undefined;
+  if (prefixA !== undefined && (nb === prefixA || nb.startsWith(`${prefixA}/`))) return true;
+  if (prefixB !== undefined && (na === prefixB || na.startsWith(`${prefixB}/`))) return true;
+  if (prefixA !== undefined && prefixB !== undefined && (prefixA.startsWith(`${prefixB}/`) || prefixB.startsWith(`${prefixA}/`))) return true;
+  return false;
+}
+
+/**
+ * Advisory critical-path & surface-width diagnostic for a plan's task contracts (P1-1 / Gap 2).
+ * Uses `effectiveImplementationDependencies` so contract-first parallel lanes show their true width,
+ * and flags concurrent claim/surface overlaps that would serialize otherwise independent tasks at dispatch.
+ */
+export function analyzePlanParallelism(tasks: readonly ExecutionTaskContract[]): PlanParallelismReport {
+  const validTasks = tasks.filter(isObj) as ExecutionTaskContract[];
+  const byId = new Map(validTasks.map((task) => [task.id, task]));
+  const depthMemo = new Map<string, number>();
+  const ancestorsMemo = new Map<string, Set<string>>();
+  const visiting = new Set<string>();
+  const depthOf = (id: string): number => {
+    const cached = depthMemo.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return 1;
+    const task = byId.get(id);
+    if (!task) return 0;
+    visiting.add(id);
+    let maxDep = 0;
+    for (const dep of effectiveImplementationDependencies(task)) {
+      if (byId.has(dep)) maxDep = Math.max(maxDep, depthOf(dep));
+    }
+    visiting.delete(id);
+    const depth = maxDep + 1;
+    depthMemo.set(id, depth);
+    return depth;
+  };
+  const ancestorsOf = (id: string): Set<string> => {
+    const cached = ancestorsMemo.get(id);
+    if (cached) return cached;
+    const set = new Set<string>();
+    if (visiting.has(id)) return set;
+    const task = byId.get(id);
+    if (!task) return set;
+    visiting.add(id);
+    for (const dep of effectiveImplementationDependencies(task)) {
+      if (byId.has(dep)) {
+        set.add(dep);
+        for (const anc of ancestorsOf(dep)) set.add(anc);
+      }
+    }
+    visiting.delete(id);
+    ancestorsMemo.set(id, set);
+    return set;
+  };
+  const layerCounts = new Map<number, number>();
+  let criticalPathLength = 0;
+  const wildcardSurfaces: PlanParallelismWildcard[] = [];
+  for (const task of validTasks) {
+    const d = depthOf(task.id);
+    criticalPathLength = Math.max(criticalPathLength, d);
+    layerCounts.set(d, (layerCounts.get(d) ?? 0) + 1);
+    if (isNonBlankStringArray(task.writableSurfaces)) {
+      for (const surface of task.writableSurfaces) {
+        if (isWildcardOrRootSurface(surface)) {
+          wildcardSurfaces.push({ taskId: task.id, surface });
+        }
+      }
+    }
+  }
+  const concurrentClaimConflicts: PlanParallelismConflict[] = [];
+  for (let i = 0; i < validTasks.length; i += 1) {
+    const a = validTasks[i]!;
+    const ancA = ancestorsOf(a.id);
+    const claimsA = [
+      ...(isNonBlankStringArray(a.writableSurfaces) ? a.writableSurfaces : []),
+      ...(isNonBlankStringArray(a.sharedResourceClaims) ? a.sharedResourceClaims.map((r) => `resource:${r}`) : []),
+    ];
+    for (let j = i + 1; j < validTasks.length; j += 1) {
+      const b = validTasks[j]!;
+      if (ancA.has(b.id) || ancestorsOf(b.id).has(a.id)) continue;
+      const claimsB = [
+        ...(isNonBlankStringArray(b.writableSurfaces) ? b.writableSurfaces : []),
+        ...(isNonBlankStringArray(b.sharedResourceClaims) ? b.sharedResourceClaims.map((r) => `resource:${r}`) : []),
+      ];
+      for (const ca of claimsA) {
+        if (claimsB.some((cb) => surfacesCouldOverlap(ca, cb))) {
+          concurrentClaimConflicts.push({ taskA: a.id, taskB: b.id, overlap: ca });
+          break;
+        }
+      }
+    }
+  }
+  const maxWidth = layerCounts.size > 0 ? Math.max(...layerCounts.values()) : 0;
+  const parallelismRatio =
+    criticalPathLength > 0 ? Number((validTasks.length / criticalPathLength).toFixed(2)) : 0;
+  const hints: string[] = [];
+  if (validTasks.length >= 3 && maxWidth <= 1) {
+    hints.push(
+      `Plan is strictly serial (critical path ${criticalPathLength}/${validTasks.length}, max width 1). Consider separating shared contracts first and using implementationDependencies vs integrationDependencies for independent lanes.`,
+    );
+  }
+  if (wildcardSurfaces.length > 0) {
+    hints.push(
+      `${wildcardSurfaces.length} task writable surface(s) use broad root/wildcard patterns (${wildcardSurfaces.slice(0, 4).map((w) => `${w.taskId}:${w.surface}`).join(", ")}). Narrow file-level surfaces prevent false concurrent-worker claim conflicts.`,
+    );
+  }
+  if (concurrentClaimConflicts.length > 0) {
+    hints.push(
+      `${concurrentClaimConflicts.length} independent task pair(s) overlap on writable surfaces/shared resources (${concurrentClaimConflicts.slice(0, 3).map((c) => `${c.taskA}/${c.taskB} on ${c.overlap}`).join(", ")}), which will serialize them at dispatch; narrow surfaces to disjoint files to unlock parallel execution.`,
+    );
+  }
+  return {
+    taskCount: validTasks.length,
+    criticalPathLength,
+    maxWidth,
+    parallelismRatio,
+    wildcardSurfaces,
+    concurrentClaimConflicts,
+    hints,
+  };
+}
+
 /**
  * Acyclic dependency check over the full task-contract graph (T1's own
  * layer, distinct from task-graph.ts's runtime status graph). Never throws —
@@ -829,8 +1017,11 @@ export function validateTaskContractGraph(tasks: readonly ExecutionTaskContract[
     issues.push({ code: "duplicate_task_id", taskId: id, message: `Duplicate task id ${id}.` });
   }
   for (const task of validTasks) {
-    const dependencies = isNonBlankStringArray(task.dependencies) ? task.dependencies : [];
-    for (const dependencyId of dependencies) {
+    const allDeps = unique([
+      ...effectiveImplementationDependencies(task),
+      ...effectiveIntegrationDependencies(task),
+    ]);
+    for (const dependencyId of allDeps) {
       if (!ids.has(dependencyId)) {
         issues.push({ code: "missing_task_dependency", taskId: task.id, message: `Task ${task.id} depends on unknown task ${dependencyId}.` });
       }
@@ -851,7 +1042,10 @@ export function validateTaskContractGraph(tasks: readonly ExecutionTaskContract[
     if (!task) return;
     state.set(taskId, "visiting");
     stack.push(taskId);
-    const dependencies = isNonBlankStringArray(task.dependencies) ? task.dependencies : [];
+    const dependencies = unique([
+      ...effectiveImplementationDependencies(task),
+      ...effectiveIntegrationDependencies(task),
+    ]);
     for (const dependencyId of dependencies) visit(dependencyId);
     stack.pop();
     state.set(taskId, "done");

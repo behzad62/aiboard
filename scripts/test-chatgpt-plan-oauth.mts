@@ -181,7 +181,50 @@ try {
   assert.equal(lastRefresh!.get("client_id"), "oaiapp_one"); assert.equal(lastRefresh!.get("refresh_token"), "plan-refresh");
   assert.equal(readAuth().chatgpt.refresh, "rotated-refresh"); assert.equal(readAuth().chatgpt.scopes.includes("chatgpt.tokens.use.direct"), true);
   assert.equal(readAuth().chatgptHostId, hostId); assert.equal((await post("models")).status, 200); assert.equal(refreshCalls, 1);
-  console.log("PASS ChatGPT plan registration, ID verification, accounts, permissions, refresh, public API discovery/inference, and stream errors");
+
+  // Expired id_token_hint is omitted on re-auth while login_hint is preserved.
+  const expiredHead = Buffer.from(JSON.stringify({ alg: "RS256", kid: "test-key" })).toString("base64url");
+  const expiredClaims = Buffer.from(JSON.stringify({ iss: issuer, aud: "oaiapp_one", sub: "subject-one", email: "one@example.test", iat: 1, exp: 10 })).toString("base64url");
+  const staleStore = readAuth();
+  staleStore.chatgpt.idToken = `${expiredHead}.${expiredClaims}.sig`;
+  staleStore.chatgptAccounts.oaiapp_one.idToken = `${expiredHead}.${expiredClaims}.sig`;
+  fs.writeFileSync(authFile, JSON.stringify(staleStore));
+  child.kill(); await once(child, "exit");
+  child = startRunner(); await ready();
+  const staleLogin = await login();
+  assert.equal(staleLogin.searchParams.has("id_token_hint"), false, "expired id_token_hint must be omitted");
+  assert.equal(staleLogin.searchParams.get("login_hint"), "one@example.test");
+  const pendingStatus = await (await fetch(`${runnerUrl}/providers/chatgpt/status`, { headers })).json();
+  assert.equal(pendingStatus.loginPending, true);
+  assert.equal(pendingStatus.lastCallbackError, null);
+  assert.equal((await callback(staleLogin, undefined, { error: "access_denied" })).status, 400);
+  const failedStatus = await (await fetch(`${runnerUrl}/providers/chatgpt/status`, { headers })).json();
+  assert.equal(failedStatus.loginPending, false);
+  assert.equal(failedStatus.lastCallbackError, "access_denied");
+
+  // Direct account switching: fails closed on identity-only or unknown accounts, refreshes expired target, and activates it.
+  assert.equal((await post("switch", { clientId: "oaiapp_missing" })).status, 404);
+  assert.equal((await post("switch", { clientId: "oaiapp_two" })).status, 400, "identity-only account cannot be switched to");
+  assert.equal(readAuth().chatgpt.clientId, "oaiapp_one");
+
+  // Add a second plan-enabled saved account (oaiapp_three) with an expired access token and valid refresh token.
+  nextTokens = {}; nextClaims = { sub: "subject-three", email: "three@example.test" };
+  assert.equal((await callback(await login({ newAccount: true }), "oaiapp_three")).status, 200);
+  assert.equal(readAuth().chatgpt.clientId, "oaiapp_three");
+  // Expire oaiapp_one so switching back exercises refresh-before-activate.
+  const beforeSwitch = readAuth();
+  beforeSwitch.chatgptAccounts.oaiapp_one.expires = 1;
+  fs.writeFileSync(authFile, JSON.stringify(beforeSwitch));
+  const switched = await post("switch", { clientId: "oaiapp_one" });
+  assert.equal(switched.status, 200);
+  const switchedBody = await switched.json();
+  assert.equal(switchedBody.accountId, "oaiapp_one");
+  assert.equal(switchedBody.email, "one@example.test");
+  assert.equal(switchedBody.lastCallbackError, null);
+  assert.equal(readAuth().chatgpt.clientId, "oaiapp_one");
+  assert.equal(refreshCalls, 2, "switching to an expired saved account refreshes its token before activating");
+
+  console.log("PASS ChatGPT plan registration, ID verification, accounts, permissions, refresh, switching, public API discovery/inference, and stream errors");
 } finally {
   child.kill(); if (child.exitCode === null) await once(child, "exit");
   backend.closeAllConnections(); await new Promise<void>((resolve) => backend.close(() => resolve()));

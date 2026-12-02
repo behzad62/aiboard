@@ -17,6 +17,10 @@ export interface BuildFeedMessage {
   /** Live turns only: streamed reasoning / answer text / tool-call starts, in order. */
   segments?: Array<{ channel: "text" | "reasoning" | "tool"; text: string }>;
   streaming?: boolean;
+  /** Live turns only: stays true while this session runs tools between model turns. */
+  liveActive?: boolean;
+  /** Live turns only: native agent session id for stable card identity across turns. */
+  sessionId?: string;
 }
 
 export type BuildActorRole = "architect" | "worker" | "subagent" | "verifier" | "model";
@@ -114,19 +118,16 @@ export function buildDisplayText(content: string, role: BuildActorRole): string 
 }
 
 /**
- * Provider-qualified Runner names have the shape "provider / modelId".
+ * Provider-qualified Runner names have the shape "provider / modelId" or raw runtime ids
+ * "provider:modelId" (optionally suffixed with "#effort").
  * Keep internal model slashes intact (e.g. deepseek/deepseek-chat).
  */
 export function buildModelIdentityParts(value: string): { provider: string | null; model: string } {
-  const name = value.trim();
-  const separator = name.indexOf(" / ");
-  if (separator <= 0 || separator + 3 >= name.length) return { provider: null, model: name || "Model unavailable" };
-  const rawProvider = name.slice(0, separator).trim();
-  const model = name.slice(separator + 3).trim();
-  if (!rawProvider || !model) return { provider: null, model: name };
   const canonicalNames: Record<string, string> = {
     openrouter: "OpenRouter",
     openai: "OpenAI",
+    chatgpt: "ChatGPT",
+    "github-copilot": "GitHub Copilot",
     anthropic: "Anthropic",
     deepseek: "DeepSeek",
     google: "Google",
@@ -137,8 +138,29 @@ export function buildModelIdentityParts(value: string): { provider: string | nul
     groq: "Groq",
     together: "Together AI",
     fireworks: "Fireworks",
+    "codex-cli": "Codex CLI",
+    "claude-code": "Claude Code",
+    agy: "Antigravity",
   };
-  return { provider: canonicalNames[rawProvider.toLowerCase()] ?? rawProvider, model };
+  const stripped = value.trim().replace(/#(none|default|low|medium|high|xhigh|max)$/, "");
+  const separator = stripped.indexOf(" / ");
+  if (separator > 0 && separator + 3 < stripped.length) {
+    const rawProvider = stripped.slice(0, separator).trim();
+    const model = stripped.slice(separator + 3).trim();
+    if (rawProvider && model) {
+      return { provider: canonicalNames[rawProvider.toLowerCase()] ?? rawProvider, model };
+    }
+  }
+  const colon = stripped.indexOf(":");
+  if (colon > 0 && colon + 1 < stripped.length) {
+    const rawProvider = stripped.slice(0, colon).trim();
+    const model = stripped.slice(colon + 1).trim();
+    const canonical = canonicalNames[rawProvider.toLowerCase()];
+    if (canonical && model) {
+      return { provider: canonical, model };
+    }
+  }
+  return { provider: null, model: stripped || "Model unavailable" };
 }
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
@@ -230,6 +252,28 @@ export function BuildTranscriptFeed({
   const followRef = useRef(true);
   const visible = sorted.slice(-visibleCount);
   const hiddenCount = Math.max(0, sorted.length - visible.length);
+  const activeLiveSessionIds = new Set(
+    visible
+      .filter((message) => Boolean(message.streaming || message.liveActive) && Boolean(message.sessionId))
+      .map((message) => message.sessionId!)
+  );
+  const streamingActorKeys = new Set(
+    visible
+      .filter((message) => Boolean(message.streaming || message.liveActive))
+      .map((message) => `${buildActorRole(message)}:${message.taskId ?? ""}:${message.modelId ?? ""}`)
+  );
+  const streamingRolesWithoutTask = new Set(
+    visible
+      .filter((message) => Boolean(message.streaming || message.liveActive) && !message.taskId)
+      .map((message) => buildActorRole(message))
+  );
+  const unstreamedActiveActors = activeActors.filter((actor) => {
+    if (activeLiveSessionIds.has(actor.id)) return false;
+    const key = `${actor.role}:${actor.taskId ?? ""}:${actor.modelId ?? ""}`;
+    if (streamingActorKeys.has(key)) return false;
+    if (!actor.taskId && actor.role === "architect" && streamingRolesWithoutTask.has("architect")) return false;
+    return true;
+  });
 
   // "Following" is measured against the transcript's own tail, not the page end: panels below the
   // transcript and the sticky composer made the page-end distance exceed the threshold, so the feed
@@ -301,27 +345,35 @@ export function BuildTranscriptFeed({
                   ? { ...segment, text: buildDisplayText(segment.text, role) }
                   : segment
               );
+              const isLiveActive = Boolean(message.streaming || message.liveActive);
+              const itemKey = message.sessionId && (message.streaming || (message.liveActive && !message.content))
+                ? `live-actor:${message.sessionId}`
+                : message.id;
               // A fixed default per turn: the old "newest open, previous closed" rule reshuffled the
               // page whenever a new turn arrived.
-              const expanded = manualExpansion[message.id] ??
-                (Boolean(message.streaming) || message.content.length <= AUTO_EXPAND_CHARS);
+              const expanded = manualExpansion[itemKey] ??
+                (isLiveActive || message.content.length <= AUTO_EXPAND_CHARS);
               const preview = displayContent.trim().replace(/[#*_`>\[\]]/g, "").replace(/\s+/g, " ").slice(0, 200);
               return (
-                <li key={message.id} className="relative pl-9 pb-4 before:absolute before:bottom-0 before:left-[11px] before:top-7 before:w-px before:bg-border/70 last:before:hidden">
+                <li key={itemKey} className="relative pl-9 pb-4 before:absolute before:bottom-0 before:left-[11px] before:top-7 before:w-px before:bg-border/70 last:before:hidden">
                   <span className={cn("absolute left-0 top-2 flex h-6 w-6 items-center justify-center rounded-full border text-[10px] font-bold uppercase", roleTone[role])} title={role} aria-hidden="true">
                     {role === "architect" ? "A" : role === "verifier" ? "V" : role === "worker" ? "W" : role === "subagent" ? "S" : "M"}
                   </span>
                   <article className={cn("min-w-0 overflow-hidden rounded-xl border transition-colors", expanded ? "bg-card/70" : "border-transparent hover:border-border hover:bg-card/50")}>
                     <button type="button" aria-expanded={expanded} aria-controls={`build-turn-${message.id}`}
-                      onClick={() => setManualExpansion((current) => ({ ...current, [message.id]: !expanded }))}
+                      onClick={() => setManualExpansion((current) => ({ ...current, [itemKey]: !expanded }))}
                       className="flex w-full items-start gap-2 px-3 py-2.5 text-left focus-visible:outline-2 focus-visible:outline-primary">
                       <div className="min-w-0 flex-1">
                         <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
-                          <span className="sr-only">{role} turn: </span>
+                          <span className={cn("shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase", roleTone[role])}>{role}</span>
                           <ModelIdentityChip name={modelLabel} effort={buildRuntimeEffortLabel(message.modelId, runtimeEfforts)} />
                           {message.taskId && <TaskContextChip taskId={message.taskId} taskTitle={message.taskTitle} />}
                           {message.taskTitle && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={message.taskTitle}>{message.taskTitle}</span>}
-                          {message.streaming && <span className="shrink-0 text-[11px] font-medium text-primary motion-safe:animate-pulse">Streaming…</span>}
+                          {message.streaming ? (
+                            <span className="shrink-0 text-[11px] font-medium text-primary motion-safe:animate-pulse">Streaming…</span>
+                          ) : message.liveActive ? (
+                            <span className="shrink-0 text-[11px] font-medium text-muted-foreground motion-safe:animate-pulse">Working…</span>
+                          ) : null}
                         </div>
                         {!expanded && <p className="mt-1.5 truncate text-xs text-muted-foreground">{preview || "Model response"}</p>}
                       </div>
@@ -329,8 +381,8 @@ export function BuildTranscriptFeed({
                     </button>
                     {expanded && (
                       <div id={`build-turn-${message.id}`} className="min-w-0 border-t border-border/60 px-4 py-4 text-sm">
-                        {message.streaming
-                          ? <LiveTurnBody message={{ ...message, content: displayContent, segments: displaySegments }} />
+                        {isLiveActive
+                          ? <LiveTurnBody message={{ ...message, content: displayContent, segments: displaySegments }} streaming={Boolean(message.streaming)} />
                           : <Markdown content={displayContent} />}
                       </div>
                     )}
@@ -338,25 +390,45 @@ export function BuildTranscriptFeed({
                 </li>
               );
             })}
+            {unstreamedActiveActors.map((actor) => (
+              <li
+                key={`live-actor:${actor.id}`}
+                aria-label="Active model session"
+                className="relative pl-9 pb-4 before:absolute before:bottom-0 before:left-[11px] before:top-7 before:w-px before:bg-border/70 last:before:hidden"
+              >
+                <span
+                  className={cn(
+                    "absolute left-0 top-2 flex h-6 w-6 items-center justify-center rounded-full border text-[10px] font-bold uppercase",
+                    roleTone[actor.role]
+                  )}
+                  title={actor.role}
+                  aria-hidden="true"
+                >
+                  {actor.role === "architect" ? "A" : actor.role === "verifier" ? "V" : actor.role === "worker" ? "W" : actor.role === "subagent" ? "S" : "M"}
+                </span>
+                <article className="min-w-0 overflow-hidden rounded-xl border bg-card/70 transition-colors">
+                  <div className="flex w-full items-start gap-2 px-3 py-2.5 text-left">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+                        <span className={cn("shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase", roleTone[actor.role])}>{actor.role}</span>
+                        <ModelIdentityChip name={actor.name} effort={buildRuntimeEffortLabel(actor.modelId, runtimeEfforts)} />
+                        {actor.taskId && <TaskContextChip taskId={actor.taskId} taskTitle={actor.taskTitle} />}
+                        {actor.taskTitle && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={actor.taskTitle}>{actor.taskTitle}</span>}
+                        <span className="shrink-0 text-[11px] font-medium text-muted-foreground motion-safe:animate-pulse">Working…</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="min-w-0 border-t border-border/60 px-4 py-4 text-sm">
+                    <p className="text-sm text-muted-foreground motion-safe:animate-pulse">Working…</p>
+                  </div>
+                </article>
+              </li>
+            ))}
           </ol>
         </div>
       )}
-      {activeActors.length > 0 && (
-        <div className="mt-2 space-y-2 border-t pt-4" aria-label="Active model sessions">
-          {activeActors.map((actor) => (
-            <div key={actor.id} className="flex min-w-0 flex-nowrap items-center gap-2 pl-2 text-sm text-muted-foreground">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse" aria-hidden="true" />
-              <span className={cn("rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase", roleTone[actor.role])}>{actor.role}</span>
-              <ModelIdentityChip name={actor.name} effort={buildRuntimeEffortLabel(actor.modelId, runtimeEfforts)} />
-              {actor.taskId && <TaskContextChip taskId={actor.taskId} taskTitle={actor.taskTitle} />}
-              {actor.taskTitle && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={actor.taskTitle}>{actor.taskTitle}</span>}
-              <span className="ml-auto shrink-0 text-xs">Working…</span>
-            </div>
-          ))}
-        </div>
-      )}
       {runnerActivity.length > 0 && (
-        <div className={cn("mt-2 space-y-2", activeActors.length === 0 && "border-t pt-4")} aria-label="Runner steps in progress">
+        <div className="mt-2 space-y-2 border-t pt-4" aria-label="Runner steps in progress">
           {runnerActivity.map((step) => (
             <div key={step.id} className="flex min-w-0 flex-nowrap items-center gap-2 pl-2 text-sm text-muted-foreground">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground motion-safe:animate-pulse" aria-hidden="true" />
@@ -378,18 +450,22 @@ export function BuildTranscriptFeed({
  * A streaming turn rendered like a coding-agent terminal: reasoning folds into one "Thinking" line
  * the owner can expand, tool calls are one-line entries, and only answer text shows in full.
  */
-function LiveTurnBody({ message }: { message: BuildFeedMessage }) {
+function LiveTurnBody({ message, streaming = true }: { message: BuildFeedMessage; streaming?: boolean }) {
   const segments = message.segments?.length
     ? message.segments
     : message.content ? [{ channel: "text" as const, text: message.content }] : [];
   if (segments.length === 0) {
-    return <p className="text-sm text-muted-foreground motion-safe:animate-pulse">Generating…</p>;
+    return (
+      <p className="text-sm text-muted-foreground motion-safe:animate-pulse">
+        {streaming ? "Generating…" : "Working…"}
+      </p>
+    );
   }
   return (
     <div className="space-y-1.5">
       {segments.map((segment, index) => {
         const last = index === segments.length - 1;
-        if (segment.channel === "reasoning") return <ReasoningLine key={index} text={segment.text} active={last} />;
+        if (segment.channel === "reasoning") return <ReasoningLine key={index} text={segment.text} active={streaming && last} />;
         if (segment.channel === "tool") {
           return (
             <p key={index} className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
@@ -400,7 +476,7 @@ function LiveTurnBody({ message }: { message: BuildFeedMessage }) {
         return (
           <div key={index} className="whitespace-pre-wrap break-words leading-relaxed text-foreground/90">
             {segment.text}
-            {last && <span className="ml-0.5 inline-block h-4 w-0.5 animate-pulse bg-primary align-middle" aria-hidden="true" />}
+            {streaming && last && <span className="ml-0.5 inline-block h-4 w-0.5 animate-pulse bg-primary align-middle" aria-hidden="true" />}
           </div>
         );
       })}

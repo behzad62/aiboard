@@ -98,8 +98,12 @@ function isBuildConfigBasename(base: string): boolean {
 
 const SHARED_HEADER_EXTENSIONS = new Set([".h", ".hpp", ".hxx", ".hh"]);
 
+export const JS_TS_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+]);
+
 const KNOWN_SOURCE_EXTENSIONS = new Set([
-  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ...JS_TS_SOURCE_EXTENSIONS,
   ".c", ".h", ".cpp", ".hpp", ".hxx", ".cc", ".hh",
   ".cs", ".java", ".go", ".rs", ".kt", ".swift", ".py",
   ".json", ".xml", ".yaml", ".yml", ".toml", ".gradle",
@@ -232,16 +236,44 @@ function isTestBasename(base: string): boolean {
   return false;
 }
 
+const NON_EXECUTABLE_TEST_EXTENSIONS = new Set([
+  ".md", ".mdx", ".txt", ".rst", ".adoc",
+  ".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml", ".xml",
+  ".html", ".htm", ".css", ".scss", ".sass", ".less",
+  ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+  ".lock", ".csv", ".tsv", ".snap", ".map", ".log",
+]);
+
+const EXCLUDED_INVENTORY_DIR_SEGMENTS = new Set([
+  ".superpowers", ".git", ".next", "node_modules", ".aiboard", "coverage",
+]);
+
+function isExcludedInventoryPath(normalized: string): boolean {
+  const segments = normalized.toLowerCase().split("/");
+  return segments.some((segment) => EXCLUDED_INVENTORY_DIR_SEGMENTS.has(segment));
+}
+
+function isNonExecutableTestPath(normalized: string): boolean {
+  const lower = normalized.toLowerCase();
+  if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) return true;
+  const ext = extensionOf(lower);
+  return ext !== "" && NON_EXECUTABLE_TEST_EXTENSIONS.has(ext);
+}
+
 /**
  * A test the runner can actually execute: a member of the full suite, or a
  * file whose basename follows a test convention. Helpers, setup files and
  * fixtures under a test dir are NOT runnable (R4-B3): they are treated as
  * ordinary changes whose dependents must be found, never as the selection.
+ * Documentation, JSON/YAML data specs, type declarations, and metadata dirs
+ * (such as `.superpowers/`) are never runnable unless explicitly listed in
+ * `context.fullSuiteTests`.
  */
 export function isRunnableTestFile(path: string, context: TestIdentityContext = {}): boolean {
   const normalized = normalizedPath(path);
   if (isProjectBuildFile(normalized)) return false;
   if (context.fullSuiteTests?.has(normalized)) return true;
+  if (isExcludedInventoryPath(normalized) || isNonExecutableTestPath(normalized)) return false;
   return isTestBasename(basenameOf(normalized));
 }
 
@@ -253,12 +285,13 @@ export interface TestIdentityContext {
 export function isTestFile(path: string, context: TestIdentityContext = {}): boolean {
   const normalized = normalizedPath(path);
   if (isProjectBuildFile(normalized)) return false;
+  if (context.fullSuiteTests?.has(normalized)) return true;
+  if (isExcludedInventoryPath(normalized) || isNonExecutableTestPath(normalized)) return false;
   const lower = normalized.toLowerCase();
   const segments = lower.split("/");
   if (segments.some((segment) => segment === "test" || segment === "tests" || segment === "__tests__")) {
     return true;
   }
-  if (context.fullSuiteTests?.has(normalized)) return true;
   if (context.testProjectDirs && [...context.testProjectDirs].some((dir) => underDir(normalized, dir))) {
     return true;
   }
@@ -1337,6 +1370,29 @@ export function computeAffectedTests(input: AffectedTestsInput): AffectedTestsRe
         }
         attemptedRungs.push({ rung: "module_graph", status: "failed", reason: `${graph.kind} module graph mapped the change to no tests; stepping down to full suite` });
       }
+    } else if (!widened && input.moduleGraph.sourceContents && input.moduleGraph.sourceContents.size > 0) {
+      const jsTs = selectJsTsStaticImportAffectedTests({
+        allFiles: input.moduleGraph.allFiles,
+        fileContents: input.moduleGraph.fileContents,
+        sourceContents: input.moduleGraph.sourceContents,
+        executableChangedFiles,
+        changedTests,
+        changedNonTests,
+        identity,
+      });
+      if (jsTs.ok) {
+        attemptedRungs.push({
+          rung: "module_graph",
+          status: "ok",
+          reason: jsTs.reason,
+        });
+        return { tests: jsTs.tests, rung: "module_graph", widened, wideningReasons, attemptedRungs };
+      }
+      attemptedRungs.push({
+        rung: "module_graph",
+        status: "failed",
+        reason: jsTs.reason,
+      });
     } else {
       attemptedRungs.push({ rung: "module_graph", status: "failed", reason: "no module graph exists; stepping down to full suite" });
     }
@@ -1347,4 +1403,760 @@ export function computeAffectedTests(input: AffectedTestsInput): AffectedTestsRe
   // Rung 4: full suite (safe floor).
   attemptedRungs.push({ rung: "full_suite", status: "ok", reason: `full suite (${fullSuite.length} test(s))` });
   return { tests: fullSuite, rung: "full_suite", widened, wideningReasons, attemptedRungs };
+}
+
+// ---------------------------------------------------------------------------
+// JS/TS static import closure (pure, comment/string/regex-aware, fail-closed)
+// ---------------------------------------------------------------------------
+
+/** Bound on files visited while following JS/TS static imports transitively. */
+export const JS_TS_CLOSURE_NODE_CAP = 5000;
+
+interface JsTsToken {
+  readonly kind: "ident" | "string" | "punct" | "other";
+  readonly value: string;
+}
+
+const REGEX_PRECEDING_PUNCT = new Set([
+  "(", "[", "{", ",", ";", ":", "?", "=", "!", "&", "|", "^", "~", "+", "-", "*", "%", "<", ">",
+]);
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do",
+]);
+
+const REQUIRE_DECL_PREFIXES = new Set([
+  "function", "async", "private", "public", "protected", "static", "readonly", "override", "abstract", "get", "set",
+]);
+
+const IMPORT_CLAUSE_PUNCT = new Set(["*", ",", "{", "}"]);
+
+function tokenizeJsTs(source: string): JsTsToken[] {
+  const tokens: JsTsToken[] = [];
+  const templateBraceDepths: number[] = [];
+  const n = source.length;
+  let i = 0;
+
+  const scanTemplateChunk = (start: number): number => {
+    let j = start;
+    while (j < n) {
+      const ch = source[j]!;
+      if (ch === "\\") {
+        j += 2;
+        continue;
+      }
+      if (ch === "`") {
+        tokens.push({ kind: "other", value: "`" });
+        return j + 1;
+      }
+      if (ch === "$" && source[j + 1] === "{") {
+        tokens.push({ kind: "other", value: "${" });
+        templateBraceDepths.push(0);
+        return j + 2;
+      }
+      j += 1;
+    }
+    return n;
+  };
+
+  while (i < n) {
+    const ch = source[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      const quote = ch;
+      let j = i + 1;
+      let value = "";
+      while (j < n) {
+        const c = source[j]!;
+        if (c === "\\") {
+          if (j + 1 < n) value += source[j + 1]!;
+          j += 2;
+          continue;
+        }
+        if (c === quote) {
+          j += 1;
+          break;
+        }
+        if (c === "\n") break;
+        value += c;
+        j += 1;
+      }
+      tokens.push({ kind: "string", value });
+      i = j;
+      continue;
+    }
+    if (ch === "`") {
+      i = scanTemplateChunk(i + 1);
+      continue;
+    }
+    if (ch === "/") {
+      const prev = tokens.at(-1);
+      const startsRegex =
+        prev === undefined ||
+        (prev.kind === "punct" && REGEX_PRECEDING_PUNCT.has(prev.value)) ||
+        (prev.kind === "ident" && REGEX_PRECEDING_KEYWORDS.has(prev.value));
+      if (startsRegex) {
+        let j = i + 1;
+        let inClass = false;
+        while (j < n) {
+          const c = source[j]!;
+          if (c === "\\") {
+            j += 2;
+            continue;
+          }
+          if (c === "\n") break;
+          if (c === "[") {
+            inClass = true;
+            j += 1;
+            continue;
+          }
+          if (c === "]") {
+            inClass = false;
+            j += 1;
+            continue;
+          }
+          if (c === "/" && !inClass) {
+            j += 1;
+            while (j < n && /[a-z]/i.test(source[j]!)) j += 1;
+            break;
+          }
+          j += 1;
+        }
+        tokens.push({ kind: "other", value: "/" });
+        i = j;
+        continue;
+      }
+      tokens.push({ kind: "punct", value: "/" });
+      i += 1;
+      continue;
+    }
+    if (ch === "{" && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1] = templateBraceDepths[templateBraceDepths.length - 1]! + 1;
+      tokens.push({ kind: "punct", value: "{" });
+      i += 1;
+      continue;
+    }
+    if (ch === "}" && templateBraceDepths.length > 0) {
+      const depth = templateBraceDepths[templateBraceDepths.length - 1]!;
+      if (depth === 0) {
+        templateBraceDepths.pop();
+        i = scanTemplateChunk(i + 1);
+        continue;
+      }
+      templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
+      tokens.push({ kind: "punct", value: "}" });
+      i += 1;
+      continue;
+    }
+    if ((ch === "+" && source[i + 1] === "+") || (ch === "-" && source[i + 1] === "-")) {
+      tokens.push({ kind: "other", value: source.slice(i, i + 2) });
+      i += 2;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[\w$]/.test(source[j]!)) j += 1;
+      tokens.push({ kind: "ident", value: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[\w.]/.test(source[j]!)) j += 1;
+      tokens.push({ kind: "other", value: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ kind: "punct", value: ch });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+/**
+ * Extract runtime JS/TS import/re-export/require specifiers from source text.
+ * Skips comments, string/template bodies, regex literals, and top-level
+ * TypeScript `import type` / `export type` declarations. Reports whether a
+ * non-literal `import(expr)` or `require(expr)` call appeared.
+ */
+export function extractJsTsImportSpecifiers(source: string): {
+  readonly specifiers: readonly string[];
+  readonly hasDynamicImport: boolean;
+} {
+  const tokens = tokenizeJsTs(source);
+  const specifiers: string[] = [];
+  let hasDynamicImport = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    const prev = tokens[i - 1];
+    if (tok.kind !== "ident") continue;
+
+    if (tok.value === "import" && !(prev?.kind === "punct" && prev.value === ".")) {
+      const next = tokens[i + 1];
+      if (!next) continue;
+      if (next.kind === "punct" && next.value === ".") continue; // import.meta
+      if (next.kind === "punct" && next.value === "(") {
+        const arg = tokens[i + 2];
+        const after = tokens[i + 3];
+        if (arg?.kind === "string" && after?.kind === "punct" && (after.value === ")" || after.value === ",")) {
+          specifiers.push(arg.value);
+        } else {
+          hasDynamicImport = true;
+        }
+        continue;
+      }
+      if (next.kind === "string") {
+        specifiers.push(next.value);
+        continue;
+      }
+      if (next.kind === "ident" && next.value === "type") {
+        const afterType = tokens[i + 2];
+        const isDefaultNamedType =
+          (afterType?.kind === "ident" && afterType.value === "from") ||
+          (afterType?.kind === "punct" && afterType.value === ",");
+        if (!isDefaultNamedType) continue;
+      }
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        const cur = tokens[j]!;
+        if (cur.kind === "ident" && cur.value === "from" && tokens[j + 1]?.kind === "string") {
+          specifiers.push(tokens[j + 1]!.value);
+          i = j + 1;
+          break;
+        }
+        if (cur.kind !== "ident" && cur.kind !== "string" && !(cur.kind === "punct" && IMPORT_CLAUSE_PUNCT.has(cur.value))) {
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (tok.value === "export" && !(prev?.kind === "punct" && prev.value === ".")) {
+      const next = tokens[i + 1];
+      if (!next) continue;
+      if (next.kind === "ident" && next.value === "type") continue;
+      if (next.kind === "punct" && (next.value === "*" || next.value === "{")) {
+        for (let j = i + 1; j < tokens.length; j += 1) {
+          const cur = tokens[j]!;
+          if (cur.kind === "ident" && cur.value === "from" && tokens[j + 1]?.kind === "string") {
+            specifiers.push(tokens[j + 1]!.value);
+            i = j + 1;
+            break;
+          }
+          if (cur.kind !== "ident" && cur.kind !== "string" && !(cur.kind === "punct" && IMPORT_CLAUSE_PUNCT.has(cur.value))) {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (
+      tok.value === "require" &&
+      !(prev?.kind === "punct" && prev.value === ".") &&
+      !(prev?.kind === "ident" && REQUIRE_DECL_PREFIXES.has(prev.value))
+    ) {
+      const next = tokens[i + 1];
+      if (!(next?.kind === "punct" && next.value === "(")) continue;
+      const arg = tokens[i + 2];
+      const after = tokens[i + 3];
+      if (arg?.kind === "string" && after?.kind === "punct" && after.value === ")") {
+        specifiers.push(arg.value);
+        continue;
+      }
+      // Distinguish a method/function declaration like `require(id: string) {` from a dynamic `require(expr)`.
+      let depth = 1;
+      let sawParamTypeColon = false;
+      let closeIndex = -1;
+      for (let j = i + 2; j < tokens.length && j < i + 64; j += 1) {
+        const cur = tokens[j]!;
+        if (cur.kind === "punct" && cur.value === "(") depth += 1;
+        else if (cur.kind === "punct" && cur.value === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            closeIndex = j;
+            break;
+          }
+        } else if (depth === 1 && cur.kind === "punct" && cur.value === ":") {
+          sawParamTypeColon = true;
+        }
+      }
+      const afterClose = closeIndex >= 0 ? tokens[closeIndex + 1] : undefined;
+      const looksLikeMethodDecl =
+        sawParamTypeColon ||
+        (afterClose?.kind === "punct" && (afterClose.value === "{" || afterClose.value === ":"));
+      if (!looksLikeMethodDecl) {
+        hasDynamicImport = true;
+      }
+    }
+  }
+
+  return { specifiers, hasDynamicImport };
+}
+
+interface TsconfigPathAlias {
+  readonly prefix: string;
+  readonly suffix: string;
+  readonly hasWildcard: boolean;
+  readonly targets: readonly string[];
+  readonly baseDir: string;
+}
+
+function stripJsonCommentsAndTrailingCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[i + 1]!;
+        i += 1;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i < text.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function parseTsconfigPathAliases(fileContents?: ReadonlyMap<string, string>): readonly TsconfigPathAlias[] {
+  const raw = fileContents?.get("tsconfig.json");
+  if (!raw) return [];
+  let parsed: { compilerOptions?: { baseUrl?: unknown; paths?: unknown } };
+  try {
+    parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw)) as typeof parsed;
+  } catch {
+    return [];
+  }
+  const paths = parsed.compilerOptions?.paths;
+  if (!paths || typeof paths !== "object" || Array.isArray(paths)) return [];
+  const rawBaseUrl = typeof parsed.compilerOptions?.baseUrl === "string" ? parsed.compilerOptions.baseUrl : ".";
+  const baseDir = normalizeWorkspacePath(".", rawBaseUrl) ?? ".";
+  const aliases: TsconfigPathAlias[] = [];
+  for (const [pattern, rawTargets] of Object.entries(paths as Record<string, unknown>)) {
+    if (!Array.isArray(rawTargets)) continue;
+    const targets = rawTargets.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+    if (targets.length === 0) continue;
+    const star = pattern.indexOf("*");
+    if (star < 0) {
+      aliases.push({ prefix: pattern, suffix: "", hasWildcard: false, targets, baseDir });
+    } else if (pattern.indexOf("*", star + 1) < 0) {
+      aliases.push({ prefix: pattern.slice(0, star), suffix: pattern.slice(star + 1), hasWildcard: true, targets, baseDir });
+    }
+  }
+  return aliases;
+}
+
+function normalizeWorkspacePath(baseDir: string, relativeSpec: string): string | undefined {
+  const cleanSpec = relativeSpec.split(/[?#]/)[0]!.replaceAll("\\", "/");
+  const out = baseDir === "." || baseDir === "" ? [] : baseDir.split("/").filter(Boolean);
+  for (const part of cleanSpec.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (out.length === 0) return undefined;
+      out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.length === 0 ? "." : out.join("/");
+}
+
+const EXTENSION_RESOLUTION_ORDER = [
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".d.mts", ".d.cts",
+] as const;
+
+function candidatePathsForResolved(resolved: string): readonly string[] {
+  const candidates: string[] = [];
+  const add = (path: string) => {
+    if (path !== "." && !candidates.includes(path)) candidates.push(path);
+  };
+  add(resolved);
+  const lower = resolved.toLowerCase();
+  if (lower.endsWith(".js")) {
+    const stem = resolved.slice(0, -3);
+    for (const ext of [".ts", ".tsx", ".mts", ".cts", ".jsx", ".d.ts"]) add(`${stem}${ext}`);
+  } else if (lower.endsWith(".jsx")) {
+    const stem = resolved.slice(0, -4);
+    for (const ext of [".tsx", ".ts", ".js", ".d.ts"]) add(`${stem}${ext}`);
+  } else if (lower.endsWith(".mjs")) {
+    const stem = resolved.slice(0, -4);
+    for (const ext of [".mts", ".d.mts"]) add(`${stem}${ext}`);
+  } else if (lower.endsWith(".cjs")) {
+    const stem = resolved.slice(0, -4);
+    for (const ext of [".cts", ".d.cts"]) add(`${stem}${ext}`);
+  } else {
+    for (const ext of EXTENSION_RESOLUTION_ORDER) add(`${resolved}${ext}`);
+    const prefix = resolved === "." ? "" : `${resolved}/`;
+    for (const ext of EXTENSION_RESOLUTION_ORDER) add(`${prefix}index${ext}`);
+  }
+  return candidates;
+}
+
+function resolveCandidateInSet(resolved: string | undefined, allFilesSet: ReadonlySet<string>): string | undefined {
+  if (!resolved) return undefined;
+  for (const candidate of candidatePathsForResolved(resolved)) {
+    if (allFilesSet.has(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function resolveJsTsSpecifier(input: {
+  readonly fromPath: string;
+  readonly specifier: string;
+  readonly allFilesSet: ReadonlySet<string>;
+  readonly aliases: readonly TsconfigPathAlias[];
+  readonly workspacePackageDirs: ReadonlyMap<string, string>;
+}): { readonly status: "resolved"; readonly path: string } | { readonly status: "external" } | { readonly status: "unresolved" } {
+  const spec = input.specifier.split(/[?#]/)[0]!;
+  if (spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../")) {
+    const normalized = normalizeWorkspacePath(dirOf(input.fromPath), spec);
+    const hit = resolveCandidateInSet(normalized, input.allFilesSet);
+    return hit ? { status: "resolved", path: hit } : { status: "unresolved" };
+  }
+  for (const alias of input.aliases) {
+    if (!alias.hasWildcard) {
+      if (spec !== alias.prefix) continue;
+      for (const target of alias.targets) {
+        const hit = resolveCandidateInSet(normalizeWorkspacePath(alias.baseDir, target), input.allFilesSet);
+        if (hit) return { status: "resolved", path: hit };
+      }
+      return { status: "unresolved" };
+    }
+    if (spec.startsWith(alias.prefix) && spec.endsWith(alias.suffix) && spec.length >= alias.prefix.length + alias.suffix.length) {
+      const wildcard = spec.slice(alias.prefix.length, alias.suffix.length > 0 ? spec.length - alias.suffix.length : undefined);
+      for (const target of alias.targets) {
+        const expanded = target.replace("*", wildcard);
+        const hit = resolveCandidateInSet(normalizeWorkspacePath(alias.baseDir, expanded), input.allFilesSet);
+        if (hit) return { status: "resolved", path: hit };
+      }
+      return { status: "unresolved" };
+    }
+  }
+  for (const [pkgName, pkgDir] of input.workspacePackageDirs) {
+    if (spec === pkgName) {
+      const hit =
+        resolveCandidateInSet(normalizeWorkspacePath(pkgDir, "index"), input.allFilesSet) ??
+        resolveCandidateInSet(normalizeWorkspacePath(pkgDir, "src/index"), input.allFilesSet);
+      return hit ? { status: "resolved", path: hit } : { status: "unresolved" };
+    }
+    if (spec.startsWith(`${pkgName}/`)) {
+      const sub = spec.slice(pkgName.length + 1);
+      const hit = resolveCandidateInSet(normalizeWorkspacePath(pkgDir, sub), input.allFilesSet);
+      return hit ? { status: "resolved", path: hit } : { status: "unresolved" };
+    }
+  }
+  return { status: "external" };
+}
+
+export type JsTsImportClosureResult =
+  | { readonly complete: true; readonly files: ReadonlySet<string> }
+  | { readonly complete: false; readonly reason: string };
+
+/**
+ * Compute the transitive static JS/TS import closure starting from `entryFiles`.
+ * Fails closed (`complete: false`) whenever any entry file is missing/unreadable,
+ * a test file uses non-literal dynamic `import(...)` / `require(...)`, a relative,
+ * tsconfig-alias, or workspace-package specifier cannot be resolved to a known
+ * workspace file (for example compiled `../dist/` output), or the graph exceeds
+ * `JS_TS_CLOSURE_NODE_CAP`.
+ */
+export function collectJsTsStaticImportClosure(input: {
+  readonly entryFiles: readonly string[];
+  readonly allFiles: readonly string[];
+  readonly readFile: (path: string) => string | undefined;
+  readonly fileContents?: ReadonlyMap<string, string>;
+}): JsTsImportClosureResult {
+  if (input.entryFiles.length === 0) {
+    return { complete: false, reason: "no entry files provided" };
+  }
+  const allFilesSet = new Set(input.allFiles.map(normalizedPath));
+  const aliases = parseTsconfigPathAliases(input.fileContents);
+  const npmGraph = input.fileContents ? parseNpmGraph(input.fileContents) : undefined;
+  const workspacePackageDirs = new Map<string, string>(
+    (npmGraph?.modules ?? []).map((mod) => [mod.name, mod.dir] as const),
+  );
+
+  const visited = new Set<string>();
+  const entrySet = new Set<string>();
+  const queue: string[] = [];
+  for (const rawEntry of input.entryFiles) {
+    const entry = normalizedPath(rawEntry).replace(/^\.\//, "");
+    if (!allFilesSet.has(entry)) {
+      return { complete: false, reason: `pinned test file ${entry} is not in the workspace inventory` };
+    }
+    if (!JS_TS_SOURCE_EXTENSIONS.has(extensionOf(entry))) {
+      return { complete: false, reason: `pinned test file ${entry} is not a JS/TS file` };
+    }
+    entrySet.add(entry);
+    if (!visited.has(entry)) {
+      visited.add(entry);
+      queue.push(entry);
+    }
+  }
+
+  while (queue.length > 0) {
+    if (visited.size > JS_TS_CLOSURE_NODE_CAP) {
+      return { complete: false, reason: `JS/TS import closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files` };
+    }
+    const current = queue.shift()!;
+    const ext = extensionOf(current);
+    if (!JS_TS_SOURCE_EXTENSIONS.has(ext) || current.toLowerCase().endsWith(".d.ts") ||
+        current.toLowerCase().endsWith(".d.mts") || current.toLowerCase().endsWith(".d.cts")) {
+      continue;
+    }
+    const content = input.readFile(current);
+    if (content === undefined) {
+      return { complete: false, reason: `could not read ${current}` };
+    }
+    const { specifiers, hasDynamicImport } = extractJsTsImportSpecifiers(content);
+    if (hasDynamicImport && (entrySet.has(current) || isTestFile(current))) {
+      return { complete: false, reason: `${current} uses a dynamic import/require that cannot be resolved statically` };
+    }
+    for (const specifier of specifiers) {
+      const resolved = resolveJsTsSpecifier({
+        fromPath: current,
+        specifier,
+        allFilesSet,
+        aliases,
+        workspacePackageDirs,
+      });
+      if (resolved.status === "unresolved") {
+        return { complete: false, reason: `could not resolve import ${JSON.stringify(specifier)} from ${current}` };
+      }
+      if (resolved.status === "resolved" && !visited.has(resolved.path)) {
+        visited.add(resolved.path);
+        queue.push(resolved.path);
+      }
+    }
+  }
+
+  return { complete: true, files: visited };
+}
+
+type JsTsAffectedSelectionResult =
+  | { readonly ok: true; readonly tests: readonly string[]; readonly reason: string }
+  | { readonly ok: false; readonly reason: string };
+
+function isJsTsAnalyzableFile(normalized: string): boolean {
+  if (isExcludedInventoryPath(normalized)) return false;
+  const lower = normalized.toLowerCase();
+  if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) return false;
+  return JS_TS_SOURCE_EXTENSIONS.has(extensionOf(lower));
+}
+
+/**
+ * Fail-closed reverse static import selection for single-package JS/TS repositories.
+ *
+ * Guarantees:
+ * - Any non-JS/TS executable change (e.g. `.ps1`, `.sh`, `.sql`, `.json`) fails closed.
+ * - Any missing JS/TS source in `sourceContents` fails closed.
+ * - Every changed non-test file must statically reach >= 1 runnable test (prevents unmapped
+ *   CLI/spawn-only entrypoints from being silently dropped).
+ * - Any runnable test that contains or transitively imports a dynamic or unresolved
+ *   workspace specifier is conservatively included when non-test code changed.
+ */
+function selectJsTsStaticImportAffectedTests(input: {
+  readonly allFiles: readonly string[];
+  readonly fileContents: ReadonlyMap<string, string>;
+  readonly sourceContents: ReadonlyMap<string, string>;
+  readonly executableChangedFiles: readonly string[];
+  readonly changedTests: readonly string[];
+  readonly changedNonTests: readonly string[];
+  readonly identity: TestIdentityContext;
+}): JsTsAffectedSelectionResult {
+  const nonJsChanged = input.executableChangedFiles
+    .map(normalizedPath)
+    .filter((file) => !isJsTsAnalyzableFile(file));
+  if (nonJsChanged.length > 0) {
+    return {
+      ok: false,
+      reason: `JS/TS static import graph cannot analyze non-JS/TS change (${nonJsChanged.slice(0, 5).join(", ")}); stepping down to full suite`,
+    };
+  }
+
+  const normalizedSources = new Map<string, string>();
+  for (const [k, v] of input.sourceContents) {
+    normalizedSources.set(normalizedPath(k), v);
+  }
+  const allNormalized = input.allFiles.map(normalizedPath);
+  const allFilesSet = new Set(allNormalized);
+  const aliases = parseTsconfigPathAliases(input.fileContents);
+  const npmGraph = parseNpmGraph(input.fileContents);
+  const workspacePackageDirs = new Map<string, string>(
+    (npmGraph?.modules ?? []).map((mod) => [mod.name, mod.dir] as const),
+  );
+
+  const importers = new Map<string, Set<string>>();
+  const opaqueFiles = new Set<string>();
+  const jsTsFiles = allNormalized.filter(isJsTsAnalyzableFile);
+  if (jsTsFiles.length === 0) {
+    return { ok: false, reason: "no JS/TS source files in inventory; stepping down to full suite" };
+  }
+
+  for (const file of jsTsFiles) {
+    const content = normalizedSources.get(file);
+    if (content === undefined) {
+      return {
+        ok: false,
+        reason: `JS/TS source inventory missing ${file}; stepping down to full suite`,
+      };
+    }
+    const { specifiers, hasDynamicImport } = extractJsTsImportSpecifiers(content);
+    if (hasDynamicImport) opaqueFiles.add(file);
+    for (const specifier of specifiers) {
+      const resolved = resolveJsTsSpecifier({
+        fromPath: file,
+        specifier,
+        allFilesSet,
+        aliases,
+        workspacePackageDirs,
+      });
+      if (resolved.status === "resolved") {
+        let rev = importers.get(resolved.path);
+        if (!rev) {
+          rev = new Set<string>();
+          importers.set(resolved.path, rev);
+        }
+        rev.add(file);
+      } else if (resolved.status === "unresolved") {
+        opaqueFiles.add(file);
+      }
+    }
+  }
+
+  const reverseReach = (seeds: readonly string[]): { ok: true; visited: Set<string> } | { ok: false } => {
+    const visited = new Set<string>();
+    const queue: string[] = [];
+    for (const seed of seeds) {
+      const norm = normalizedPath(seed);
+      if (!visited.has(norm)) {
+        visited.add(norm);
+        queue.push(norm);
+      }
+    }
+    while (queue.length > 0) {
+      if (visited.size > JS_TS_CLOSURE_NODE_CAP) return { ok: false };
+      const cur = queue.shift()!;
+      const rev = importers.get(cur);
+      if (!rev) continue;
+      for (const imp of rev) {
+        if (!visited.has(imp)) {
+          visited.add(imp);
+          queue.push(imp);
+        }
+      }
+    }
+    return { ok: true, visited };
+  };
+
+  const selectedTests = new Set<string>();
+  const changedTestNorms = input.changedTests.map(normalizedPath);
+  const changedNonTestNorms = input.changedNonTests.map(normalizedPath);
+
+  // Every changed non-test file must individually reach >= 1 runnable test (fail closed otherwise).
+  const unmappedSources: string[] = [];
+  for (const sourceFile of changedNonTestNorms) {
+    const reach = reverseReach([sourceFile]);
+    if (!reach.ok) {
+      return {
+        ok: false,
+        reason: `JS/TS reverse import closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files; stepping down to full suite`,
+      };
+    }
+    let hitCount = 0;
+    for (const file of reach.visited) {
+      if (isRunnableTestFile(file, input.identity)) {
+        selectedTests.add(file);
+        hitCount += 1;
+      }
+    }
+    if (hitCount === 0) unmappedSources.push(sourceFile);
+  }
+  if (unmappedSources.length > 0) {
+    return {
+      ok: false,
+      reason: `JS/TS static import graph found zero runnable tests importing ${unmappedSources.slice(0, 5).join(", ")}; stepping down to full suite`,
+    };
+  }
+
+  // Also include any test importing a changed test file (e.g. shared test harness in a test file) plus the changed test itself.
+  if (changedTestNorms.length > 0) {
+    const testReach = reverseReach(changedTestNorms);
+    if (!testReach.ok) {
+      return {
+        ok: false,
+        reason: `JS/TS reverse import closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files; stepping down to full suite`,
+      };
+    }
+    for (const file of testReach.visited) {
+      if (isRunnableTestFile(file, input.identity)) selectedTests.add(file);
+    }
+    for (const t of changedTestNorms) selectedTests.add(t);
+  }
+
+  // Conservatively include runnable tests that have or transitively import dynamic/unresolved imports
+  // whenever non-test code changed, because static analysis cannot prove they do not load the change.
+  let conservativeDynamicCount = 0;
+  if (changedNonTestNorms.length > 0 && opaqueFiles.size > 0) {
+    const opaqueReach = reverseReach([...opaqueFiles]);
+    if (!opaqueReach.ok) {
+      return {
+        ok: false,
+        reason: `JS/TS dynamic-import conservative closure exceeded ${JS_TS_CLOSURE_NODE_CAP} files; stepping down to full suite`,
+      };
+    }
+    for (const file of opaqueReach.visited) {
+      if (isRunnableTestFile(file, input.identity) && !selectedTests.has(file)) {
+        selectedTests.add(file);
+        conservativeDynamicCount += 1;
+      }
+    }
+  }
+
+  if (selectedTests.size === 0) {
+    return {
+      ok: false,
+      reason: "JS/TS static import graph selected zero tests; stepping down to full suite",
+    };
+  }
+
+  const tests = [...selectedTests].sort();
+  return {
+    ok: true,
+    tests,
+    reason: `js/ts static import graph selected ${tests.length} test(s)${conservativeDynamicCount > 0 ? ` (includes ${conservativeDynamicCount} conservative dynamic/unresolved-import test(s))` : ""}${changedTestNorms.length > 0 ? ` (includes ${changedTestNorms.length} changed test(s))` : ""}`,
+  };
 }

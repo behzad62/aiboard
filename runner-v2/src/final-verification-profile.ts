@@ -489,15 +489,16 @@ export async function inspectFinalVerificationExecutionProfile(options: {
     commands.tests = [{ label: "package tests", executable: packageManager.executable, args: [...packageManager.args, "run", "test"] }];
   }
 
+  const projectConfig = await readProjectValidationConfig(repositoryRoot);
+  const hasDeclaredChecks = Boolean(projectConfig?.checks?.length);
   const profileInspectedPaths: string[] = manifest
     ? ["package.json", ...(packageExecution.lockfile ? [packageExecution.lockfile] : [])]
     : [];
   const profileReports: FinalVerificationReportDescriptor[] = [];
   let languageInventoryIncomplete = false;
-  // V3 (AR-R26): non-package.json families fill only categories the
-  // package manifest did not already claim. Each family signal agrees
-  // with its exact commands; nothing detected stays a clean inventory.
-  if (!commands.build || !commands.tests) {
+  // V3 (AR-R26) + VF3: non-package.json language detection is the fallback when a project
+  // neither claims the category in package.json nor declares its checks in aiboard-validation.json.
+  if ((!commands.build || !commands.tests) && !hasDeclaredChecks) {
     const languageInventory = await listLanguageInventoryFiles({
       repositoryRoot,
       readdir: async (path) => (await readdir(path, { withFileTypes: true }))
@@ -566,7 +567,6 @@ export async function inspectFinalVerificationExecutionProfile(options: {
     detectedSignals.push({ category: "runtime_smoke", source: `package.json#scripts.${server.script}`, detail: scripts[server.script]! });
     detectedSignals.push({ category: "browser", source: "package.json and browser application signals", detail: `Serve the integrated UI with ${server.script}.` });
   }
-  const projectConfig = await readProjectValidationConfig(repositoryRoot);
   if (projectConfig && !profileInspectedPaths.includes(PROJECT_VALIDATION_CONFIG_PATH)) {
     profileInspectedPaths.push(PROJECT_VALIDATION_CONFIG_PATH);
   }

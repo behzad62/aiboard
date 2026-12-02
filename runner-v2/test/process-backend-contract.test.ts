@@ -211,6 +211,19 @@ test("strictly snapshots every backend operation response and rejects unknown ke
     state: "exited",
     exitCode: 0,
   });
+  // Windows GetExitCodeProcess returns unsigned 32-bit DWORD values (e.g. libuv EBUSY 4294963214, STATUS_CONTROL_C_EXIT 3221225786).
+  assert.deepEqual(parseProcessObservation({ state: "exited", exitCode: 4294963214 }), {
+    state: "exited",
+    exitCode: 4294963214,
+  });
+  assert.deepEqual(parseProcessReconciliation({ state: "exited", exitCode: 4294963214 }), {
+    state: "exited",
+    exitCode: 4294963214,
+  });
+  assert.deepEqual(parseProcessReconciliation({ state: "exited", exitCode: 4294967295 }), {
+    state: "exited",
+    exitCode: 4294967295,
+  });
   assert.deepEqual(parseProcessSignalResult({ state: "running" }), {
     state: "running",
   });
@@ -235,9 +248,11 @@ test("strictly snapshots every backend operation response and rejects unknown ke
       },
     ],
     [parseProcessObservation, { state: "exited", exitCode: "0" }],
+    [parseProcessObservation, { state: "exited", exitCode: 4294967296 }],
     [parseProcessSignalResult, { state: "maybe" }],
     [parseProcessEmptyVerification, { empty: "false", detail: "not empty" }],
     [parseProcessReconciliation, { state: "exited", pid: 7 }],
+    [parseProcessReconciliation, { state: "exited", exitCode: 4294967296 }],
     [parseProcessReleaseResult, { released: "yes" }],
   ];
   for (const [parse, value] of malformed)

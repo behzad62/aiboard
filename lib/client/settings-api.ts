@@ -594,6 +594,9 @@ export interface ChatGPTAccountStatus {
   email?: string | null;
   accountId?: string | null;
   accounts: Array<{ clientId: string; email?: string | null; active: boolean }>;
+  loginPending?: boolean;
+  lastCallbackError?: string | null;
+  updatedAt?: string | null;
 }
 
 export async function fetchChatGPTAccountStatus(baseURL: string, runnerToken: string, signal?: AbortSignal): Promise<ChatGPTAccountStatus> {
@@ -604,6 +607,32 @@ export async function fetchChatGPTAccountStatus(baseURL: string, runnerToken: st
   if (!response.ok) throw new Error(payload.error ?? `Account runner status failed (${response.status})`);
   if (!(payload.runnerVersion >= 25)) {
     throw new Error("This account runner is too old for ChatGPT public API sign-in. Download and restart account runner v25 or newer, then Continue with ChatGPT again.");
+  }
+  return payload as ChatGPTAccountStatus;
+}
+
+export async function switchChatGPTAccount(
+  baseURL: string,
+  runnerToken: string,
+  clientId: string,
+): Promise<ChatGPTAccountStatus> {
+  const response = await fetch(`${baseURL.replace(/\/$/, "")}/providers/chatgpt/switch`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-runner-token": runnerToken,
+    },
+    body: JSON.stringify({ clientId }),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Partial<ChatGPTAccountStatus> & {
+    error?: string;
+    requiresSignIn?: boolean;
+  };
+  if (response.status === 404 && payload.error === "Not found") {
+    throw new Error("This account runner does not support direct account switching yet. Restart `aiboard` to update it, or click Continue with ChatGPT.");
+  }
+  if (!response.ok) {
+    throw new Error(payload.error ?? `Could not switch ChatGPT account (${response.status})`);
   }
   return payload as ChatGPTAccountStatus;
 }
@@ -1105,6 +1134,16 @@ export async function validateProvider(input: {
     return { valid: false, usedImage: false, error: error instanceof Error ? error.message : String(error), modelId };
   }
   const capabilities = resolveModelCapabilities(formatModelId(input.providerId, modelId));
+  const allowImage = capabilities?.image !== false;
+  // Pass resolved/probe capabilities explicitly so models outside the static catalog (e.g.
+  // discovered Anthropic/Google models) actually include the test image block instead of falling
+  // back to static DEFAULT_CAPABILITIES ({ image: false }) and having the image silently dropped.
+  const probeCapabilities = capabilities ?? {
+    image: allowImage,
+    document: false,
+    audio: false,
+    video: false,
+  };
   const result = await runModelTest(
     (prompt, attachments, signal) =>
       provider.streamChat({
@@ -1115,11 +1154,12 @@ export async function validateProvider(input: {
           { role: "user", content: prompt },
         ],
         attachments,
+        capabilities: probeCapabilities,
         maxTokens: TEST_MAX_TOKENS,
         temperature: 0.2,
         signal,
       }),
-    { allowImage: capabilities?.image !== false, timeoutMs: options?.timeoutMs }
+    { allowImage, timeoutMs: options?.timeoutMs }
   );
 
   if (saved) {

@@ -15,7 +15,7 @@ import type {
 } from "./scheduler-store.js";
 import {
   finalVerificationEventArtifactHashes,
-  reduceSchedulerEvent,
+  reduceSchedulerEventForReplay,
   explicitStartBlocked,
   newPolicyTaskAdmissionBlocked,
   validateSchedulerEvidenceEvent,
@@ -110,8 +110,9 @@ export class SqliteSchedulerStore implements SchedulerStore {
     try {
       const prior = this.replayed(input.runId);
       const priorEvents = prior.events;
-      // A copy: a refused append must leave the cached replay exactly as it was.
-      const priorProjection = prior.projection && structuredClone(prior.projection);
+      // Copy-on-write replay reducer never mutates prior.projection, so a refused
+      // append leaves the cached replay untouched without cloning multi-MB history.
+      const priorProjection = prior.projection;
       const existing = this.database
         .prepare(
           "SELECT * FROM scheduler_events WHERE run_id = ? AND idempotency_key = ?"
@@ -205,7 +206,7 @@ export class SqliteSchedulerStore implements SchedulerStore {
         eventId: `sched_${randomUUID()}`,
         sequence: row.sequence,
       };
-      const nextProjection = reduceSchedulerEvent(priorProjection, event);
+      const nextProjection = reduceSchedulerEventForReplay(priorProjection, event);
       validateSchedulerEvent(
         priorProjection,
         event,
@@ -285,7 +286,7 @@ export class SqliteSchedulerStore implements SchedulerStore {
       const added = rows.slice(cached.rows.length).map(decode);
       let projection = cached.projection;
       for (const event of added) {
-        const next = reduceSchedulerEvent(projection, event);
+        const next = reduceSchedulerEventForReplay(projection, event);
         validateSchedulerEvent(projection, event, this.evidenceStore, this.artifacts, this.validateCleanupReceipt, this.validateExecutionProfile);
         projection = next;
       }
@@ -359,7 +360,7 @@ function replaySchedulerEvents(
 ): SchedulerProjection | undefined {
   let projection: SchedulerProjection | undefined;
   for (const event of events) {
-    const next = reduceSchedulerEvent(projection, event);
+    const next = reduceSchedulerEventForReplay(projection, event);
     validateSchedulerEvent(
       projection,
       event,

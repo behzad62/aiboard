@@ -788,7 +788,9 @@ class RunnerSubprocessRuntime implements SubprocessRuntime {
       );
       throw new SubprocessRuntimeError(
         "launch_not_proven",
-        findWindowsPathTooLongError(error)?.message ?? "Process launch was not proven.",
+        findWindowsPathTooLongError(error)?.message ??
+          findPreLaunchRejectionMessage(error) ??
+          "Process launch was not proven.",
         { cause: error },
       );
     }
@@ -2591,6 +2593,20 @@ function recoverableLaunchBlocker(error: unknown): {
     ? message.value
     : "Native process launch cleanup is blocked.";
   return { launch, detail };
+}
+function findPreLaunchRejectionMessage(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || nodeTypes.isProxy(error)) return undefined;
+  const descriptors = Object.getOwnPropertyDescriptors(error);
+  const code = descriptors.code;
+  const message = descriptors.message;
+  if (
+    code && "value" in code &&
+    (code.value === "windows_batch_unsafe_argument" || code.value === "windows_batch_argv_unverified") &&
+    message && "value" in message && typeof message.value === "string" && message.value.trim()
+  ) {
+    return message.value;
+  }
+  return undefined;
 }
 function strictRecord(value: unknown, label: string): Record<string, unknown> {
   if (

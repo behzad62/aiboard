@@ -852,6 +852,23 @@ test("worker skill routing prefers required capability skills over generic descr
     1
   );
   assert.equal(broadCapability[0]?.name, "testing");
+  const noisySkills = rankSkillsForTask(
+    [
+      skill("project:agentmemory-config", "agentmemory-config", "agentmemory configuration, environment variables, ports, and feature flags", "project"),
+      skill("project:agentmemory-agents", "agentmemory-agents", "How agentmemory wires into host coding agents via connect", "project"),
+      skill("project:agentmemory-mcp-tools", "agentmemory-mcp-tools", "Map of every agentmemory MCP tool and its parameters", "project"),
+      skill("project:commit-context", "commit-context", "Trace a file or line back to the agent session that produced its commit", "project"),
+      skill("built-in:playwright-cli", "playwright-cli", "Browse web pages with playwright-cli", "built-in"),
+    ],
+    "Implement Simple Build config, MCP tools, CLI workers, and commit fold-back using playwright-cli",
+    [],
+    5
+  );
+  assert.deepEqual(
+    noisySkills.map((item) => item.name),
+    ["playwright-cli"],
+    "generic words like config/tools/agents/commit must not pull unrelated compound skills into prompts"
+  );
 });
 
 test("every worker attempt records one context manifest bound to task, attempt, and revision", async (t) => {
@@ -1312,4 +1329,289 @@ test("CW7: a CLI out of usage with no healthy worker left pauses all_worker_runt
   // The health change is durable, as an API worker's is.
   const changes = fixture.scheduler.readRun("run_1").filter((event) => event.type === "provider.health_changed");
   assert.deepEqual(changes.map((event) => (event.payload.state as { providerId: string }).providerId), ["claude-code"]);
+});
+
+test("buildWorkerPriorReviewFeedback surfaces Architect rejection findings, open repairs, and prior commit on attempt 2+", async () => {
+  const { buildWorkerPriorReviewFeedback } = await import("../src/worker-runtime.js");
+  const { buildWorkerContext } = await import("../src/agent-prompts.js");
+  const priorCommit = "51f4eff1e9a8a41a4617ecd965240eaf35de944b";
+  const baseline = "50a9c2c1f81f7e5ae4b1b1db37c30afbaf67e203";
+  const projection = {
+    tasks: {
+      "T-SB1": {
+        id: "T-SB1",
+        objective: "Build solo surfaces",
+        dependencies: [],
+        status: "running",
+        requiredCapabilities: [],
+        attempt: 2,
+        workspaceBaselineRevision: baseline,
+      },
+    },
+    reviews: {
+      "T-SB1": {
+        taskId: "T-SB1",
+        attempt: 1,
+        status: "rejected",
+        summary: "Rejected for repair: C2 and C3 gaps remain.",
+        evidenceArtifactHashes: [],
+        criterionVerdicts: [
+          { criterionId: "C1", verdict: "satisfied", rationale: "OK", evidenceIds: [] },
+          { criterionId: "C2", verdict: "unsatisfied", rationale: "git.status used test-only fixtureGitContext", evidenceIds: [] },
+          { criterionId: "C3", verdict: "unsatisfied", rationale: "process.read_output still mentions process.run", evidenceIds: [] },
+        ],
+      },
+    },
+    reviewHistory: {
+      "T-SB1": [
+        {
+          taskId: "T-SB1",
+          attempt: 1,
+          status: "rejected",
+          summary: "Rejected for repair: C2 and C3 gaps remain.",
+          evidenceArtifactHashes: [],
+          criterionVerdicts: [
+            { criterionId: "C1", verdict: "satisfied", rationale: "OK", evidenceIds: [] },
+            { criterionId: "C2", verdict: "unsatisfied", rationale: "git.status used test-only fixtureGitContext", evidenceIds: [] },
+            { criterionId: "C3", verdict: "unsatisfied", rationale: "process.read_output still mentions process.run", evidenceIds: [] },
+          ],
+        },
+      ],
+    },
+    delivery: {
+      reviews: {
+        "T-SB1": {
+          submissionAttempt: 1,
+          runnerScope: { taskRevision: priorCommit },
+        },
+      },
+      reviewHistory: {},
+    },
+    repairIssues: {
+      "repair:c2": {
+        issueId: "repair:c2",
+        rootCause: "delivery-review:T-SB1:C2",
+        limit: 3,
+        used: 1,
+        hypotheses: ["rework delivery-review:T-SB1:C2: use production RunGitExecutionContext"],
+        outcomes: [],
+        approaches: [
+          {
+            approachId: "sb1-a6-restore-tree",
+            repeat: false,
+            failed: false,
+            dispatched: true,
+            hypothesis: "Restore tree 14d47344 and run the production RunGitExecutionContext test.",
+            diagnosticSet: [],
+            evidenceIds: [],
+            failureEvidenceIds: [],
+          },
+        ],
+      },
+      "repair:other": {
+        issueId: "repair:other",
+        rootCause: "delivery-review:T-SB2:C1",
+        limit: 3,
+        used: 1,
+        hypotheses: ["unrelated task"],
+        outcomes: [],
+        approaches: [],
+      },
+    },
+  } as unknown as import("../src/scheduler-store.js").SchedulerProjection;
+
+  assert.equal(buildWorkerPriorReviewFeedback(projection, "T-SB1", 1, baseline), undefined);
+  const feedback = buildWorkerPriorReviewFeedback(projection, "T-SB1", 2, baseline);
+  assert.ok(feedback);
+  assert.equal(feedback.previousAttempt, 1);
+  assert.equal(feedback.previousCommitHash, priorCommit);
+  assert.deepEqual(feedback.unsatisfiedCriteria.map((c) => c.criterionId), ["C2", "C3"]);
+  assert.deepEqual(feedback.openRepairs.map((r) => r.rootCause), ["delivery-review:T-SB1:C2"]);
+
+  const pack = buildWorkerContext({
+    limits: { maxBytes: 128_000, maxEstimatedTokens: 32_000 },
+    task: projection.tasks["T-SB1"]!,
+    priorReviewFeedback: feedback,
+    guidance: [],
+    instructions: [],
+    skills: [],
+    memories: [],
+    repositorySnapshot: "HEAD " + baseline,
+    evidence: [],
+    recentHistory: [],
+  });
+  assert.match(pack.text, /## REVIEW-FEEDBACK: prior-review-feedback/);
+  assert.match(pack.text, new RegExp(priorCommit));
+  assert.match(pack.text, /Rejected for repair: C2 and C3 gaps remain/);
+  assert.match(pack.text, /fixtureGitContext/);
+  assert.match(pack.text, /delivery-review:T-SB1:C2/);
+  assert.match(pack.text, /Architect repair approach \(sb1-a6-restore-tree\): Restore tree 14d47344/);
+  assert.doesNotMatch(pack.text, /delivery-review:T-SB2:C1/);
+});
+
+test("in-flight worker resumes on a retired runtime when configured, or hands off when removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-native-worker-crew-change-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "value.txt"), "one\n");
+  let sessions: SqliteAgentSessionStore | undefined;
+  let ledger: SqliteToolLedger | undefined;
+  let scheduler: SqliteSchedulerStore | undefined;
+  let evidence: SqliteEvidenceStore | undefined;
+  let memory: SqliteProjectMemoryStore | undefined;
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_1",
+    });
+    const workspaces = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_1",
+      baselineRevision: baseline.revision,
+    });
+    const workspace = await workspaces.createTaskWorkspace("task_a");
+    const artifacts = new ArtifactStore(join(state, "artifacts"));
+    sessions = new SqliteAgentSessionStore(join(state, "sessions.sqlite"), artifacts);
+    ledger = new SqliteToolLedger(join(state, "tools.sqlite"));
+    scheduler = new SqliteSchedulerStore(join(state, "scheduler.sqlite"));
+    evidence = new SqliteEvidenceStore(join(state, "evidence.sqlite"));
+    memory = new SqliteProjectMemoryStore(join(state, "memory.sqlite"));
+    seedRunningTask(scheduler);
+
+    const priorRuntime: AgentRuntimeCandidate = {
+      runtimeId: "anthropic:claude-opus-5-5",
+      providerId: "anthropic",
+      modelId: "claude-opus-5-5",
+      capabilities: ["code"],
+      priority: 0,
+    };
+    const newWorkerRuntime: AgentRuntimeCandidate = {
+      runtimeId: "anthropic:claude-opus-5-5#default",
+      providerId: "anthropic",
+      modelId: "claude-opus-5-5",
+      capabilities: ["code"],
+      priority: 1,
+    };
+    // Simulate a task attempt already assigned to the previous worker runtime before a crew change.
+    scheduler.append({
+      runId: "run_1",
+      type: "worker.runtime_assigned",
+      occurredAt: "2026-12-01T00:00:05.000Z",
+      actor: { role: "runner", id: "runtime-router" },
+      idempotencyKey: "worker-runtime:task_a:1:0",
+      payload: {
+        taskId: "task_a",
+        attempt: 1,
+        runtimeId: priorRuntime.runtimeId,
+        sessionId: "worker:run_1:task_a:1",
+      },
+    });
+
+    const health = new ProviderHealthRegistry();
+
+    // Case 1: priorRuntime moved out of workerRouter (now Architect-only) but remains in driver candidates/models.
+    const priorModel = new ScriptedModel([
+      toolTurn("replan_1", "request_replan", {
+        requestId: "replan-kept-1",
+        reason: "scope_exceeded",
+        summary: "Checking prior runtime continuity.",
+        proposedChange: "Keep running on prior runtime.",
+      }),
+    ]);
+    const newModel = new ScriptedModel([]);
+    const driverWithAllCandidates = new NativeWorkerDriver({
+      schedulerStore: scheduler,
+      router: new RuntimeRouter({ candidates: [newWorkerRuntime], health }),
+      health,
+      candidates: [priorRuntime, newWorkerRuntime],
+      models: new Map([
+        [priorRuntime.runtimeId, priorModel],
+        [newWorkerRuntime.runtimeId, newModel],
+      ]),
+      permissionProfile: "full",
+      workspaceManager: workspaces,
+      artifacts,
+      ledger,
+      sessions,
+      evidenceStore: evidence,
+      skillCatalog: new SkillCatalog({ projectRoot: project }),
+      memoryStore: memory,
+      projectId: "project_1",
+      projectRoot: project,
+    });
+    const outcomeKept = await driverWithAllCandidates.run({
+      runId: "run_1",
+      task: rebuildTask(scheduler),
+      attempt: 1,
+      workerId: "worker_task_a_1",
+      workspacePath: workspace.path,
+    });
+    assert.equal(outcomeKept.type, "guidance", "in-flight attempt continues on its still-configured prior runtime instead of pausing runtime_unavailable");
+    assert.equal(priorModel.requests.length, 1);
+    assert.equal(newModel.requests.length, 0);
+
+    // Architect answers Case 1's replan request before the crew change removes priorRuntime completely.
+    scheduler.append({
+      runId: "run_1",
+      type: "guidance.answered",
+      occurredAt: "2026-12-01T00:00:10.000Z",
+      actor: { role: "architect", id: "architect_1" },
+      idempotencyKey: "guidance-answer:replan-kept-1",
+      payload: {
+        requestId: "replan-kept-1",
+        expectedVersion: 1,
+        answer: "Continue in this workspace.",
+      },
+    });
+
+    // Case 2: priorRuntime is completely removed from models/candidates; driver hands off to newWorkerRuntime.
+    const fallbackModel = new ScriptedModel([
+      toolTurn("replan_2", "request_replan", {
+        requestId: "replan-handoff-2",
+        reason: "scope_exceeded",
+        summary: "Continuing after runtime handoff.",
+        proposedChange: "Proceed on new worker runtime.",
+      }),
+    ]);
+    const driverAfterRemoval = new NativeWorkerDriver({
+      schedulerStore: scheduler,
+      router: new RuntimeRouter({ candidates: [newWorkerRuntime], health }),
+      health,
+      candidates: [newWorkerRuntime],
+      models: new Map([[newWorkerRuntime.runtimeId, fallbackModel]]),
+      permissionProfile: "full",
+      workspaceManager: workspaces,
+      artifacts,
+      ledger,
+      sessions,
+      evidenceStore: evidence,
+      skillCatalog: new SkillCatalog({ projectRoot: project }),
+      memoryStore: memory,
+      projectId: "project_1",
+      projectRoot: project,
+    });
+    const outcomeHandedOff = await driverAfterRemoval.run({
+      runId: "run_1",
+      task: rebuildTask(scheduler),
+      attempt: 1,
+      workerId: "worker_task_a_1",
+      workspacePath: workspace.path,
+    });
+    assert.equal(outcomeHandedOff.type, "guidance", `removed persisted runtime hands off cleanly: got ${JSON.stringify(outcomeHandedOff)}`);
+    assert.equal(fallbackModel.requests.length, 1);
+    const assignments = scheduler.readRun("run_1").filter((event) => event.type === "worker.runtime_assigned");
+    assert.equal(assignments.length, 2);
+    assert.equal((assignments[1]!.payload as { runtimeId?: string }).runtimeId, newWorkerRuntime.runtimeId);
+  } finally {
+    sessions?.close();
+    ledger?.close();
+    scheduler?.close();
+    evidence?.close();
+    memory?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });

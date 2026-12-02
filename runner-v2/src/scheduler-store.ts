@@ -72,7 +72,7 @@ import {
   type ReplanReason,
   type ReplanRequest,
 } from "./task-contracts.js";
-import { applyTaskTransition, validateTaskGraph } from "./task-graph.js";
+import { applyTaskTransition, integrationDependencyBlockReason, validateTaskGraph } from "./task-graph.js";
 import { validateSubmissionScopeRecord } from "./submission-scope-capture.js";
 import { PROCESS_STOP_PAUSE_PREFIXES } from "./process-stop-proof.js";
 import { cloneValidationScope, parseValidationScope, type ValidationScope } from "./validation-scope.js";
@@ -1268,6 +1268,17 @@ export interface AnswerReviewUnavailableRecord {
   sequence: number;
 }
 
+export interface StaleEvidenceExemption {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly criterionId: string;
+  readonly evidenceId: string;
+  readonly rationale: string;
+  readonly guidanceRequestId: string;
+  readonly authorizedBy: string;
+  readonly authorizedAt: string;
+}
+
 export interface SchedulerProjection {
   evidenceContentPolicyVersion?: 1;
   processRecovery?: Record<string, RecoveryAuditRecord>;
@@ -1336,6 +1347,8 @@ export interface SchedulerProjection {
   /** VF3: set when the run started on the v2 final-verification contract. Runs started before VF3 omit it. */
   verificationContractVersion?: 2;
   guidance: Record<string, GuidanceProjection>;
+  /** Architect-authorized, attempt-scoped stale-evidence submission exemptions (keyed by taskId). */
+  staleEvidenceExemptions?: Record<string, StaleEvidenceExemption[]>;
   userGuidance: Record<string, UserGuidanceItem>;
   userGuidanceVersion: number;
   architectQuestions: Record<string, ArchitectQuestionItem>;
@@ -2043,6 +2056,12 @@ function schedulerTaskFromContract(
     id: contract.id,
     objective: contract.outcome.user,
     dependencies: [...contract.dependencies],
+    ...(contract.implementationDependencies
+      ? { implementationDependencies: [...contract.implementationDependencies] }
+      : {}),
+    ...(contract.integrationDependencies
+      ? { integrationDependencies: [...contract.integrationDependencies] }
+      : {}),
     status: "planned",
     requiredCapabilities: [],
     acceptanceCriteria: contract.acceptance.criteria.map((criterion) => ({
@@ -2075,7 +2094,14 @@ function materializeReadyPlanTasks(projection: SchedulerProjection): void {
   const bindings = { ...(projection.readyPlanTaskBindings ?? {}) };
   const knownIds = new Set(Object.keys(projection.tasks));
   for (const contract of revision.tasks) {
-    const missing = contract.dependencies.filter(
+    const allContractDeps = [
+      ...new Set([
+        ...contract.dependencies,
+        ...(contract.implementationDependencies ?? []),
+        ...(contract.integrationDependencies ?? []),
+      ]),
+    ];
+    const missing = allContractDeps.filter(
       (dependency) =>
         !knownIds.has(dependency) &&
         !revision.tasks.some((candidate) => candidate.id === dependency),
@@ -2095,17 +2121,23 @@ function materializeReadyPlanTasks(projection: SchedulerProjection): void {
     } else if (
       existing.status !== "assigned" &&
       existing.status !== "running" &&
-      existing.status !== "waiting_guidance" &&
       existing.status !== "integrated" &&
       existing.status !== "cancelled"
     ) {
-      // An unstarted task follows the re-ready contract: workers run only the approved contract, so a
-      // task left with the first ready revision's criteria failed dispatch with
-      // scheduler_contract_mismatch once a revision changed them (tunnel run, v1 -> v4).
+      // Unstarted, failed/rejected, and waiting_guidance tasks (whose worker stopped and released
+      // its claim) follow the re-ready contract: workers run only the approved contract, so leaving
+      // an earlier revision's criteria under the new contractRef failed dispatch with
+      // scheduler_contract_mismatch once a revision changed them (tunnel run, v1 -> v4; rev-10 -> rev-11).
       projection.tasks[contract.id] = {
         ...existing,
         objective: contract.outcome.user,
         dependencies: [...contract.dependencies],
+        ...(contract.implementationDependencies
+          ? { implementationDependencies: [...contract.implementationDependencies] }
+          : { implementationDependencies: undefined }),
+        ...(contract.integrationDependencies
+          ? { integrationDependencies: [...contract.integrationDependencies] }
+          : { integrationDependencies: undefined }),
         acceptanceCriteria: contract.acceptance.criteria.map((criterion) => ({
           id: criterion.id,
           text: criterion.text,
@@ -3296,12 +3328,12 @@ export function rebuildSchedulerProjection(
     return structuredClone(cached);
   }
   let projection: SchedulerProjection | undefined;
-  for (const event of events) projection = reduceSchedulerEvent(projection, event);
+  for (const event of events) projection = reduceSchedulerEventForReplay(projection, event);
   rebuiltProjections.set(key, structuredClone(projection!));
   if (rebuiltProjections.size > REBUILT_PROJECTION_CACHE_SIZE) {
     rebuiltProjections.delete(rebuiltProjections.keys().next().value!);
   }
-  return projection!;
+  return structuredClone(projection!);
 }
 
 const REBUILT_PROJECTION_CACHE_SIZE = 8;
@@ -3874,6 +3906,53 @@ export function reduceSchedulerEvent(
   current: SchedulerProjection | undefined,
   event: SchedulerEvent
 ): SchedulerProjection {
+  return reduceSchedulerEventInternal(current, event, false);
+}
+
+/**
+ * Copy-on-write variant of `reduceSchedulerEvent` for sequential replay loops
+ * (`rebuildSchedulerProjection`, `SqliteSchedulerStore`). Never mutates `current`;
+ * shares untouched heavy subtrees (`planning`, `delivery`, `submissionHistory`,
+ * `reviewHistory`, `repairIssues`, `testIntegrity`) across events instead of
+ * O(N^2) `structuredClone` per event. Callers returning a projection externally
+ * must still `structuredClone` at the API boundary.
+ */
+export function reduceSchedulerEventForReplay(
+  current: SchedulerProjection | undefined,
+  event: SchedulerEvent
+): SchedulerProjection {
+  return reduceSchedulerEventInternal(current, event, true);
+}
+
+function cloneDeliveryStateForEvent(
+  delivery: DeliveryState,
+  event: SchedulerEvent,
+): DeliveryState {
+  const taskId = typeof event.payload.taskId === "string" ? event.payload.taskId : undefined;
+  const reviews = { ...delivery.reviews };
+  if (taskId && reviews[taskId]) {
+    reviews[taskId] = structuredClone(reviews[taskId]);
+  }
+  const boundaries = { ...delivery.boundaries };
+  if (taskId && boundaries[taskId]) {
+    boundaries[taskId] = structuredClone(boundaries[taskId]);
+  }
+  return {
+    reviews,
+    reviewHistory: { ...delivery.reviewHistory },
+    authorModelIdentities: { ...delivery.authorModelIdentities },
+    boundaries,
+    ...(delivery.boundaryStarts ? { boundaryStarts: { ...delivery.boundaryStarts } } : {}),
+    taskAcceptances: { ...delivery.taskAcceptances },
+    phaseAcceptances: { ...delivery.phaseAcceptances },
+  };
+}
+
+function reduceSchedulerEventInternal(
+  current: SchedulerProjection | undefined,
+  event: SchedulerEvent,
+  copyOnWrite: boolean,
+): SchedulerProjection {
   if (!current) {
     if (event.sequence !== 1) {
       throw new Error(`Scheduler run ${event.runId} must begin at sequence 1.`);
@@ -3956,6 +4035,16 @@ export function reduceSchedulerEvent(
     ...current,
     tasks: { ...current.tasks },
     guidance: { ...current.guidance },
+    ...(current.staleEvidenceExemptions
+      ? {
+          staleEvidenceExemptions: Object.fromEntries(
+            Object.entries(current.staleEvidenceExemptions).map(([taskId, list]) => [
+              taskId,
+              list.map((item) => ({ ...item })),
+            ]),
+          ),
+        }
+      : {}),
     userGuidance: Object.fromEntries(
       Object.entries(current.userGuidance).map(([guidanceId, guidance]) => [
         guidanceId,
@@ -3964,8 +4053,12 @@ export function reduceSchedulerEvent(
     ),
     architectQuestions: { ...current.architectQuestions },
     reviews: { ...current.reviews },
-    submissionHistory: cloneSubmissionHistory(current.submissionHistory),
-    reviewHistory: cloneReviewHistory(current.reviewHistory),
+    submissionHistory: !copyOnWrite || event.type === "task.transitioned"
+      ? cloneSubmissionHistory(current.submissionHistory)
+      : current.submissionHistory,
+    reviewHistory: !copyOnWrite || event.type === "review.decided"
+      ? cloneReviewHistory(current.reviewHistory)
+      : current.reviewHistory,
     ...(current.finalVerification
       ? { finalVerification: cloneFinalVerificationProjection(current.finalVerification) }
       : {}),
@@ -4002,7 +4095,11 @@ export function reduceSchedulerEvent(
       ? { repairCycles: cloneRepairCyclesProjection(current.repairCycles) }
       : {}),
     ...(current.repairIssues
-      ? { repairIssues: cloneRepairIssuesProjection(current.repairIssues) }
+      ? {
+          repairIssues: !copyOnWrite || event.type.startsWith("repair.")
+            ? cloneRepairIssuesProjection(current.repairIssues)
+            : current.repairIssues,
+        }
       : {}),
     ...(current.repairFlaky
       ? { repairFlaky: Object.fromEntries(Object.entries(current.repairFlaky).map(([key, record]) => [key, { ...record, failingTestIds: [...record.failingTestIds], rerunEvidenceIds: [...record.rerunEvidenceIds] }])) }
@@ -4039,7 +4136,7 @@ export function reduceSchedulerEvent(
       : {}),
     ...(current.planning
       ? {
-          planning: structuredClone(current.planning),
+          planning: copyOnWrite ? current.planning : structuredClone(current.planning),
         }
       : {}),
     // T9: triage/answer single records are always replaced wholesale by
@@ -4051,8 +4148,22 @@ export function reduceSchedulerEvent(
       ? { answerReviewReleases: { ...current.answerReviewReleases } }
       : {}),
     ...(current.answerReviews ? { answerReviews: { ...current.answerReviews } } : {}),
-    ...(current.delivery ? { delivery: structuredClone(current.delivery) } : {}),
-    ...(current.testIntegrity ? { testIntegrity: structuredClone(current.testIntegrity) } : {}),
+    ...(current.delivery
+      ? {
+          delivery: !copyOnWrite
+            ? structuredClone(current.delivery)
+            : event.type.startsWith("delivery.") || event.type === "review.decided"
+              ? cloneDeliveryStateForEvent(current.delivery, event)
+              : current.delivery,
+        }
+      : {}),
+    ...(current.testIntegrity
+      ? {
+          testIntegrity: !copyOnWrite || event.type.startsWith("delivery.")
+            ? structuredClone(current.testIntegrity)
+            : current.testIntegrity,
+        }
+      : {}),
     runtime: {
       providerHealth: { ...current.runtime.providerHealth },
       workerAssignments: { ...current.runtime.workerAssignments },
@@ -5564,7 +5675,60 @@ export function reduceSchedulerEvent(
       if (!task) throw new Error(`Unknown task ${taskId}.`);
       const status = requiredString(event.payload, "status") as BuildTask["status"];
       assertTransitionAuthority(status, event.actor);
-      if (status === "integrating") assertDeliveryReviewAllowsTask(current, task);
+      if (status === "integrating") {
+        assertDeliveryReviewAllowsTask(current, task);
+        const intDepBlock = integrationDependencyBlockReason(Object.values(current.tasks), taskId);
+        if (intDepBlock) {
+          throw new Error(intDepBlock);
+        }
+        const concurrentIntegrator = Object.values(current.tasks).find(
+          (other) =>
+            other.id !== taskId &&
+            (other.status === "integrating" || other.status === "integration_resolution"),
+        );
+        if (concurrentIntegrator) {
+          throw new Error(
+            `Task ${taskId} cannot enter integrating while ${concurrentIntegrator.id} is already in ${concurrentIntegrator.status}.`,
+          );
+        }
+        if (
+          task.status === "approved" &&
+          task.workspaceBaselineRevision !== undefined &&
+          current.integrationRevision !== undefined &&
+          task.workspaceBaselineRevision !== current.integrationRevision
+        ) {
+          throw new Error(
+            `Task ${taskId} candidate baseline (${task.workspaceBaselineRevision}) is stale against current integration revision (${current.integrationRevision}); rebase with fresh evidence and independent review is required before integration.`,
+          );
+        }
+      }
+      if (
+        status === "integrated" &&
+        !task.conflictPaths?.length &&
+        task.workspaceBaselineRevision !== undefined &&
+        current.integrationRevision !== undefined &&
+        task.workspaceBaselineRevision !== current.integrationRevision
+      ) {
+        throw new Error(
+          `Task ${taskId} cannot complete integration from stale baseline (${task.workspaceBaselineRevision}) against current integration revision (${current.integrationRevision}).`,
+        );
+      }
+      const isStaleBaselineRebase =
+        status === "planned" && (task.status === "submitted" || task.status === "approved");
+      if (isStaleBaselineRebase) {
+        if (event.actor.role !== "runner" || event.actor.id !== "build-runtime") {
+          throw new Error("Only build-runtime may reset a stale-baseline candidate to planned for rebase.");
+        }
+        if (
+          task.workspaceBaselineRevision === undefined ||
+          current.integrationRevision === undefined ||
+          task.workspaceBaselineRevision === current.integrationRevision
+        ) {
+          throw new Error(
+            `Task ${taskId} cannot be reset from ${task.status} to planned without a stale integration baseline.`,
+          );
+        }
+      }
       if (
         current.planningPolicyVersion === 1 &&
         (status === "assigned" || status === "running")
@@ -5639,7 +5803,8 @@ export function reduceSchedulerEvent(
         requiredAssignedWorkerId(transitionPatch.assignedWorkerId, "Task assignment");
       }
       const startsRetry =
-        status === "planned" && (task.status === "rejected" || task.status === "failed");
+        status === "planned" &&
+        (task.status === "rejected" || task.status === "failed" || isStaleBaselineRebase);
       const submittedEvidenceLinks =
         status === "submitted" && task.acceptanceCriteria
           ? boundCriterionEvidenceLinks(task, transitionPatch)
@@ -6029,6 +6194,43 @@ export function reduceSchedulerEvent(
         answer: requiredString(event.payload, "answer"),
         version: answeredChallenge ? guidance.version + 1 : guidance.version,
       };
+      if (event.payload.staleEvidenceExemptions !== undefined) {
+        const rawList = event.payload.staleEvidenceExemptions;
+        if (!Array.isArray(rawList) || rawList.length === 0) {
+          throw new Error("staleEvidenceExemptions must be a non-empty array when provided.");
+        }
+        const taskForExemption = next.tasks[guidance.taskId];
+        if (!taskForExemption) {
+          throw new Error(`Guidance ${requestId} references unknown task ${guidance.taskId}.`);
+        }
+        const parsedExemptions: StaleEvidenceExemption[] = rawList.map((entry) => {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            throw new Error("Each staleEvidenceExemption must be an object.");
+          }
+          const rec = entry as Record<string, unknown>;
+          const criterionId = typeof rec.criterionId === "string" ? rec.criterionId.trim() : "";
+          const evidenceId = typeof rec.evidenceId === "string" ? rec.evidenceId.trim() : "";
+          const rationale = typeof rec.rationale === "string" ? rec.rationale.trim() : "";
+          if (!criterionId || !evidenceId || !rationale) {
+            throw new Error("Each staleEvidenceExemption requires non-empty criterionId, evidenceId, and rationale.");
+          }
+          return {
+            taskId: guidance.taskId,
+            attempt: taskForExemption.attempt,
+            criterionId,
+            evidenceId,
+            rationale,
+            guidanceRequestId: requestId,
+            authorizedBy: event.actor.id,
+            authorizedAt: event.occurredAt,
+          };
+        });
+        const existingMap = next.staleEvidenceExemptions ?? {};
+        next.staleEvidenceExemptions = {
+          ...existingMap,
+          [guidance.taskId]: [...(existingMap[guidance.taskId] ?? []), ...parsedExemptions],
+        };
+      }
       if (guidance.blocking) {
         const task = next.tasks[guidance.taskId];
         next.tasks[guidance.taskId] = applyTaskTransition(task, "running", {
@@ -8540,12 +8742,33 @@ function deliveryReviewRecorded(current: SchedulerProjection, state: DeliverySta
   }
   if (review.reviewEvidencePolicyVersion === 1 && event.payload.survivorDispositions !== undefined) {
     if (!Array.isArray(event.payload.survivorDispositions)) throw new Error("Survivor dispositions must be an array.");
+    const eligibleSurvivorIds = effectiveFindings
+      .filter((item) => isMutationSurvivorFindingId(item.id))
+      .map((item) => item.id);
+    const eligibleSummary = eligibleSurvivorIds.length > 0
+      ? `Valid reserved survivor IDs in this review: ${eligibleSurvivorIds.join(", ")}.`
+      : "This review has no active reserved mutation-survivor findings (omit survivorDispositions or pass []).";
     const seen = new Set<string>();
     review.survivorDispositions = event.payload.survivorDispositions.map((value) => {
       if (!isRecord(value)) throw new Error("Invalid survivor disposition.");
       const findingId = requiredString(value, "findingId");
+      if (!isMutationSurvivorFindingId(findingId)) {
+        throw new Error(
+          `Invalid survivor disposition for "${findingId}": survivorDispositions accepts only reserved mutation-survivor IDs (mutation-survivor:* or carried:...mutation-survivor:*), not reviewer finding IDs. Judge non-reserved prior findings via priorFindingChecks instead. ${eligibleSummary}`,
+        );
+      }
+      if (seen.has(findingId)) {
+        throw new Error(`Duplicate survivor disposition for "${findingId}".`);
+      }
+      if (value.disposition !== "not_a_real_gap") {
+        throw new Error(`Invalid survivor disposition for "${findingId}": disposition must be "not_a_real_gap".`);
+      }
       const finding = effectiveFindings.find((item) => item.id === findingId);
-      if (!finding || !isMutationSurvivorFindingId(findingId) || seen.has(findingId) || value.disposition !== "not_a_real_gap") throw new Error("Invalid or duplicate survivor disposition.");
+      if (!finding) {
+        throw new Error(
+          `Invalid survivor disposition for "${findingId}": no active reserved survivor with that ID exists in this review's effective findings (resolved prior findings are not carried forward, and outstanding prior findings carry forward with a "carried:" prefix). ${eligibleSummary}`,
+        );
+      }
       seen.add(findingId);
       return { findingId, disposition: "not_a_real_gap" as const, rationale: requiredString(value, "rationale") };
     });
@@ -11140,13 +11363,24 @@ function applyPlanReconciliation(
           `Task ${update.taskId} contract dependencies change only through a new ready plan revision.${CONTRACT_CHANGE_GUIDANCE}`,
         );
       }
-      if (
-        update.requiredCapabilities !== undefined ||
-        update.acceptanceCriteria !== undefined
-      ) {
+      if (update.requiredCapabilities !== undefined) {
         throw new Error(
           `Task ${update.taskId} contract fields change only through a new ready plan revision.${CONTRACT_CHANGE_GUIDANCE}`,
         );
+      }
+      if (update.acceptanceCriteria !== undefined) {
+        const normalizeCriteria = (values: readonly { id: string; text: string }[]) =>
+          values.map(({ id, text }) => `${id}\0${text}`).sort();
+        const nextCriteria = normalizeCriteria(update.acceptanceCriteria);
+        const contractCriteria = normalizeCriteria(contract.acceptance.criteria);
+        const matchesContract =
+          nextCriteria.length === contractCriteria.length &&
+          nextCriteria.every((entry, index) => entry === contractCriteria[index]);
+        if (!matchesContract) {
+          throw new Error(
+            `Task ${update.taskId} contract fields change only through a new ready plan revision.${CONTRACT_CHANGE_GUIDANCE}`,
+          );
+        }
       }
     }
     if (isFinalVerificationTask(task)) {
@@ -12947,6 +13181,12 @@ function cloneBuildTask(task: BuildTask): BuildTask {
     ...(task.validationScope ? { validationScope: cloneValidationScope(task.validationScope) } : {}),
     ...(task.validationBudget ? { validationBudget: cloneValidationBudgetSubmission(task.validationBudget) } : {}),
     dependencies: [...task.dependencies],
+    ...(task.implementationDependencies
+      ? { implementationDependencies: [...task.implementationDependencies] }
+      : {}),
+    ...(task.integrationDependencies
+      ? { integrationDependencies: [...task.integrationDependencies] }
+      : {}),
     requiredCapabilities: [...task.requiredCapabilities],
     ...(task.acceptanceCriteria
       ? { acceptanceCriteria: task.acceptanceCriteria.map((criterion) => ({ ...criterion })) }

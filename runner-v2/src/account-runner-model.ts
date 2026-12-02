@@ -15,6 +15,12 @@ export interface AccountRunnerModelOptions {
   runnerToken: string;
   modelId: string;
   providerApiKey?: string;
+  /** Optional dynamic lookup so long-lived runtimes pick up a restarted Account Runner's port/token. */
+  resolveConnection?: () => {
+    baseUrl: string;
+    runnerToken: string;
+    providerApiKey?: string;
+  } | undefined;
   reasoningEffort?: string;
   inputCapabilities?: {
     image: boolean;
@@ -86,12 +92,16 @@ export class AccountRunnerModel implements AgentModel {
     const originalNameFor = new Map(
       [...wireNames].map(([original, wire]) => [wire, original])
     );
+    const liveConnection = this.options.resolveConnection?.();
+    const baseUrl = liveConnection?.baseUrl || this.options.baseUrl;
+    const runnerToken = liveConnection?.runnerToken || this.options.runnerToken;
+    const providerApiKey = liveConnection ? liveConnection.providerApiKey : this.options.providerApiKey;
     const body = JSON.stringify({
-      ...(this.options.providerApiKey
-        ? { apiKey: this.options.providerApiKey }
+      ...(providerApiKey
+        ? { apiKey: providerApiKey }
         : {}),
       model: this.options.modelId,
-      messages: request.messages.map(toRunnerMessage),
+      messages: request.messages.map((message) => toRunnerMessage(message, wireNames)),
       functionTools: request.tools.map((tool) =>
         toRunnerTool(tool, wireNames.get(tool.name)!)
       ),
@@ -107,20 +117,32 @@ export class AccountRunnerModel implements AgentModel {
       runtimeMode: "build",
       stream: true,
     });
-    const response = await this.fetchImpl(
-      `${this.options.baseUrl.replace(/\/$/, "")}/providers/${encodeURIComponent(
-        this.options.runnerPath
-      )}/chat`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-runner-token": this.options.runnerToken,
-        },
-        body,
-        signal: request.signal,
+    let response: Response;
+    try {
+      response = await this.fetchImpl(
+        `${baseUrl.replace(/\/$/, "")}/providers/${encodeURIComponent(
+          this.options.runnerPath
+        )}/chat`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-runner-token": runnerToken,
+          },
+          body,
+          signal: request.signal,
+        }
+      );
+    } catch (error) {
+      if (request.signal?.aborted || error instanceof ProviderTransportError || (error instanceof Error && error.name === "AbortError")) {
+        throw error;
       }
-    );
+      throw new ProviderTransportError(
+        error instanceof Error ? error.message : "Account runner request failed.",
+        undefined,
+        "network_error"
+      );
+    }
     if (!response.ok) {
       const data = await response.json().catch(() => ({})) as {
         error?: string;
@@ -421,7 +443,10 @@ function imageFilename(
   return base.toLowerCase().endsWith(extension) ? base : `${base}${extension}`;
 }
 
-function toRunnerMessage(message: AgentMessage): {
+function toRunnerMessage(
+  message: AgentMessage,
+  wireNames?: ReadonlyMap<string, string>
+): {
   role: "system" | "user" | "assistant";
   content: string;
 } {
@@ -445,7 +470,7 @@ function toRunnerMessage(message: AgentMessage): {
           ? block.text
           : `TOOL_CALL ${JSON.stringify({
               id: block.callId,
-              name: block.name,
+              name: wireNames?.get(block.name) ?? block.name,
               arguments: block.arguments,
             })}`
       )

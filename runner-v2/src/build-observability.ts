@@ -1,5 +1,9 @@
 import { explicitStartBlocked, finalVerificationReviewAccepted } from "./scheduler-store.js";
 import { handoffNotVerifiedItems, type HandoffSnapshotNotVerifiedItem } from "./handoff-snapshot.js";
+import { analyzePlanParallelism, type PlanParallelismReport } from "./planning-contracts.js";
+import { dependencyBlockReason, integrationDependencyBlockReason, readyTaskIds } from "./task-graph.js";
+import { isFinalVerificationTask } from "./task-contracts.js";
+import { activeLiveEvidenceCommands, type ActiveEvidenceState } from "./live-evidence-output.js";
 import { readFile, realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 
@@ -195,6 +199,10 @@ export interface BuildToolObservation {
   occurredAt: string;
   isError?: boolean;
   errorCode?: string;
+  errorMessage?: string;
+  errorDetail?: string;
+  targetPath?: string;
+  durationMs?: number;
 }
 
 export interface BuildCapabilitiesObservation {
@@ -411,10 +419,549 @@ export interface BuildObservabilitySnapshot {
    * coverage) and on snapshots reduced before T7b.
    */
   planning?: PlanningObservability;
+  /** P2-1: Read-only build performance inspector rollup (wall-clock, evidence reuse/timeouts, model/tool usage, DAG width, live commands). */
+  performance?: BuildPerformanceObservability;
   /** Terminal-reader provenance so absent legacy stores are never shown as live empty state. */
   historical?: {
     terminalState: "completed" | "failed" | "stopped";
     provenance: HistoricalReadProvenanceBySurface;
+  };
+}
+
+export interface BuildPerformanceSlowCommand {
+  readonly id: string;
+  readonly taskId: string;
+  readonly label: string;
+  readonly command: string;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+  readonly reused: boolean;
+}
+
+export interface BuildPerformanceTaskBreakdown {
+  readonly taskId: string;
+  readonly status: string;
+  readonly attempts: number;
+  readonly modelCalls: number;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly estimatedCostUsd: number;
+  readonly toolCalls: number;
+  readonly toolErrors: number;
+  readonly toolUnionDurationMs: number;
+  readonly evidenceCommands: number;
+  readonly reusedCommands: number;
+  readonly evidenceDurationMs: number;
+  readonly timedOutCommands: number;
+  readonly reviewCount: number;
+  readonly rejectionCount: number;
+  readonly rejectionReasons: readonly string[];
+  readonly boundaryRuns: number;
+  readonly boundaryDurationMs: number;
+  readonly stallCount: number;
+  readonly pauseMs: number;
+}
+
+export interface BuildPerformanceProviderCapacityAlert {
+  readonly providerId: string;
+  readonly status: "cooldown";
+  readonly consecutiveFailures: number;
+  readonly failureKind?: string;
+  readonly failureMessage?: string;
+  readonly cooldownUntil?: number;
+  readonly recoveryHint: string;
+}
+
+export interface BuildPerformanceCapacityObservability {
+  readonly configuredMaxConcurrency?: number;
+  readonly configuredWorkerRuntimes?: number;
+  readonly activeWorkersCount: number;
+  readonly readyTasksCount: number;
+  readonly healthyProvidersCount: number;
+  readonly cooledDownProviders: readonly BuildPerformanceProviderCapacityAlert[];
+  readonly blockedTasksCount: number;
+  readonly blockedTasks: ReadonlyArray<{ readonly taskId: string; readonly reason: string }>;
+}
+
+export interface BuildPerformanceStallSummary {
+  readonly readOnlyStallCount: number;
+  readonly preEditBudgetSuspensionCount: number;
+  readonly postTestHangCount: number;
+  readonly providerCooldownEventCount: number;
+}
+
+export interface BuildPerformanceObservability {
+  readonly wallClock: {
+    readonly startedAt?: string;
+    readonly latestEventAt?: string;
+    readonly totalWallMs: number;
+    readonly pausedMs: number;
+    readonly activeMs: number;
+  };
+  readonly evidence: {
+    readonly totalCommands: number;
+    readonly reusedCommands: number;
+    readonly reuseRate: number;
+    readonly timedOutCommands: number;
+    readonly totalCommandDurationMs: number;
+    readonly timedOutDurationMs: number;
+    readonly slowestCommands: readonly BuildPerformanceSlowCommand[];
+  };
+  readonly model: {
+    readonly modelCalls: number;
+    readonly estimatedCostUsd: number;
+    readonly inputTokens: number;
+    readonly cachedInputTokens: number;
+    readonly outputTokens: number;
+    readonly cacheHitRate: number;
+    readonly modelActiveMs: number;
+  };
+  readonly tools: {
+    readonly totalCalls: number;
+    readonly errorCalls: number;
+    readonly totalUnionDurationMs: number;
+    readonly topTools: ReadonlyArray<{ readonly toolName: string; readonly count: number; readonly errorCount: number }>;
+  };
+  readonly perTask: readonly BuildPerformanceTaskBreakdown[];
+  readonly capacity: BuildPerformanceCapacityObservability;
+  readonly stalls: BuildPerformanceStallSummary;
+  readonly parallelism?: PlanParallelismReport & {
+    readonly configuredMaxConcurrency?: number;
+    readonly configuredWorkerRuntimes?: number;
+  };
+  readonly liveEvidence: readonly ActiveEvidenceState[];
+}
+
+const READ_ONLY_OBSERVE_EVENT_PAUSE = new Set(["build.paused", "run.paused", "architect.handoff_required"]);
+const READ_ONLY_OBSERVE_EVENT_RESUME = new Set(["build.resumed", "run.resumed", "architect.handoff_completed"]);
+
+function intervalUnionDurationMs(intervals: Array<readonly [number, number]>): number {
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let curStart = intervals[0]![0];
+  let curEnd = intervals[0]![1];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [s, e] = intervals[i]!;
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+function overlapDurationMs(
+  windowStart: number,
+  windowEnd: number,
+  intervals: ReadonlyArray<readonly [number, number]>,
+): number {
+  let total = 0;
+  for (const [s, e] of intervals) {
+    const start = Math.max(windowStart, s);
+    const end = Math.min(windowEnd, e);
+    if (end > start) total += end - start;
+  }
+  return total;
+}
+
+function providerRecoveryHint(provider: ProviderHealthProjection): string {
+  const kind = (provider.failureKind ?? "").toLowerCase();
+  const msg = (provider.failureMessage ?? "").toLowerCase();
+  const combined = `${kind} ${msg}`;
+  if (/credit|billing|quota|insufficient|balance|limit_reached|allowance/.test(combined)) {
+    return "Provider reported quota or credit exhaustion. Wait for allowance reset, switch worker/architect runtime in Settings, or top up billing manually; AIBoard never changes accounts or spending automatically.";
+  }
+  if (/rate_limit|429|too many requests|overload|capacity|529|503/.test(combined)) {
+    return "Provider is rate-limited or overloaded. Lower max concurrency, wait for cooldown expiry, or add a secondary healthy runtime.";
+  }
+  if (/auth|401|403|unauthorized|forbidden|token|expired|sign.?in/.test(combined)) {
+    return "Provider authentication failed. Re-authenticate or verify the provider key in Settings > Providers.";
+  }
+  if (/timeout|etimedout|econnreset|network|fetch failed/.test(combined)) {
+    return "Transient network or upstream timeout. Cooldown will clear automatically; check local connectivity if failures repeat.";
+  }
+  return "Provider entered cooldown after consecutive failures. Inspect provider health details or assign a healthy backup runtime.";
+}
+
+function taskIdFromActorId(actorId: string): string | undefined {
+  // Standard worker IDs look like "worker:<taskId>:attempt-<n>" or "worker-<taskId>-<n>"
+  const colon = /^worker:([^:]+):/i.exec(actorId);
+  if (colon?.[1]) return colon[1];
+  return undefined;
+}
+
+/**
+ * P2-1 / Gap 4: Pure, bounded read-only performance inspector rollup derived strictly from
+ * durable run telemetry plus process-local transient live-evidence activity.
+ */
+export function projectBuildPerformanceObservability(input: {
+  readonly runId: string;
+  readonly events: readonly SchedulerEvent[];
+  readonly evidence: readonly EvidenceRecord[];
+  readonly budget: BudgetProjection;
+  readonly tools: readonly BuildToolObservation[];
+  readonly projection: SchedulerProjection;
+  readonly agents?: readonly BuildAgentObservation[];
+  readonly maxConcurrency?: number;
+  readonly workerRuntimeCount?: number;
+  readonly includeLiveEvidence?: boolean;
+}): BuildPerformanceObservability {
+  let startedMs: number | undefined;
+  let latestMs: number | undefined;
+  let startedAt: string | undefined;
+  let latestEventAt: string | undefined;
+  let pausedSinceMs: number | undefined;
+  const pauseIntervals: Array<readonly [number, number]> = [];
+  let providerCooldownEventCount = 0;
+
+  const taskWindowMs = new Map<string, { first: number; last: number }>();
+  const taskStalls = new Map<string, number>();
+  const sessionToTaskId = new Map<string, string>();
+  let readOnlyStallCount = 0;
+  let preEditBudgetSuspensionCount = 0;
+
+  const recordTaskTimestamp = (taskId: string, ts: number) => {
+    const win = taskWindowMs.get(taskId);
+    if (!win) {
+      taskWindowMs.set(taskId, { first: ts, last: ts });
+    } else {
+      if (ts < win.first) win.first = ts;
+      if (ts > win.last) win.last = ts;
+    }
+  };
+
+  for (const event of input.events) {
+    const ts = Date.parse(event.occurredAt);
+    if (Number.isFinite(ts)) {
+      if (startedMs === undefined || ts < startedMs) {
+        startedMs = ts;
+        startedAt = event.occurredAt;
+      }
+      if (latestMs === undefined || ts >= latestMs) {
+        latestMs = ts;
+        latestEventAt = event.occurredAt;
+      }
+      if (READ_ONLY_OBSERVE_EVENT_PAUSE.has(event.type)) {
+        if (pausedSinceMs === undefined) pausedSinceMs = ts;
+      } else if (READ_ONLY_OBSERVE_EVENT_RESUME.has(event.type)) {
+        if (pausedSinceMs !== undefined && ts >= pausedSinceMs) {
+          pauseIntervals.push([pausedSinceMs, ts]);
+        }
+        pausedSinceMs = undefined;
+      }
+    }
+    const payload = event.payload as Record<string, unknown> | undefined;
+    const payloadTaskId = typeof payload?.taskId === "string" ? payload.taskId : undefined;
+    const payloadSessionId = typeof payload?.sessionId === "string" ? payload.sessionId : undefined;
+    if (payloadTaskId && payloadSessionId) {
+      sessionToTaskId.set(payloadSessionId, payloadTaskId);
+    }
+    if (payloadTaskId && Number.isFinite(ts)) {
+      recordTaskTimestamp(payloadTaskId, ts);
+    }
+    if (event.type === "provider.health_changed" && payload?.status === "cooldown") {
+      providerCooldownEventCount += 1;
+    }
+  }
+  const totalWallMs = startedMs !== undefined && latestMs !== undefined && latestMs >= startedMs ? latestMs - startedMs : 0;
+  if (pausedSinceMs !== undefined && latestMs !== undefined && latestMs >= pausedSinceMs) {
+    pauseIntervals.push([pausedSinceMs, latestMs]);
+  }
+  const pausedMs = intervalUnionDurationMs(pauseIntervals);
+  const activeMs = Math.max(0, totalWallMs - pausedMs);
+
+  // Map sessions & count agent stalls
+  for (const agent of input.agents ?? []) {
+    const mapped = sessionToTaskId.get(agent.sessionId) ?? taskIdFromActorId(agent.actor.id);
+    if (mapped) sessionToTaskId.set(agent.sessionId, mapped);
+    const reason = (agent.suspensionReason ?? "").toLowerCase();
+    if (reason.includes("read_only_stall")) {
+      readOnlyStallCount += 1;
+      if (mapped) taskStalls.set(mapped, (taskStalls.get(mapped) ?? 0) + 1);
+    } else if (reason.includes("pre_edit_budget") || reason.includes("pre-edit")) {
+      preEditBudgetSuspensionCount += 1;
+      if (mapped) taskStalls.set(mapped, (taskStalls.get(mapped) ?? 0) + 1);
+    }
+  }
+
+  // Per-task model usage from budget reservations (strictly durable attribution)
+  const taskModel = new Map<string, { calls: number; input: number; cached: number; output: number; costMicros: number }>();
+  for (const res of Object.values(input.budget.reservations ?? {})) {
+    if (res.kind !== "model") continue;
+    const taskId = res.attribution?.taskId;
+    if (res.attribution?.sessionId && taskId) {
+      sessionToTaskId.set(res.attribution.sessionId, taskId);
+    }
+    if (!taskId) continue;
+    const amt = res.actual ?? res.estimate;
+    const cur = taskModel.get(taskId) ?? { calls: 0, input: 0, cached: 0, output: 0, costMicros: 0 };
+    cur.calls += 1;
+    cur.input += amt.inputTokens ?? 0;
+    cur.cached += amt.cachedInputTokens ?? 0;
+    cur.output += amt.outputTokens ?? 0;
+    cur.costMicros += amt.estimatedCostMicros ?? 0;
+    taskModel.set(taskId, cur);
+  }
+
+  // Evidence metrics (global + per-task + boundary/hang detection)
+  let totalCommands = 0;
+  let reusedCommands = 0;
+  let timedOutCommands = 0;
+  let totalCommandDurationMs = 0;
+  let timedOutDurationMs = 0;
+  let postTestHangCount = 0;
+  const cmdDurations: BuildPerformanceSlowCommand[] = [];
+  const taskEvidence = new Map<string, { commands: number; reused: number; durationMs: number; timedOut: number; boundaryRuns: number; boundaryDurationMs: number }>();
+
+  for (const record of input.evidence) {
+    if (record.fact.kind !== "command") continue;
+    totalCommands += 1;
+    const reused = Boolean(record.fact.reused_from);
+    if (reused) reusedCommands += 1;
+    const s = Date.parse(record.fact.startedAt);
+    const f = Date.parse(record.fact.finishedAt);
+    const durationMs = Number.isFinite(s) && Number.isFinite(f) && f >= s ? f - s : 0;
+    if (!reused) totalCommandDurationMs += durationMs;
+    if (record.fact.timedOut) {
+      timedOutCommands += 1;
+      timedOutDurationMs += durationMs;
+    }
+    const labelLower = record.fact.label.toLowerCase();
+    if (record.fact.timedOut && (labelLower.includes("hang") || record.fact.errorCode === "post_test_hang")) {
+      postTestHangCount += 1;
+    }
+    const te = taskEvidence.get(record.taskId) ?? { commands: 0, reused: 0, durationMs: 0, timedOut: 0, boundaryRuns: 0, boundaryDurationMs: 0 };
+    te.commands += 1;
+    if (reused) te.reused += 1;
+    else te.durationMs += durationMs;
+    if (record.fact.timedOut) te.timedOut += 1;
+    const taskObj = input.projection.tasks[record.taskId];
+    if (record.actor.role === "verifier" || (taskObj && isFinalVerificationTask(taskObj))) {
+      te.boundaryRuns += 1;
+      if (!reused) te.boundaryDurationMs += durationMs;
+    }
+    taskEvidence.set(record.taskId, te);
+    if (Number.isFinite(s)) recordTaskTimestamp(record.taskId, s);
+    if (Number.isFinite(f)) recordTaskTimestamp(record.taskId, f);
+    cmdDurations.push({
+      id: record.id,
+      taskId: record.taskId,
+      label: record.fact.label,
+      command: record.fact.command,
+      durationMs,
+      timedOut: Boolean(record.fact.timedOut),
+      reused,
+    });
+  }
+  cmdDurations.sort((a, b) => b.durationMs - a.durationMs);
+
+  const usage = input.budget.lifetime;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const totalInput = usage.inputTokens + cachedInputTokens;
+  const cacheHitRate = totalInput > 0 ? Number((cachedInputTokens / totalInput).toFixed(4)) : 0;
+
+  // Tool metrics + interval-union duration (global + per-task)
+  let totalToolCalls = 0;
+  let errorToolCalls = 0;
+  const toolCounts = new Map<string, { count: number; errorCount: number }>();
+  const globalToolIntervals: Array<readonly [number, number]> = [];
+  const taskToolStats = new Map<string, { calls: number; errors: number; intervals: Array<readonly [number, number]> }>();
+
+  for (const tool of input.tools) {
+    totalToolCalls += 1;
+    if (tool.isError) errorToolCalls += 1;
+    const entry = toolCounts.get(tool.toolName) ?? { count: 0, errorCount: 0 };
+    entry.count += 1;
+    if (tool.isError) entry.errorCount += 1;
+    toolCounts.set(tool.toolName, entry);
+
+    const endMs = Date.parse(tool.occurredAt);
+    const dur = typeof tool.durationMs === "number" && Number.isFinite(tool.durationMs) && tool.durationMs > 0 ? tool.durationMs : 0;
+    const interval: readonly [number, number] | undefined = Number.isFinite(endMs) && dur > 0 ? [endMs - dur, endMs] : undefined;
+    if (interval) globalToolIntervals.push(interval);
+
+    const taskId = sessionToTaskId.get(tool.sessionId);
+    if (taskId) {
+      const tsEntry = taskToolStats.get(taskId) ?? { calls: 0, errors: 0, intervals: [] };
+      tsEntry.calls += 1;
+      if (tool.isError) tsEntry.errors += 1;
+      if (interval) tsEntry.intervals.push(interval);
+      taskToolStats.set(taskId, tsEntry);
+    }
+  }
+  const topTools = [...toolCounts.entries()]
+    .map(([toolName, stats]) => ({ toolName, ...stats }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+  const totalToolUnionDurationMs = intervalUnionDurationMs(globalToolIntervals);
+
+  // Per-task rollup
+  const allTaskIds = new Set<string>([
+    ...Object.keys(input.projection.tasks),
+    ...taskModel.keys(),
+    ...taskEvidence.keys(),
+    ...taskToolStats.keys(),
+  ]);
+  const perTask: BuildPerformanceTaskBreakdown[] = [];
+  for (const taskId of allTaskIds) {
+    const task = input.projection.tasks[taskId];
+    const m = taskModel.get(taskId);
+    const e = taskEvidence.get(taskId);
+    const t = taskToolStats.get(taskId);
+    const reviews = [
+      ...(input.projection.reviewHistory?.[taskId] ?? []),
+      ...(input.projection.reviews?.[taskId] ? [input.projection.reviews[taskId]!] : []),
+    ];
+    // Deduplicate current review if already pushed into reviewHistory
+    const seenReviews = new Set<string>();
+    const uniqueReviews = reviews.filter((rev) => {
+      const key = `${rev.attempt ?? "?"}:${rev.status}:${rev.summary ?? ""}`;
+      if (seenReviews.has(key)) return false;
+      seenReviews.add(key);
+      return true;
+    });
+    const rejections = uniqueReviews.filter((rev) => rev.status === "rejected");
+    const rejectionReasons = [...new Set(
+      rejections
+        .map((rev) => rev.summary?.trim())
+        .filter((s): s is string => Boolean(s))
+        .map((s) => (s.length > 180 ? `${s.slice(0, 177)}...` : s)),
+    )].slice(-5);
+    const win = taskWindowMs.get(taskId);
+    const taskPauseMs = win ? overlapDurationMs(win.first, win.last, pauseIntervals) : 0;
+
+    perTask.push({
+      taskId,
+      status: task?.status ?? "unknown",
+      attempts: task?.attempt ?? 0,
+      modelCalls: m?.calls ?? 0,
+      inputTokens: m?.input ?? 0,
+      cachedInputTokens: m?.cached ?? 0,
+      outputTokens: m?.output ?? 0,
+      estimatedCostUsd: Number(((m?.costMicros ?? 0) / 1_000_000).toFixed(6)),
+      toolCalls: t?.calls ?? 0,
+      toolErrors: t?.errors ?? 0,
+      toolUnionDurationMs: t ? intervalUnionDurationMs(t.intervals) : 0,
+      evidenceCommands: e?.commands ?? 0,
+      reusedCommands: e?.reused ?? 0,
+      evidenceDurationMs: e?.durationMs ?? 0,
+      timedOutCommands: e?.timedOut ?? 0,
+      reviewCount: uniqueReviews.length,
+      rejectionCount: rejections.length,
+      rejectionReasons,
+      boundaryRuns: e?.boundaryRuns ?? 0,
+      boundaryDurationMs: e?.boundaryDurationMs ?? 0,
+      stallCount: taskStalls.get(taskId) ?? 0,
+      pauseMs: taskPauseMs,
+    });
+  }
+  perTask.sort((a, b) => {
+    const scoreA = a.evidenceDurationMs + a.toolUnionDurationMs + a.estimatedCostUsd * 1_000_000;
+    const scoreB = b.evidenceDurationMs + b.toolUnionDurationMs + b.estimatedCostUsd * 1_000_000;
+    return scoreB - scoreA || a.taskId.localeCompare(b.taskId);
+  });
+
+  // Capacity, provider cooldowns & blocked task causes
+  const taskValues = Object.values(input.projection.tasks);
+  const activeWorkersCount = taskValues.filter((task) => task.status === "running" || task.status === "assigned").length;
+  const readyTasksCount = readyTaskIds(taskValues).length;
+  const providers: ProviderHealthProjection[] = Object.values(input.projection.runtime?.providerHealth ?? {});
+  const healthyProvidersCount = providers.filter((p) => p.status === "healthy").length;
+  const cooledDownProviders: BuildPerformanceProviderCapacityAlert[] = providers
+    .filter((p) => p.status === "cooldown")
+    .map((p) => ({
+      providerId: p.providerId,
+      status: "cooldown" as const,
+      consecutiveFailures: p.consecutiveFailures,
+      ...(p.failureKind ? { failureKind: p.failureKind } : {}),
+      ...(p.failureMessage ? { failureMessage: p.failureMessage } : {}),
+      ...(p.cooldownUntil !== undefined ? { cooldownUntil: p.cooldownUntil } : {}),
+      recoveryHint: providerRecoveryHint(p),
+    }));
+
+  const blockedTasks: Array<{ readonly taskId: string; readonly reason: string }> = [];
+  for (const task of taskValues) {
+    if (task.status === "planned") {
+      const depBlock = dependencyBlockReason(taskValues, task.id);
+      if (depBlock) blockedTasks.push({ taskId: task.id, reason: depBlock });
+    } else if (task.status === "approved") {
+      const intBlock = integrationDependencyBlockReason(taskValues, task.id);
+      if (intBlock) blockedTasks.push({ taskId: task.id, reason: intBlock });
+    } else if (task.status === "waiting_guidance") {
+      blockedTasks.push({ taskId: task.id, reason: "Waiting for Architect or owner guidance." });
+    }
+  }
+
+  const plan = input.projection.planning?.plan;
+  const currentRevision = plan ? plan.revisionsById[plan.currentRevisionId] : undefined;
+  const parallelism = currentRevision
+    ? {
+        ...analyzePlanParallelism(currentRevision.tasks),
+        ...(input.maxConcurrency !== undefined ? { configuredMaxConcurrency: input.maxConcurrency } : {}),
+        ...(input.workerRuntimeCount !== undefined ? { configuredWorkerRuntimes: input.workerRuntimeCount } : {}),
+      }
+    : undefined;
+
+  const liveEvidence = input.includeLiveEvidence === false ? [] : activeLiveEvidenceCommands(input.runId);
+  const liveHangCount = liveEvidence.filter((item) => item.hangDetected).length;
+
+  return {
+    wallClock: {
+      ...(startedAt ? { startedAt } : {}),
+      ...(latestEventAt ? { latestEventAt } : {}),
+      totalWallMs,
+      pausedMs,
+      activeMs,
+    },
+    evidence: {
+      totalCommands,
+      reusedCommands,
+      reuseRate: totalCommands > 0 ? Number((reusedCommands / totalCommands).toFixed(4)) : 0,
+      timedOutCommands,
+      totalCommandDurationMs,
+      timedOutDurationMs,
+      slowestCommands: cmdDurations.slice(0, 5),
+    },
+    model: {
+      modelCalls: usage.modelCalls,
+      estimatedCostUsd: Number((usage.estimatedCostMicros / 1_000_000).toFixed(6)),
+      inputTokens: usage.inputTokens,
+      cachedInputTokens,
+      outputTokens: usage.outputTokens,
+      cacheHitRate,
+      modelActiveMs: usage.activeMs,
+    },
+    tools: {
+      totalCalls: totalToolCalls,
+      errorCalls: errorToolCalls,
+      totalUnionDurationMs: totalToolUnionDurationMs,
+      topTools,
+    },
+    perTask,
+    capacity: {
+      ...(input.maxConcurrency !== undefined ? { configuredMaxConcurrency: input.maxConcurrency } : {}),
+      ...(input.workerRuntimeCount !== undefined ? { configuredWorkerRuntimes: input.workerRuntimeCount } : {}),
+      activeWorkersCount,
+      readyTasksCount,
+      healthyProvidersCount,
+      cooledDownProviders,
+      blockedTasksCount: blockedTasks.length,
+      blockedTasks: blockedTasks.slice(0, 12),
+    },
+    stalls: {
+      readOnlyStallCount,
+      preEditBudgetSuspensionCount,
+      postTestHangCount: postTestHangCount + liveHangCount,
+      providerCooldownEventCount,
+    },
+    ...(parallelism ? { parallelism } : {}),
+    liveEvidence,
   };
 }
 

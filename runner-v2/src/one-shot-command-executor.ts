@@ -1,5 +1,16 @@
-import { assertCurrentConsumedExecutionGrantClaims } from "./execution-grants.js";
-import { commandReuseKey, findReusableCommand, type CommandExecutionSnapshot } from "./command-evidence-reuse.js";
+import {
+  assertCurrentConsumedExecutionGrantClaims,
+  MAX_EXECUTION_GRANT_TTL_MS,
+} from "./execution-grants.js";
+import {
+  captureInstalledWorkspaceStateDigest,
+  commandReuseKey,
+  crossWorktreeCommandReuseKey,
+  findReusableCommand,
+  verifyDeterministicCrossWorktreeCommand,
+  type CommandExecutionSnapshot,
+  type DeterministicCommandContract,
+} from "./command-evidence-reuse.js";
 import type { EvidenceRecord, EvidenceStore } from "./evidence-store.js";
 import type { WorkingTreeIdentity } from "./command-evidence-identity.js";
 import { fingerprintChildEnvironment, unknownChildEnvironment, type ChildEnvironmentIdentity } from "./command-evidence-identity.js";
@@ -10,6 +21,7 @@ import {
   type ExecutionLifecycleRequirements,
 } from "./execution-lifecycle-policy.js";
 import { createHash } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import type { PermissionProfile } from "./contracts.js";
 import { isWindowsAppsPathEntry, type ChildEnvironmentFactory } from "./child-environment.js";
 import { packagedRootProgram } from "./language-server-executable.js";
@@ -29,6 +41,10 @@ import type {
   ExecutionIsolationSelection,
   ExecutionIsolationSelector,
 } from "./execution-isolation-provider.js";
+import {
+  createPostTestHangWatchdog,
+  type PostTestHangDiagnosis,
+} from "./post-test-hang-watchdog.js";
 import type {
   ExecutionGrantController,
   ProcessOutputFactory,
@@ -51,6 +67,12 @@ export interface OneShotCommandRequest {
    * the command writes (VF6 outputs): a reused result ran nothing, so its files would not be its own.
    */
   readonly freshExecution?: true;
+  /** Transient observability callback for live stdout/stderr text. Never alters durable artifacts. */
+  readonly onLiveOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
+  /** Optional fail-closed post-test hang watchdog grace windows in ms. */
+  readonly postTestHangGraceMs?: number;
+  readonly postTestIdleHangMs?: number;
+  readonly onPostTestHang?: (diagnosis: PostTestHangDiagnosis) => void;
   readonly context: Pick<ToolExecutionContext, "runId" | "sessionId" | "signal"> & {
     readonly actor: ExecutionGrantBinding["actor"];
     readonly callId: string;
@@ -117,6 +139,7 @@ export interface OneShotCommandResult {
   readonly childEnvironmentIdentity?: ChildEnvironmentIdentity;
   readonly childEnvironmentAudit?: import("./child-environment.js").ChildEnvironmentAudit;
   readonly capturedOutput?: Readonly<{ stdout: Uint8Array; stderr: Uint8Array; complete: boolean }>;
+  readonly postTestHang?: PostTestHangDiagnosis;
   readonly process: GenericProcessResult;
   readonly enforcement:
     | "write_confinement_exact_grant"
@@ -132,13 +155,52 @@ export interface OneShotCommandExecutor {
   execute(request: OneShotCommandRequest): Promise<OneShotCommandResult>;
 }
 
-export interface CommandEvidenceReuseAuthority { store: EvidenceStore; artifacts: ArtifactStore; captureTree: (cwd: string, request: OneShotCommandRequest) => Promise<WorkingTreeIdentity> }
+export interface CommandEvidenceReuseAuthority {
+  store: EvidenceStore;
+  artifacts: ArtifactStore;
+  captureTree: (cwd: string, request: OneShotCommandRequest) => Promise<WorkingTreeIdentity>;
+  /** Finding 1: Optional trusted host-declared deterministic command contracts for cross-worktree reuse. */
+  approvedCrossWorktreeContracts?: readonly DeterministicCommandContract[];
+}
 const REUSE_AUTHORITIES = new WeakMap<OneShotCommandExecutor, Map<string, CommandEvidenceReuseAuthority>>();
+const REUSE_DELEGATES = new WeakMap<OneShotCommandExecutor, OneShotCommandExecutor>();
+/** Trusted native composition: forward evidence-reuse bindings from a thin executor wrapper to its inner executor. */
+export function delegateCommandEvidenceReuse(wrapper: OneShotCommandExecutor, target: OneShotCommandExecutor): void {
+  REUSE_DELEGATES.set(wrapper, target);
+}
 /** Trusted native composition; never available to model arguments. */
 export function bindCommandEvidenceReuse(executor: OneShotCommandExecutor, runId: string, authority: CommandEvidenceReuseAuthority): void {
-  let runs = REUSE_AUTHORITIES.get(executor);
-  if (!runs) {runs = new Map(); REUSE_AUTHORITIES.set(executor, runs);}
+  let resolved = executor;
+  const seen = new Set<OneShotCommandExecutor>();
+  while (REUSE_DELEGATES.has(resolved) && !seen.has(resolved)) {
+    seen.add(resolved);
+    resolved = REUSE_DELEGATES.get(resolved)!;
+  }
+  let runs = REUSE_AUTHORITIES.get(resolved);
+  if (!runs) {runs = new Map(); REUSE_AUTHORITIES.set(resolved, runs);}
   runs.set(runId, authority);
+}
+
+const PRE_CAPTURED_TREES = new WeakMap<object, { readonly cwd: string; readonly tree: WorkingTreeIdentity }>();
+/**
+ * Trusted native composition: pass a working-tree identity already captured moments earlier for
+ * the same command call so cache-miss reuse checks do not re-run 4+ Git subprocesses. Any cache
+ * hit still captures a fresh post-lookup settledTree and verifies exact equality before reusing.
+ */
+export function bindPreCapturedWorkingTree(request: object, cwd: string, tree: WorkingTreeIdentity): void {
+  if (tree.status === "known") PRE_CAPTURED_TREES.set(request, Object.freeze({ cwd, tree }));
+}
+export function propagatePreCapturedWorkingTree(from: object, to: object): void {
+  const entry = PRE_CAPTURED_TREES.get(from);
+  if (entry) {
+    PRE_CAPTURED_TREES.delete(from);
+    PRE_CAPTURED_TREES.set(to, entry);
+  }
+}
+function consumePreCapturedWorkingTree(request: object): { readonly cwd: string; readonly tree: WorkingTreeIdentity } | undefined {
+  const entry = PRE_CAPTURED_TREES.get(request);
+  if (entry) PRE_CAPTURED_TREES.delete(request);
+  return entry;
 }
 export interface RuntimeBackedOneShotCommandExecutorOptions {
   readonly evidenceReuse?: CommandEvidenceReuseAuthority;
@@ -175,6 +237,9 @@ export function createRuntimeBackedOneShotCommandExecutor(
           externalApproved: false,
           destructiveApproved: false,
           networkApproved: false,
+          ...(Number.isFinite(request.timeoutMs) && request.timeoutMs > 120_000
+            ? { ttlMs: Math.min(Math.trunc(request.timeoutMs) + 60_000, MAX_EXECUTION_GRANT_TTL_MS) }
+            : {}),
           ...(request.context.signal ? { signal: request.context.signal } : {}),
         });
         internalGrant = true;
@@ -217,6 +282,7 @@ export function createRuntimeBackedOneShotCommandExecutor(
       let effectiveEnvironment: Readonly<Record<string, string>> = {};
       let reuseSource: EvidenceRecord | undefined;
       let reuseKey: string | undefined;
+      let crossWorktreeKey: string | undefined;
       let childEnvironmentAudit: import("./child-environment.js").ChildEnvironmentAudit | undefined;
       try {
         const prepared = options.environments.prepare({ workingDirectory: request.workingDirectory, ambient: options.ambientEnvironment, explicitOverrides: request.explicitEnvironment, runId: originalIntent.runId, ...(originalIntent.sessionId ? { sessionId: originalIntent.sessionId } : {}), invocationId });
@@ -247,44 +313,145 @@ export function createRuntimeBackedOneShotCommandExecutor(
         runtimeGrantIssued = true;
         let childEnvironmentIdentity = selection.enforcement === "write_confinement_exact_grant" ? await fingerprintChildEnvironment({ environment: effectiveEnvironment, executable: request.executable, cwd: request.workingDirectory,
           ...(selection.enforcement === "write_confinement_exact_grant" ? {provider: {providerId: selection.providerId, implementationDigest: selection.implementationDigest, ...(selection.lease.immutableImageId ? {immutableImageId: selection.lease.immutableImageId} : {})}} : {}) }) : unknownChildEnvironment();
-        process = await options.runtime.invoke({
-          ...(selection.enforcement === "unconfined_explicit_full" && evidenceReuse && request.captureOutputBytes === undefined && request.freshExecution !== true && ["run_evidence_command", "final-verification.command"].includes(request.context.toolName) ? {
-            assertReuseAuthority: () => assertCurrentConsumedExecutionGrantClaims(claims),
-            reusePreparedEnvironment: async (environment: Readonly<Record<string, string>>, executionContext: {requiredLifecycleScope: string; implementationDigest: string; configDigest: string}) => {
-              assertCurrentConsumedExecutionGrantClaims(claims);
-              const reuse = evidenceReuse!;
+        const useWatchdog =
+          typeof request.postTestHangGraceMs === "number" &&
+          Number.isFinite(request.postTestHangGraceMs) &&
+          request.postTestHangGraceMs > 0;
+        const watchdogAbort = useWatchdog ? new AbortController() : undefined;
+        const onParentAbort = () => watchdogAbort?.abort(request.context.signal?.reason);
+        if (watchdogAbort && request.context.signal) {
+          if (request.context.signal.aborted) watchdogAbort.abort(request.context.signal.reason);
+          else request.context.signal.addEventListener("abort", onParentAbort, { once: true });
+        }
+        let watchdogTriggeredBeforeParentAbort = false;
+        const watchdog = useWatchdog
+          ? createPostTestHangWatchdog({
+              graceMs: request.postTestHangGraceMs!,
+              ...(typeof request.postTestIdleHangMs === "number" && request.postTestIdleHangMs > 0
+                ? { idleGraceMs: request.postTestIdleHangMs }
+                : {}),
+              onHang: (diagnosis) => {
+                if (!request.context.signal?.aborted) watchdogTriggeredBeforeParentAbort = true;
+                try { request.onPostTestHang?.(diagnosis); } catch { /* observability never breaks termination */ }
+                watchdogAbort!.abort(new Error(`Post-test hang detected after ${diagnosis.marker}`));
+              },
+            })
+          : undefined;
+        const decoders =
+          request.onLiveOutput || watchdog
+            ? { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") }
+            : undefined;
+        const combinedOnOutput =
+          capture || request.onLiveOutput || watchdog
+            ? (stream: "stdout" | "stderr", bytes: Uint8Array) => {
+                capture?.write(stream, bytes);
+                if (decoders && bytes.byteLength > 0) {
+                  const text = decoders[stream].write(Buffer.from(bytes));
+                  if (text.length > 0) {
+                    if (request.onLiveOutput) {
+                      try { request.onLiveOutput(stream, text); } catch { /* observability never breaks execution */ }
+                    }
+                    watchdog?.observe(text, stream);
+                  }
+                }
+              }
+            : undefined;
+        const effectiveSignal = watchdogAbort ? watchdogAbort.signal : request.context.signal;
+        let postTestHang: PostTestHangDiagnosis | undefined;
+        let resolvedProcess: GenericProcessResult;
+        try {
+          let invoked = await options.runtime.invoke({
+            // Gap 3 (Blocking #1): independent verifiers (`actor.role === "verifier"`) NEVER reuse cached evidence.
+            // Cross-worktree reuse is additionally restricted strictly to worker/subagent `run_evidence_command`
+            // so FinalVerificationRuntime, delivery boundary checks, flaky-test reruns, and Architect checks always execute fresh across worktrees.
+            ...(selection.enforcement === "unconfined_explicit_full" && evidenceReuse && request.captureOutputBytes === undefined && request.freshExecution !== true && request.context.actor.role !== "verifier" && ["run_evidence_command", "final-verification.command"].includes(request.context.toolName) ? {
+              assertReuseAuthority: () => assertCurrentConsumedExecutionGrantClaims(claims),
+              reusePreparedEnvironment: async (environment: Readonly<Record<string, string>>, executionContext: {requiredLifecycleScope: string; implementationDigest: string; configDigest: string}) => {
+                assertCurrentConsumedExecutionGrantClaims(claims);
+                const reuse = evidenceReuse!;
+                childEnvironmentIdentity = await fingerprintChildEnvironment({environment, executable: launchIntent.executable, cwd: launchIntent.workingDirectory});
+                const preCaptured = consumePreCapturedWorkingTree(request);
+                const sameDirectory = (a: string, b: string) =>
+                  globalThis.process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+                const tree = preCaptured && sameDirectory(preCaptured.cwd, launchIntent.workingDirectory)
+                  ? preCaptured.tree
+                  : await reuse.captureTree(launchIntent.workingDirectory, request);
+                reuseKey = commandReuseKey({...request, executable: launchIntent.executable, arguments: launchIntent.arguments, workingDirectory: launchIntent.workingDirectory}, tree, childEnvironmentIdentity, executionContext);
+                const allowCrossWorktree =
+                  request.context.toolName === "run_evidence_command" &&
+                  (request.context.actor.role === "worker" || request.context.actor.role === "subagent");
+                if (allowCrossWorktree && tree.status === "known") {
+                  const [installedStateDigest, verifiedCommand] = await Promise.all([
+                    captureInstalledWorkspaceStateDigest(launchIntent.workingDirectory),
+                    verifyDeterministicCrossWorktreeCommand(
+                      launchIntent.workingDirectory,
+                      launchIntent.executable,
+                      launchIntent.arguments,
+                      { approvedContracts: reuse.approvedCrossWorktreeContracts },
+                    ),
+                  ]);
+                  crossWorktreeKey = crossWorktreeCommandReuseKey(
+                    {...request, executable: launchIntent.executable, arguments: launchIntent.arguments},
+                    tree,
+                    childEnvironmentIdentity,
+                    executionContext,
+                    installedStateDigest,
+                    verifiedCommand,
+                  );
+                }
+                if (!reuseKey) return undefined;
+                const source = await findReusableCommand(reuse.store, reuse.artifacts, request.context.runId, reuseKey, {
+                  ...(crossWorktreeKey ? { crossWorktreeKey } : {}),
+                  requestTimeoutMs: request.timeoutMs,
+                });
+                assertCurrentConsumedExecutionGrantClaims(claims);
+                if (!source) return undefined;
+                const settledTree = await reuse.captureTree(launchIntent.workingDirectory, request);
+                if (settledTree.status !== "known" || tree.status !== "known" || settledTree.treeId !== tree.treeId) {
+                  reuseKey = undefined;
+                  crossWorktreeKey = undefined;
+                  return undefined;
+                }
+                reuseSource = source;
+                return {reused_from: source.id, process: structuredClone((source.fact as import("./evidence-store.js").CommandEvidenceFact).executionSnapshot!.process)};
+              },
+            } : {}),
+            intent: launchIntent,
+            ...(combinedOnOutput ? { onOutput: combinedOnOutput } : {}),
+            grantId: claims.grantId,
+            ambientEnvironment: options.permissionProfile === "full"
+              ? options.ambientEnvironment
+              : {},
+            ...(options.permissionProfile === "full" && request.explicitEnvironment ? {explicitEnvironment: request.explicitEnvironment} : {}),
+            ...(selection.enforcement === "unconfined_explicit_full" ? {onPreparedEnvironment: async (environment: Readonly<Record<string, string>>) => {
               childEnvironmentIdentity = await fingerprintChildEnvironment({environment, executable: launchIntent.executable, cwd: launchIntent.workingDirectory});
-              const tree = await reuse.captureTree(launchIntent.workingDirectory, request);
-              reuseKey = commandReuseKey({...request, executable: launchIntent.executable, arguments: launchIntent.arguments, workingDirectory: launchIntent.workingDirectory}, tree, childEnvironmentIdentity, executionContext);
-              if (!reuseKey) return undefined;
-              const source = await findReusableCommand(reuse.store, reuse.artifacts, request.context.runId, reuseKey);
-              assertCurrentConsumedExecutionGrantClaims(claims);
-              const settledTree = await reuse.captureTree(launchIntent.workingDirectory, request);
-              if (!source || settledTree.status !== "known" || tree.status !== "known" || settledTree.treeId !== tree.treeId) return undefined;
-              reuseSource = source;
-              return {reused_from: source.id, process: structuredClone((source.fact as import("./evidence-store.js").CommandEvidenceFact).executionSnapshot!.process)};
-            },
-          } : {}),
-          intent: launchIntent,
-          ...(capture ? { onOutput: capture.write } : {}),
-          grantId: claims.grantId,
-          ambientEnvironment: options.permissionProfile === "full"
-            ? options.ambientEnvironment
-            : {},
-          ...(options.permissionProfile === "full" && request.explicitEnvironment ? {explicitEnvironment: request.explicitEnvironment} : {}),
-          ...(selection.enforcement === "unconfined_explicit_full" ? {onPreparedEnvironment: async (environment: Readonly<Record<string, string>>) => {
-            childEnvironmentIdentity = await fingerprintChildEnvironment({environment, executable: launchIntent.executable, cwd: launchIntent.workingDirectory});
-          }} : {}),
-          ...(request.context.signal ? { signal: request.context.signal } : {}),
-          deadline: new Date(clock().getTime() + request.timeoutMs),
-        });
+            }} : {}),
+            ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+            deadline: new Date(clock().getTime() + request.timeoutMs),
+          });
+          const hangDiag = watchdog?.diagnosis();
+          if (hangDiag && watchdogTriggeredBeforeParentAbort && (invoked.outcome === "cancelled" || invoked.outcome === "timed_out")) {
+            // Strictly fail-closed: rewrite watchdog abort to timed_out without exitCode while preserving cleanup proof.
+            const { exitCode: _droppedExitCode, ...withoutExitCode } = invoked;
+            invoked = { ...withoutExitCode, outcome: "timed_out" };
+            postTestHang = hangDiag;
+          }
+          resolvedProcess = invoked;
+          process = invoked;
+        } finally {
+          watchdog?.dispose();
+          if (watchdogAbort && request.context.signal) {
+            request.context.signal.removeEventListener("abort", onParentAbort);
+          }
+        }
         return {
-          process,
+          process: resolvedProcess,
           childEnvironmentIdentity,
           childEnvironmentAudit,
-          ...(reuseKey ? {executionSnapshot: {key: reuseKey, process: structuredClone(process)}} : {}),
+          ...(postTestHang ? { postTestHang } : {}),
+          ...(reuseKey ? {executionSnapshot: {key: reuseKey, ...(crossWorktreeKey ? {crossWorktreeKey} : {}), process: structuredClone(resolvedProcess)}} : {}),
           ...(reuseSource ? {reuseSource} : {}),
-          ...(capture ? { capturedOutput: capture.result(process) } : {}),
+          ...(capture ? { capturedOutput: capture.result(resolvedProcess) } : {}),
           enforcement: selection.enforcement,
           disclosure: selection.disclosure,
           ...(selection.enforcement === "write_confinement_exact_grant"

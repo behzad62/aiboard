@@ -48,9 +48,18 @@ export interface ExecutionGrantAccessRequest {
   readonly mode: ExactPathAccessMode;
 }
 
+export const MAX_EXECUTION_GRANT_TTL_MS = 3_600_000;
+
 export interface ExecutionGrantIssueRequest extends ExecutionGrantBinding {
   /** Trusted composition may shorten authority, never extend the configured TTL. */
   readonly expiresNoLaterThan?: string;
+  /**
+   * Optional per-call lifetime in milliseconds for trusted broker calls whose bounded
+   * tool timeout exceeds the authority's default TTL (for example `run_evidence_command`).
+   * Clamped to the authority's configured `maxTtlMs` (at most `MAX_EXECUTION_GRANT_TTL_MS`),
+   * and still bounded by `expiresNoLaterThan` when present.
+   */
+  readonly ttlMs?: number;
   readonly workspacePath: string;
   readonly access: readonly ExecutionGrantAccessRequest[];
   /** Names only; credential values never enter an execution grant. */
@@ -95,6 +104,8 @@ export interface ExecutionGrantSnapshot extends ConsumedExecutionGrantClaims {
 export interface ExecutionGrantAuthorityOptions {
   readonly clock?: () => Date;
   readonly ttlMs?: number;
+  /** Upper bound for per-call `issue({ ttlMs })` overrides. Defaults to `options.ttlMs` when explicit, else `MAX_EXECUTION_GRANT_TTL_MS`. */
+  readonly maxTtlMs?: number;
   /** Deterministic scheduling seam; production leaves this unset. */
   readonly beforeIssueCommit?: () => Promise<void>;
 }
@@ -165,9 +176,13 @@ export function createExecutionGrantAuthority(
   options: ExecutionGrantAuthorityOptions = {},
 ): ExecutionGrantAuthority {
   const clock = options.clock ?? (() => new Date());
-  const ttlMs = options.ttlMs ?? 120_000;
-  if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000) {
-    throw new Error("Execution grant ttlMs must be an integer from 1 to 3600000.");
+  const defaultTtlMs = options.ttlMs ?? 120_000;
+  if (!Number.isSafeInteger(defaultTtlMs) || defaultTtlMs < 1 || defaultTtlMs > MAX_EXECUTION_GRANT_TTL_MS) {
+    throw new Error(`Execution grant ttlMs must be an integer from 1 to ${MAX_EXECUTION_GRANT_TTL_MS}.`);
+  }
+  const maxTtlMs = options.maxTtlMs ?? (options.ttlMs ?? MAX_EXECUTION_GRANT_TTL_MS);
+  if (!Number.isSafeInteger(maxTtlMs) || maxTtlMs < defaultTtlMs || maxTtlMs > MAX_EXECUTION_GRANT_TTL_MS) {
+    throw new Error(`Execution grant maxTtlMs must be an integer from ${defaultTtlMs} to ${MAX_EXECUTION_GRANT_TTL_MS}.`);
   }
   const owned = new Set<object>();
   const authorityIdentity = Object.freeze({});
@@ -177,6 +192,15 @@ export function createExecutionGrantAuthority(
     async issue(request: ExecutionGrantIssueRequest): Promise<OpaqueExecutionGrant> {
       const epoch = issuanceEpoch;
       if (request.signal?.aborted) throw grantError("grant_revoked");
+      if (
+        request.ttlMs !== undefined &&
+        (!Number.isSafeInteger(request.ttlMs) || request.ttlMs < 1 || request.ttlMs > MAX_EXECUTION_GRANT_TTL_MS)
+      ) {
+        throw new ExecutionGrantError(
+          "grant_escalation",
+          `Execution grant ttlMs must be an integer from 1 to ${MAX_EXECUTION_GRANT_TTL_MS}.`,
+        );
+      }
       const binding = cloneBinding(request);
       const workspacePath = await canonicalExistingDirectory(request.workspacePath);
       const access = await canonicalizeAccess(
@@ -187,9 +211,11 @@ export function createExecutionGrantAuthority(
       await options.beforeIssueCommit?.();
       if (request.signal?.aborted || epoch !== issuanceEpoch) throw grantError("grant_revoked");
       const issued = clock();
-      const limit = request.expiresNoLaterThan === undefined ? issued.getTime() + ttlMs : Date.parse(request.expiresNoLaterThan);
+      const effectiveTtlMs = request.ttlMs === undefined ? defaultTtlMs : Math.min(maxTtlMs, request.ttlMs);
+      const ceiling = issued.getTime() + effectiveTtlMs;
+      const limit = request.expiresNoLaterThan === undefined ? ceiling : Date.parse(request.expiresNoLaterThan);
       if (!Number.isFinite(limit) || limit <= issued.getTime()) throw grantError("grant_expired");
-      const expires = new Date(Math.min(issued.getTime() + ttlMs, limit));
+      const expires = new Date(Math.min(ceiling, limit));
       const claims = deepFreeze({
         ...binding,
         grantId: `execution-grant-${randomUUID()}`,

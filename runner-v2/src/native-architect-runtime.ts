@@ -16,6 +16,7 @@ import type {
   ToolResult,
 } from "./agent-contracts.js";
 import {
+  compactMessagesToSummary,
   runAgentLoop,
   type AgentProviderRetryEvent,
 } from "./agent-loop.js";
@@ -49,14 +50,14 @@ import type {
   StopNotesOutcome,
   StopNotesRequest,
 } from "./build-runtime.js";
-import { ContextAssembler, type ContextLimits } from "./context-assembler.js";
+import { ContextAssembler, splitStaticInstructionSections, type ContextLimits } from "./context-assembler.js";
 import { currentSubmissionReview, deriveReviewTaskPrefill, type ReviewTaskPrefill } from "./delivery-acceptance.js";
 import type { BuildTask } from "./task-contracts.js";
 import { agreedValidationScope } from "./validation-scope.js";
 import { HANDOFF_SNAPSHOT_NOTES_MAX_LENGTH } from "./handoff-snapshot.js";
 import { recordContextPack, type ContextManifestStore } from "./context-manifest-store.js";
 import type { CapabilityRegistry } from "./capability-registry.js";
-import type { EvidenceStore } from "./evidence-store.js";
+import type { EvidenceRecord, EvidenceStore } from "./evidence-store.js";
 import { createEvidenceTools } from "./evidence-tools.js";
 import { createFilesystemTools } from "./filesystem-tools.js";
 import { createGitTools } from "./git-tools.js";
@@ -77,7 +78,11 @@ import {
 } from "./provider-health.js";
 import type { AgentRuntimeCandidate, RuntimeRouter } from "./runtime-router.js";
 import type { SchedulerProjection, SchedulerStore } from "./scheduler-store.js";
-import { rebuildSchedulerProjection } from "./scheduler-store.js";
+import {
+  isPlanningState,
+  readyPlanIdentity,
+  rebuildSchedulerProjection,
+} from "./scheduler-store.js";
 import type { SqliteAgentSessionStore } from "./sqlite-agent-session-store.js";
 import type { SkillCatalog } from "./skill-catalog.js";
 import { rankSkillsForTask } from "./skill-routing.js";
@@ -111,6 +116,42 @@ import {
 import type {
   RunnerProviderRetryRuntime,
 } from "./provider-call-retry.js";
+
+export function architectExecutionCompactionEpoch(projection: SchedulerProjection): {
+  decidedReviews: number;
+  acceptedTasks: number;
+  boundaryResolutions: number;
+  acknowledgedGuidance: number;
+  total: number;
+  markerId: string;
+  header: string;
+} {
+  const decidedReviews = Object.values(projection.reviewHistory ?? {}).reduce(
+    (total, history) => total + history.length,
+    0,
+  );
+  const acceptedTasks = Object.keys(projection.delivery?.taskAcceptances ?? {}).length;
+  const boundaryResolutions = Object.values(projection.delivery?.boundaries ?? {})
+    .flat()
+    .reduce(
+      (total, boundary) =>
+        total + (boundary.resolutionHistory?.length ?? 0) + (boundary.resolution ? 1 : 0),
+      0,
+    );
+  const acknowledgedGuidance = Object.values(projection.userGuidance ?? {}).filter(
+    (guidance) => guidance.status === "acknowledged",
+  ).length;
+  const total = decidedReviews + acceptedTasks + boundaryResolutions + acknowledgedGuidance;
+  return {
+    decidedReviews,
+    acceptedTasks,
+    boundaryResolutions,
+    acknowledgedGuidance,
+    total,
+    markerId: `phase-compaction:execution:r${decidedReviews}:a${acceptedTasks}:b${boundaryResolutions}:g${acknowledgedGuidance}`,
+    header: `EXECUTION_PHASE_COMPACTION (reviews=${decidedReviews}, accepted=${acceptedTasks}, boundaryResolutions=${boundaryResolutions}, guidance=${acknowledgedGuidance})`,
+  };
+}
 
 export interface NativeArchitectRuntimeOptions {
   git?: RunGitExecutionContext;
@@ -187,6 +228,7 @@ export interface ArchitectCommandWorkspaceProvider {
   readonly workspaceKind: "independent-verifier";
   create(targetRevision: string): Promise<{ readonly path: string }>;
   cleanup(): Promise<void>;
+  tryLinkAnyCachedDependencies?(): Promise<boolean>;
 }
 
 /** W3 (AR-3): runner-owned prefilled disposition for new-policy confirm/override turns, else {}. */
@@ -308,13 +350,86 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
     if (projection.projectDocsPolicyVersion === 2) {
       messages = filterStaleBaseSnapshotPacks(messages);
     }
+    // Once a first plan revision has been drafted, pre-draft exploration (hundreds of KB of
+    // fs.read / repo.manifest / fs.search) is already distilled into the plan. Compact it once
+    // so subsequent planning revisions after >5-minute coverage reviews do not re-write 400k+
+    // tokens of exploration on every cache miss.
+    if (
+      projection.planningPolicyVersion === 1 &&
+      isPlanningState(projection) &&
+      projection.planning?.plan?.currentRevisionId
+    ) {
+      messages = compactMessagesToSummary(messages, {
+        markerId: "phase-compaction:post-draft",
+        header: `POST_DRAFT_PLANNING_COMPACTION (current plan revision ${projection.planning.plan.currentRevisionId})`,
+        maxSummaryBytes: 16 * 1024,
+        minBytesToCompact: 128 * 1024,
+      });
+    }
+    // Once planning finishes and a plan revision is ready, pre-plan repository exploration
+    // (hundreds of KB of fs.read / fs.search / draft plan messages) is both stale after worker
+    // commits and expensive on every >5-minute post-plan wakeup. Compact it once at the phase
+    // boundary into a bounded summary anchored by a stable marker id so subsequent execution
+    // turns append to a byte-identical prefix.
+    const readyPlan = readyPlanIdentity(projection);
+    if (
+      projection.planningPolicyVersion === 1 &&
+      readyPlan &&
+      !isPlanningState(projection)
+    ) {
+      messages = compactMessagesToSummary(messages, {
+        markerId: "phase-compaction:post-planning",
+        header: `POST_PLANNING_PHASE_COMPACTION (ready plan revision ${readyPlan.revisionId})`,
+        maxSummaryBytes: 16 * 1024,
+        minBytesToCompact: 64 * 1024,
+      });
+    }
+    // Between settled execution actions (decided reviews, accepted tasks, resolved delivery
+    // boundaries, acknowledged user guidance), compact settled tool outputs (git.show / fs.search /
+    // boundary diagnostics / artifact reads) into a bounded summary anchored by the execution epoch.
+    // Within a single active action the marker id stays fixed so the prompt cache prefix remains
+    // byte-identical across turns.
+    if (!isPlanningState(projection)) {
+      const epoch = architectExecutionCompactionEpoch(projection);
+      if (epoch.total > 0) {
+        messages = compactMessagesToSummary(messages, {
+          markerId: epoch.markerId,
+          header: epoch.header,
+          maxSummaryBytes: 16 * 1024,
+          minBytesToCompact: 64 * 1024,
+        });
+      }
+    }
+    // Keep static project instructions (AGENTS.md, CLAUDE.md) in a stable system message on
+    // docs-v2 runs so provider prompt caches survive Architect phase transitions (triage ->
+    // planning -> reviews) instead of re-writing ~50 KB on every superseded `context:` user pack.
+    let dynamicContextText = context.text;
+    if (projection.projectDocsPolicyVersion === 2) {
+      const split = splitStaticInstructionSections(context.text);
+      if (split.staticInstructions && split.dynamicText) {
+        dynamicContextText = split.dynamicText;
+        const instructionMessage: AgentMessage = {
+          id: "architect-instructions",
+          role: "system",
+          content: split.staticInstructions,
+        };
+        const existingIndex = messages.findIndex((message) => message.id === instructionMessage.id);
+        if (existingIndex >= 0) {
+          messages[existingIndex] = instructionMessage;
+        } else {
+          const systemIndex = messages.findIndex((message) => message.id === "architect-system");
+          messages.splice(systemIndex >= 0 ? systemIndex + 1 : 0, 0, instructionMessage);
+        }
+      }
+    }
+    const postPendingMessages: AgentMessage[] = [];
     const contextMessage: AgentMessage = {
       id: `context:${context.digest}`,
       role: "user",
-      content: context.text,
+      content: dynamicContextText,
     };
     if (!messages.some((message) => message.id === contextMessage.id)) {
-      messages.push(contextMessage);
+      postPendingMessages.push(contextMessage);
     } else {
       const reminder: AgentMessage = {
         id: `action-resume:${projection.lastSequence}`,
@@ -327,7 +442,7 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
         ].join("\n"),
       };
       if (!messages.some((message) => message.id === reminder.id)) {
-        messages.push(reminder);
+        postPendingMessages.push(reminder);
       }
     }
     const commandRevision = this.architectCommandRevision(
@@ -446,6 +561,7 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
         workspacePath: inspectionWorkspace,
       },
       initialMessages: messages,
+      ...(postPendingMessages.length > 0 ? { postPendingMessages } : {}),
       signal: request.context.signal,
       providerRetry: {
         runtimeId: candidate.runtimeId,
@@ -659,6 +775,7 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
     }
     const workspace = await provider.create(revision);
     if (!workspace?.path) throw new Error("Architect command copy was not created.");
+    await provider.tryLinkAnyCachedDependencies?.().catch(() => false);
     this.architectCommandCopy = { owner };
     return workspace.path;
   }
@@ -811,28 +928,13 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
       query: JSON.stringify(request.reason),
       limit: 20,
     });
-    const focusedWorkerId = reviewSubmission
-      ? projection.tasks[reviewSubmission.taskId]?.assignedWorkerId
-      : undefined;
-    const evidence: PromptEvidence[] = this.options.evidenceStore
-      .list({
-        runId: request.runId,
-        ...(reviewSubmission ? { taskId: reviewSubmission.taskId } : {}),
-        limit: 1_000,
-      })
-      .filter(
-        (record) =>
-          !reviewSubmission ||
-          !focusedWorkerId ||
-          record.actor.id === focusedWorkerId ||
-          (record.actor.role === "subagent" &&
-            record.actor.id.startsWith(`${focusedWorkerId}:`))
-      )
-      .map((record) => ({
-        id: record.id,
-        summary: `${record.taskId}: ${evidenceFactSummary(record.fact)}`,
-        artifactHashes: evidenceFactArtifactHashes(record.fact),
-      }));
+    const evidence: PromptEvidence[] = selectArchitectPromptEvidence({
+      evidenceStore: this.options.evidenceStore,
+      runId: request.runId,
+      reason: request.reason,
+      projection,
+      ...(reviewSubmission ? { reviewSubmission } : {}),
+    });
     const limits = this.contextLimits;
     // T10 (M11): the configured worker capability vocabulary (union over
     // candidates); rendered as a required section on docs-v2 turns only.
@@ -1516,4 +1618,104 @@ class LayeredToolRuntime implements AgentToolRuntime {
       error: { code: "unknown_tool", message: `Tool ${call.name} is not registered.` },
     };
   }
+}
+
+const ARCHITECT_EVIDENCE_REVIEW_LIMIT = 60;
+const ARCHITECT_EVIDENCE_TASK_FOCUS_LIMIT = 40;
+const ARCHITECT_EVIDENCE_RUN_LEVEL_LIMIT = 30;
+const ARCHITECT_EVIDENCE_SETTLED_STATUSES: ReadonlySet<string> = new Set(["integrated", "cancelled"]);
+
+export function selectArchitectPromptEvidence(input: {
+  evidenceStore: EvidenceStore;
+  runId: string;
+  reason: ArchitectActionReason;
+  projection: SchedulerProjection;
+  reviewSubmission?: ArchitectReviewSubmission;
+}): PromptEvidence[] {
+  const { evidenceStore, runId, reason, projection, reviewSubmission } = input;
+  const focusTaskId = reviewSubmission?.taskId
+    ?? ("taskId" in reason && typeof reason.taskId === "string" ? reason.taskId : undefined);
+
+  let records: EvidenceRecord[];
+  if (reviewSubmission) {
+    const focusedWorkerId = projection.tasks[reviewSubmission.taskId]?.assignedWorkerId;
+    records = evidenceStore
+      .list({ runId, taskId: reviewSubmission.taskId, limit: 1_000 })
+      .filter(
+        (record) =>
+          !focusedWorkerId ||
+          record.actor.id === focusedWorkerId ||
+          (record.actor.role === "subagent" &&
+            record.actor.id.startsWith(`${focusedWorkerId}:`))
+      )
+      .slice(-ARCHITECT_EVIDENCE_REVIEW_LIMIT);
+  } else if (focusTaskId) {
+    const taskRecords = evidenceStore.list({ runId, taskId: focusTaskId, limit: 1_000 });
+    const deliveryTaskId = `delivery:${focusTaskId}`;
+    const deliveryRecords = deliveryTaskId === focusTaskId
+      ? []
+      : evidenceStore.list({ runId, taskId: deliveryTaskId, limit: 1_000 });
+    const merged: EvidenceRecord[] = [];
+    const seen = new Set<string>();
+    for (const record of [...taskRecords, ...deliveryRecords]) {
+      if (seen.has(record.id)) continue;
+      seen.add(record.id);
+      merged.push(record);
+    }
+    merged.sort((left, right) =>
+      left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+    );
+    records = merged.slice(-ARCHITECT_EVIDENCE_TASK_FOCUS_LIMIT);
+  } else {
+    const isFinalVerification = reason.type.startsWith("final_verification");
+    const settledTaskIds = new Set(
+      Object.entries(projection.tasks)
+        .filter(([, task]) => ARCHITECT_EVIDENCE_SETTLED_STATUSES.has(task.status))
+        .map(([taskId]) => taskId)
+    );
+    const listed = evidenceStore.list({ runId, limit: 1_000 });
+    const extraRecords: EvidenceRecord[] = [];
+    if (reason.type === "final_verification_repair_plan_required") {
+      if (typeof reason.finalVerificationTaskId === "string" && reason.finalVerificationTaskId.length > 0) {
+        extraRecords.push(...evidenceStore.list({ runId, taskId: reason.finalVerificationTaskId, limit: 1_000 }));
+      }
+      if (Array.isArray(reason.evidenceIds) && reason.evidenceIds.length > 0) {
+        extraRecords.push(...evidenceStore.getByIds({ runId, ids: reason.evidenceIds }));
+      }
+    }
+    const combined: EvidenceRecord[] = [];
+    const seen = new Set<string>();
+    for (const record of [...listed, ...extraRecords]) {
+      if (seen.has(record.id)) continue;
+      seen.add(record.id);
+      const baseTaskId = record.taskId.startsWith("delivery:")
+        ? record.taskId.slice("delivery:".length)
+        : record.taskId;
+      const task = projection.tasks[baseTaskId];
+      if (isFinalVerification) {
+        const isFinalVerifRecord =
+          task?.kind === "final_verification" ||
+          baseTaskId.startsWith("final_verification") ||
+          (reason.type === "final_verification_repair_plan_required" &&
+            (baseTaskId === reason.finalVerificationTaskId || reason.evidenceIds.includes(record.id)));
+        const isRunLevelRecord = task === undefined && !record.taskId.startsWith("delivery:");
+        if (!isFinalVerifRecord && !isRunLevelRecord) continue;
+      } else {
+        if (settledTaskIds.has(baseTaskId)) continue;
+      }
+      combined.push(record);
+    }
+    if (extraRecords.length > 0) {
+      combined.sort((left, right) =>
+        left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+      );
+    }
+    records = combined.slice(-ARCHITECT_EVIDENCE_RUN_LEVEL_LIMIT);
+  }
+
+  return records.map((record) => ({
+    id: record.id,
+    summary: `${record.taskId}: ${evidenceFactSummary(record.fact)}`,
+    artifactHashes: evidenceFactArtifactHashes(record.fact),
+  }));
 }

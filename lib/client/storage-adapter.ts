@@ -1,13 +1,29 @@
 /**
  * Client-side storage backends for the whole app store (a single JSON blob).
- * IndexedDB works everywhere (default). File System Access (desktop Chromium)
- * writes a `store.json` into a user-picked folder so multiple browsers — or a
- * cloud-synced folder — can share the same state.
+ * IndexedDB works everywhere (default). When connected to AI Board Runner V2,
+ * RunnerStorageAdapter stores chats, benchmarks, model stats, and provider
+ * artifacts in the Runner's per-user workspace folder (`<userDataRoot>/workspace-store`).
+ * FileSystemAdapter remains exported for legacy compatibility and tests.
  *
  * Browser-only: do not import from server code.
  */
 
-export type StorageKind = "indexeddb" | "filesystem";
+import {
+  getLauncherConnection,
+  normalizeRunnerUrl,
+} from "./local-runner-handoff";
+
+export type StorageKind = "indexeddb" | "filesystem" | "runner";
+
+export interface RunnerStorageConnection {
+  url: string;
+  token: string;
+}
+
+export interface RunnerStorageInfo {
+  root: string;
+  available: true;
+}
 
 export interface StorageAdapter {
   readonly kind: StorageKind;
@@ -592,6 +608,224 @@ export class FileSystemAdapter implements StorageAdapter, ProviderArtifactStorag
   }
 }
 
+// ── Runner V2 per-user workspace storage ──────────────────────────────────────
+
+/**
+ * Probes a connected Runner V2 for `/v2/storage/info`.
+ * Returns `{ root, available: true }` when supported, or `null` cleanly on
+ * 404 (older Runner), auth failure, invalid payload, or network error so the
+ * browser falls back gracefully to IndexedDB.
+ */
+export async function probeRunnerStorage(
+  connection: RunnerStorageConnection,
+  fetchImpl: typeof fetch = fetch
+): Promise<RunnerStorageInfo | null> {
+  const baseUrl = normalizeRunnerUrl(connection.url);
+  if (!baseUrl || !connection.token) return null;
+  try {
+    const response = await fetchImpl(`${baseUrl}/v2/storage/info`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${connection.token}` },
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (!response.ok) return null;
+    const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (
+      !body ||
+      typeof body !== "object" ||
+      body.available !== true ||
+      typeof body.root !== "string" ||
+      !body.root.trim()
+    ) {
+      return null;
+    }
+    return { root: body.root, available: true };
+  } catch {
+    return null;
+  }
+}
+
+export class RunnerStorageAdapter implements StorageAdapter, ProviderArtifactStorage {
+  readonly kind = "runner" as const;
+  readonly connection: RunnerStorageConnection;
+  readonly rootPath: string | null;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(
+    connection: RunnerStorageConnection,
+    rootPath?: string,
+    fetchImpl: typeof fetch = fetch
+  ) {
+    this.connection = {
+      url: normalizeRunnerUrl(connection.url),
+      token: connection.token,
+    };
+    this.rootPath = rootPath ?? null;
+    this.fetchImpl = fetchImpl;
+  }
+
+  private async request(path: string, init: RequestInit = {}): Promise<Response> {
+    const doFetch = this.fetchImpl;
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${this.connection.token}`);
+    return doFetch(`${this.connection.url}${path}`, {
+      ...init,
+      headers,
+      cache: "no-store",
+      credentials: "omit",
+    });
+  }
+
+  private async readErrorMessage(response: Response): Promise<string> {
+    try {
+      const body = (await response.json()) as { error?: unknown; message?: unknown };
+      if (typeof body?.error === "string" && body.error.trim()) return body.error;
+      if (typeof body?.message === "string" && body.message.trim()) return body.message;
+    } catch {
+      // Fall back to HTTP status text.
+    }
+    return `Runner storage request failed (HTTP ${response.status}).`;
+  }
+
+  private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const response = await this.request(path, init);
+    if (!response.ok) {
+      throw new Error(await this.readErrorMessage(response));
+    }
+    return (await response.json()) as T;
+  }
+
+  async load(): Promise<string | null> {
+    const body = await this.requestJson<{ blob?: unknown }>("/v2/storage/store", {
+      method: "GET",
+    });
+    return typeof body.blob === "string" ? body.blob : null;
+  }
+
+  async save(blob: string): Promise<void> {
+    await this.requestJson<{ ok?: unknown }>("/v2/storage/store", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ blob }),
+    });
+  }
+
+  async listDiscussionIds(): Promise<string[]> {
+    const body = await this.requestJson<{ ids?: unknown }>("/v2/storage/discussions", {
+      method: "GET",
+    });
+    return Array.isArray(body.ids)
+      ? body.ids.filter((id): id is string => typeof id === "string")
+      : [];
+  }
+
+  async loadDiscussionFile(
+    discussionId: string,
+    relativePath: string
+  ): Promise<string | null> {
+    const path = `/v2/storage/discussions/${encodeURIComponent(discussionId)}/files?path=${encodeURIComponent(relativePath)}`;
+    const body = await this.requestJson<{ blob?: unknown }>(path, { method: "GET" });
+    return typeof body.blob === "string" ? body.blob : null;
+  }
+
+  async saveDiscussionFile(
+    discussionId: string,
+    relativePath: string,
+    blob: string
+  ): Promise<void> {
+    const path = `/v2/storage/discussions/${encodeURIComponent(discussionId)}/files?path=${encodeURIComponent(relativePath)}`;
+    await this.requestJson<{ ok?: unknown }>(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ blob }),
+    });
+  }
+
+  async deleteDiscussionFile(
+    discussionId: string,
+    relativePath: string
+  ): Promise<void> {
+    const path = `/v2/storage/discussions/${encodeURIComponent(discussionId)}/files?path=${encodeURIComponent(relativePath)}`;
+    await this.requestJson<{ ok?: unknown }>(path, { method: "DELETE" });
+  }
+
+  async deleteDiscussion(discussionId: string): Promise<void> {
+    const path = `/v2/storage/discussions/${encodeURIComponent(discussionId)}`;
+    await this.requestJson<{ ok?: unknown }>(path, { method: "DELETE" });
+  }
+
+  async listBenchmarkRunIds(): Promise<string[]> {
+    const body = await this.requestJson<{ ids?: unknown }>("/v2/storage/benchmarks", {
+      method: "GET",
+    });
+    return Array.isArray(body.ids)
+      ? body.ids.filter((id): id is string => typeof id === "string")
+      : [];
+  }
+
+  async loadBenchmarkRun(runId: string): Promise<string | null> {
+    const path = `/v2/storage/benchmarks/${encodeURIComponent(runId)}`;
+    const body = await this.requestJson<{ blob?: unknown }>(path, { method: "GET" });
+    return typeof body.blob === "string" ? body.blob : null;
+  }
+
+  async saveBenchmarkRun(runId: string, blob: string): Promise<void> {
+    const path = `/v2/storage/benchmarks/${encodeURIComponent(runId)}`;
+    await this.requestJson<{ ok?: unknown }>(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ blob }),
+    });
+  }
+
+  async deleteBenchmarkRun(runId: string): Promise<void> {
+    const path = `/v2/storage/benchmarks/${encodeURIComponent(runId)}`;
+    await this.requestJson<{ ok?: unknown }>(path, { method: "DELETE" });
+  }
+
+  async saveProviderArtifact(id: string, bytes: Uint8Array): Promise<string> {
+    const path = `/v2/storage/provider-artifacts/${encodeURIComponent(id)}`;
+    const payload = new Uint8Array(bytes.byteLength);
+    payload.set(bytes);
+    const body = await this.requestJson<{ storageRef?: unknown }>(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: payload,
+    });
+    return typeof body.storageRef === "string"
+      ? body.storageRef
+      : providerArtifactStorageRef(id);
+  }
+
+  async loadProviderArtifact(storageRef: string): Promise<Uint8Array | null> {
+    const id = providerArtifactIdFromStorageRef(storageRef);
+    if (!id) return null;
+    const path = `/v2/storage/provider-artifacts/${encodeURIComponent(id)}`;
+    const response = await this.request(path, { method: "GET" });
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      throw new Error(await this.readErrorMessage(response));
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async deleteProviderArtifact(storageRef: string): Promise<void> {
+    const id = providerArtifactIdFromStorageRef(storageRef);
+    if (!id) return;
+    const path = `/v2/storage/provider-artifacts/${encodeURIComponent(id)}`;
+    const response = await this.request(path, { method: "DELETE" });
+    if (response.status === 404) return;
+    if (!response.ok) {
+      throw new Error(await this.readErrorMessage(response));
+    }
+  }
+
+  label(): string {
+    return this.rootPath ? `Runner folder (${this.rootPath})` : "Runner folder";
+  }
+}
+
 // ── File System Access helpers ────────────────────────────────────────────────
 
 interface DirectoryPickerWindow {
@@ -679,10 +913,21 @@ export async function setStorageConfig(config: StorageConfig): Promise<void> {
   await idbSet(CONFIG_KEY, config);
 }
 
-/** Build the adapter for a config, falling back to IndexedDB if a folder is unavailable. */
+/** Build the adapter for a config, falling back to IndexedDB if the target is unavailable. */
 export async function createAdapter(
-  config: StorageConfig
+  config: StorageConfig,
+  fetchImpl: typeof fetch = fetch
 ): Promise<StorageAdapter> {
+  if (config.kind === "runner") {
+    const conn = getLauncherConnection();
+    if (conn) {
+      const info = await probeRunnerStorage(conn, fetchImpl);
+      if (info) {
+        return new RunnerStorageAdapter(conn, info.root, fetchImpl);
+      }
+    }
+    return new IndexedDBAdapter();
+  }
   if (config.kind === "filesystem") {
     const dir = await getSavedDirectory();
     if (dir && (await queryPermissionGranted(dir))) {

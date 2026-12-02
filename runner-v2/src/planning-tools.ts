@@ -6,6 +6,7 @@ import type {
 } from "./agent-contracts.js";
 import type { ArtifactStore } from "./artifact-store.js";
 import {
+  analyzePlanParallelism,
   buildExecutionPlanRevision,
   normalizePlanSubmission,
   validateExecutionPlanRevision,
@@ -560,7 +561,7 @@ function draftPlanTool(
           validation.issues.map((issue) => issue.message),
         );
       }
-      return appendEvent(store, {
+      const drafted = appendEvent(store, {
         runId: context.runId,
         type: "planning.plan_drafted",
         occurredAt: clock(),
@@ -574,6 +575,20 @@ function draftPlanTool(
         action: "plan_created",
         referenceId: revision.revisionId,
       });
+      const parallelism = analyzePlanParallelism(revision.tasks);
+      if (parallelism.hints.length > 0 && !drafted.isError) {
+        return {
+          ...drafted,
+          content: [
+            ...drafted.content,
+            {
+              type: "text",
+              text: `Advisory parallelism diagnostics: ${parallelism.hints.join(" ")}`,
+            },
+          ],
+        };
+      }
+      return drafted;
     },
   });
 }
@@ -705,7 +720,21 @@ function revisePlanTool(
         action: "plan_reconciled",
         referenceId: revision.revisionId,
       });
-      return revisedDuringCritiqueResolution(revised, projection, revision);
+      const parallelism = analyzePlanParallelism(revision.tasks);
+      const withHints =
+        parallelism.hints.length > 0 && !revised.isError
+          ? {
+              ...revised,
+              content: [
+                ...revised.content,
+                {
+                  type: "text" as const,
+                  text: `Advisory parallelism diagnostics: ${parallelism.hints.join(" ")}`,
+                },
+              ],
+            }
+          : revised;
+      return revisedDuringCritiqueResolution(withHints, projection, revision);
     },
   });
 }
@@ -857,8 +886,31 @@ function patchPlanTool(
           const index = items.findIndex((candidate) => candidate.id === item.id);
           // Merge onto the existing item: omitted fields (links such as accountablePhaseId included) carry
           // over. A replacing upsert dropped a task's phase link while the phase side was being re-derived.
-          if (index >= 0) items[index] = { ...items[index], ...structuredClone(item) };
-          else items.push(structuredClone(item));
+          if (index >= 0) {
+            const merged = { ...items[index], ...structuredClone(item) };
+            // Kernel-owned decision timestamps are re-stamped by stampPlanSubmission (preserving the
+            // prior timestamp when unchanged, or stamping the new revision's createdAt when modified).
+            // Strip inherited decidedAt when the caller omitted it so editing an existing decision or
+            // requirement applicability does not inherit a stale timestamp and fail timestamp_mismatch.
+            if (section === "planningDecisions" && item.decidedAt === undefined) {
+              delete merged.decidedAt;
+            }
+            if (
+              section === "requirements" &&
+              isRecord(merged.applicability) &&
+              isRecord(merged.applicability.disposition) &&
+              !(
+                isRecord(item.applicability) &&
+                isRecord(item.applicability.disposition) &&
+                item.applicability.disposition.decidedAt !== undefined
+              )
+            ) {
+              delete merged.applicability.disposition.decidedAt;
+            }
+            items[index] = merged;
+          } else {
+            items.push(structuredClone(item));
+          }
         }
         revision[section] = items;
       }

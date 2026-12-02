@@ -39,14 +39,21 @@ import type {
   HarnessCertificationResult,
 } from "@/lib/benchmark/types";
 import type { AttachmentRecord } from "@/lib/attachments/types";
-import { isLauncherSessionToken } from "./local-runner-handoff";
+import {
+  getLauncherConnection,
+  isLauncherSessionToken,
+  normalizeRunnerUrl,
+} from "./local-runner-handoff";
 import {
   DISCUSSION_FILE_PATHS,
+  RunnerStorageAdapter,
   createAdapter,
   getStorageConfig,
+  probeRunnerStorage,
   setStorageConfig,
   type StorageAdapter,
   type StorageConfig,
+  type StorageKind,
 } from "./storage-adapter";
 import {
   isUnlocked,
@@ -2090,6 +2097,7 @@ export function __resetClientStoreForTests(data: Partial<ClientStore> = {}): voi
   memory = migrateClientStoreModelSelections(hydrateStore(data)).store;
   adapter = null;
   initPromise = null;
+  runnerSyncPromise = null;
   config = { kind: "indexeddb", encryptionEnabled: false };
   pendingDeletedDiscussionIds.clear();
   mergedBenchmarkRunIds.clear();
@@ -2109,6 +2117,7 @@ export function __clearClientStoreForTests(): void {
   memory = null;
   adapter = null;
   initPromise = null;
+  runnerSyncPromise = null;
   config = { kind: "indexeddb", encryptionEnabled: false };
   benchmarkRunBlobStorageForTests = null;
   homeMirror = null;
@@ -2286,16 +2295,30 @@ export async function switchStorageLocation(
   return switchClientStoreAdapter(nextAdapter, next, true);
 }
 
+interface AdapterProbeSnapshot {
+  raw: string | null;
+  discussionIds: string[];
+  benchmarkRunIds: string[];
+}
+
 async function switchClientStoreAdapter(
   nextAdapter: StorageAdapter,
   requestedConfig: StorageConfig,
-  persistConfig: boolean
+  persistConfig: boolean,
+  preRead?: AdapterProbeSnapshot
 ): Promise<StorageSwitchResult> {
-  const raw = await nextAdapter.load();
-  const [discussionIds, benchmarkRunIds] = await Promise.all([
-    nextAdapter.listDiscussionIds(),
-    nextAdapter.listBenchmarkRunIds(),
-  ]);
+  const { raw, discussionIds, benchmarkRunIds } = preRead ?? (await (async () => {
+    const [loadedRaw, loadedDiscussionIds, loadedBenchmarkRunIds] = await Promise.all([
+      nextAdapter.load(),
+      nextAdapter.listDiscussionIds(),
+      nextAdapter.listBenchmarkRunIds(),
+    ]);
+    return {
+      raw: loadedRaw,
+      discussionIds: loadedDiscussionIds,
+      benchmarkRunIds: loadedBenchmarkRunIds,
+    };
+  })());
   const loadedExisting =
     raw !== null || discussionIds.length > 0 || benchmarkRunIds.length > 0;
 
@@ -2358,6 +2381,7 @@ async function switchClientStoreAdapter(
   adoptLoadedStoreUnderMirror(memory, true);
   await runBenchmarkResultSetDeletionRecovery();
   notifyReady();
+  notifyEncryptedStoreChange();
   if (
     migration.changed ||
     hadLegacyBenchmarkData ||
@@ -2368,4 +2392,350 @@ async function switchClientStoreAdapter(
     schedulePersist();
   }
   return { loadedExisting: true, needsPassphrase: false };
+}
+
+// ── Runner V2 workspace storage synchronization ───────────────────────────────
+
+export interface ActiveStorageInfo {
+  kind: StorageKind;
+  label: string;
+  rootPath: string | null;
+}
+
+export interface RunnerStorageSyncResult {
+  connected: boolean;
+  switched: boolean;
+  loadedExisting: boolean;
+  migratedLocal: boolean;
+  rootPath: string | null;
+}
+
+let runnerSyncPromise: Promise<RunnerStorageSyncResult> | null = null;
+
+/** Reflects the currently active live storage adapter without persisting runner state into IndexedDB. */
+export function getActiveStorageInfo(): ActiveStorageInfo {
+  if (adapter instanceof RunnerStorageAdapter) {
+    return {
+      kind: "runner",
+      label: adapter.label(),
+      rootPath: adapter.rootPath,
+    };
+  }
+  if (adapter) {
+    return {
+      kind: adapter.kind,
+      label: adapter.label(),
+      rootPath: null,
+    };
+  }
+  return {
+    kind: config.kind === "runner" ? "indexeddb" : config.kind,
+    label: config.kind === "filesystem" ? "Local folder" : "This browser (IndexedDB)",
+    rootPath: null,
+  };
+}
+
+function hasNonEmptyWorkData(data: ClientStore | null): boolean {
+  if (!data) return false;
+  return (
+    data.discussions.length > 0 ||
+    (data.benchmarkRuns?.length ?? 0) > 0 ||
+    (data.benchmarkSuites?.length ?? 0) > 0 ||
+    (data.modelStats?.length ?? 0) > 0 ||
+    (data.buildMemories?.length ?? 0) > 0
+  );
+}
+
+function buildMigrationBenchmarkBundle(
+  data: ClientStore,
+  runId: string
+): Partial<BenchmarkReportBundleV2> {
+  const runs = (data.benchmarkRuns ?? []).filter((run) => run.id === runId);
+  const attempts = (data.benchmarkAttempts ?? []).filter((attempt) => attempt.runId === runId);
+  const attemptsV2 = (data.benchmarkAttemptsV2 ?? []).filter((attempt) => attempt.runId === runId);
+  const attemptIds = new Set([
+    ...attempts.map((attempt) => attempt.id),
+    ...attemptsV2.map((attempt) => attempt.id),
+  ]);
+  const caseIds = new Set([
+    ...runs.flatMap((run) => run.caseIds ?? []),
+    ...attempts.map((attempt) => attempt.caseId).filter((id): id is string => Boolean(id)),
+    ...attemptsV2.map((attempt) => attempt.caseId),
+  ]);
+  const metricValueIds = new Set(runs.flatMap((run) => run.metricValueIds ?? []));
+  const verifierResults = (data.benchmarkVerifierResults ?? []).filter((verifier) =>
+    attemptIds.has(verifier.attemptId)
+  );
+  const artifactIds = new Set([
+    ...runs.flatMap((run) => run.artifactIds ?? []),
+    ...attempts.flatMap((attempt) => attempt.artifactIds ?? []),
+    ...attemptsV2.flatMap((attempt) => attempt.artifactIds ?? []),
+    ...verifierResults.flatMap((verifier) => verifier.artifactIds ?? []),
+  ]);
+  const failures = (data.benchmarkFailures ?? []).filter(
+    (failure) =>
+      failure.runId === runId ||
+      (failure.attemptId ? attemptIds.has(failure.attemptId) : false)
+  );
+  for (const failure of failures) {
+    if (failure.caseId) caseIds.add(failure.caseId);
+  }
+  const traces = (data.benchmarkTraces ?? []).filter(
+    (trace) =>
+      trace.runId === runId ||
+      (trace.attemptId ? attemptIds.has(trace.attemptId) : false)
+  );
+  const runEvents = (data.benchmarkRunEvents ?? []).filter((event) =>
+    attemptIds.has(event.attemptId)
+  );
+  const toolCallTraces = (data.benchmarkToolCallTraces ?? []).filter((trace) =>
+    attemptIds.has(trace.attemptId)
+  );
+  const artifacts = (data.benchmarkArtifacts ?? []).filter(
+    (artifact) =>
+      artifact.runId === runId ||
+      artifactIds.has(artifact.id) ||
+      (artifact.attemptId ? attemptIds.has(artifact.attemptId) : false)
+  );
+  const metricValues = (data.benchmarkMetricValues ?? []).filter(
+    (metric) =>
+      metric.runId === runId ||
+      metricValueIds.has(metric.id) ||
+      (metric.attemptId ? attemptIds.has(metric.attemptId) : false)
+  );
+  const suiteIds = new Set(
+    runs.map((run) => run.suiteId).filter((id): id is string => Boolean(id))
+  );
+  const teamIds = new Set(attemptsV2.map((attempt) => attempt.teamCompositionId));
+  const harnessProfiles = new Set(attemptsV2.map((attempt) => attempt.harnessProfile));
+
+  return {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    suites: (data.benchmarkSuites ?? []).filter((suite) => suiteIds.has(suite.id)),
+    runs,
+    cases: (data.benchmarkCases ?? []).filter((c) => caseIds.has(c.id)),
+    attempts,
+    metricValues,
+    artifacts,
+    failures,
+    traces,
+    caseV2: (data.benchmarkCaseV2 ?? []).filter((c) => caseIds.has(c.id)),
+    attemptsV2,
+    verifierResults,
+    runEvents,
+    toolCallTraces,
+    teamCompositions: (data.benchmarkTeamCompositions ?? []).filter((team) =>
+      teamIds.has(team.id)
+    ),
+    harnessCertifications: (data.benchmarkHarnessCertifications ?? []).filter((cert) =>
+      harnessProfiles.has(cert.harnessProfile)
+    ),
+    resultSets: (data.benchmarkResultSets ?? []).filter(
+      (resultSet) => resultSet.anchorRunId === runId
+    ),
+  };
+}
+
+async function migrateBenchmarkDataToAdapter(
+  previousAdapter: StorageAdapter | null,
+  nextAdapter: StorageAdapter,
+  data: ClientStore
+): Promise<void> {
+  const migratedRunIds = new Set<string>();
+  if (previousAdapter && previousAdapter !== nextAdapter) {
+    try {
+      const prevRunIds = await previousAdapter.listBenchmarkRunIds();
+      for (const runId of prevRunIds) {
+        const rawBlob = await previousAdapter.loadBenchmarkRun(runId);
+        if (rawBlob === null) continue;
+        const plaintext = await unwrapBenchmarkBlob(rawBlob);
+        await serializeAdapterWrite(() => nextAdapter.saveBenchmarkRun(runId, plaintext));
+        mergedBenchmarkRunIds.add(runId);
+        migratedRunIds.add(runId);
+      }
+    } catch {
+      // Previous adapter may be unavailable in test environments without IndexedDB;
+      // fall back to in-memory benchmark records below.
+    }
+  }
+
+  for (const run of data.benchmarkRuns ?? []) {
+    if (!run.id || migratedRunIds.has(run.id)) continue;
+    const bundle = buildMigrationBenchmarkBundle(data, run.id);
+    await serializeAdapterWrite(() =>
+      nextAdapter.saveBenchmarkRun(run.id, JSON.stringify(bundle, null, 2))
+    );
+    mergedBenchmarkRunIds.add(run.id);
+    migratedRunIds.add(run.id);
+  }
+
+  // Preserve standalone benchmark suites that have no associated run yet.
+  const remainingSuites = (data.benchmarkSuites ?? []).filter(
+    (suite) => !(data.benchmarkRuns ?? []).some((run) => run.suiteId === suite.id)
+  );
+  if (remainingSuites.length > 0 && migratedRunIds.size === 0) {
+    const suiteBundle: Partial<BenchmarkReportBundleV2> = {
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      suites: remainingSuites,
+      runs: [],
+      cases: data.benchmarkCases ?? [],
+      caseV2: data.benchmarkCaseV2 ?? [],
+      attempts: [],
+      attemptsV2: [],
+      metricValues: [],
+      artifacts: [],
+      failures: [],
+      traces: [],
+      verifierResults: [],
+      runEvents: [],
+      toolCallTraces: [],
+      teamCompositions: [],
+      harnessCertifications: [],
+      resultSets: [],
+    };
+    const suiteBlobId = "migrated-suites";
+    await serializeAdapterWrite(() =>
+      nextAdapter.saveBenchmarkRun(suiteBlobId, JSON.stringify(suiteBundle, null, 2))
+    );
+    mergedBenchmarkRunIds.add(suiteBlobId);
+  }
+}
+
+async function runSyncRunnerStorageAdapter(
+  fetchImpl: typeof fetch
+): Promise<RunnerStorageSyncResult> {
+  const conn = getLauncherConnection();
+  if (!conn) {
+    return {
+      connected: false,
+      switched: false,
+      loadedExisting: false,
+      migratedLocal: false,
+      rootPath: null,
+    };
+  }
+
+  const info = await probeRunnerStorage(conn, fetchImpl);
+  if (!info) {
+    return {
+      connected: false,
+      switched: false,
+      loadedExisting: false,
+      migratedLocal: false,
+      rootPath: null,
+    };
+  }
+
+  // Leave an encrypted legacy store untouched until the user unlocks and decides.
+  if (config.encryptionEnabled) {
+    return {
+      connected: false,
+      switched: false,
+      loadedExisting: false,
+      migratedLocal: false,
+      rootPath: null,
+    };
+  }
+
+  const normalizedUrl = normalizeRunnerUrl(conn.url);
+  if (
+    adapter instanceof RunnerStorageAdapter &&
+    adapter.connection.url === normalizedUrl &&
+    adapter.connection.token === conn.token &&
+    adapter.rootPath === info.root
+  ) {
+    return {
+      connected: true,
+      switched: false,
+      loadedExisting: false,
+      migratedLocal: false,
+      rootPath: info.root,
+    };
+  }
+
+  const previousAdapter = adapter;
+  const nextAdapter = new RunnerStorageAdapter(conn, info.root, fetchImpl);
+  const [raw, discussionIds, benchmarkRunIds] = await Promise.all([
+    nextAdapter.load(),
+    nextAdapter.listDiscussionIds(),
+    nextAdapter.listBenchmarkRunIds(),
+  ]);
+  const runnerHasData =
+    raw !== null || discussionIds.length > 0 || benchmarkRunIds.length > 0;
+
+  if (runnerHasData) {
+    await switchClientStoreAdapter(
+      nextAdapter,
+      { kind: "runner", encryptionEnabled: false },
+      false,
+      { raw, discussionIds, benchmarkRunIds }
+    );
+    return {
+      connected: true,
+      switched: true,
+      loadedExisting: true,
+      migratedLocal: false,
+      rootPath: info.root,
+    };
+  }
+
+  // Runner workspace store is empty. Switch adapter cleanly without persisting
+  // kind:"runner" to IndexedDB so disconnected boot still uses IndexedDB.
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  persistDirty = false;
+  pendingDeletedDiscussionIds.clear();
+  adapter = nextAdapter;
+  config = { kind: "runner", encryptionEnabled: false };
+
+  if (hasNonEmptyWorkData(memory)) {
+    await migrateBenchmarkDataToAdapter(previousAdapter, nextAdapter, memory!);
+    persistDirty = true;
+    await flush();
+    notifyReady();
+    return {
+      connected: true,
+      switched: true,
+      loadedExisting: false,
+      migratedLocal: true,
+      rootPath: info.root,
+    };
+  }
+
+  return {
+    connected: true,
+    switched: true,
+    loadedExisting: false,
+    migratedLocal: false,
+    rootPath: info.root,
+  };
+}
+
+/**
+ * Synchronizes the active client store adapter with the connected Runner's
+ * per-user workspace store (`/v2/storage/*`) when available.
+ *
+ * - Authoritative Runner data is loaded without overwriting it.
+ * - An empty Runner folder receives one-time migration of non-empty browser data.
+ * - When both are empty, switches silently without writing junk.
+ * - Never persists `kind: "runner"` into IndexedDB config so disconnected boot
+ *   continues to work via IndexedDB.
+ */
+export async function syncRunnerStorageAdapter(
+  fetchImpl: typeof fetch = fetch
+): Promise<RunnerStorageSyncResult> {
+  if (runnerSyncPromise && fetchImpl === fetch) {
+    return runnerSyncPromise;
+  }
+  const run = runSyncRunnerStorageAdapter(fetchImpl).finally(() => {
+    if (runnerSyncPromise === run) runnerSyncPromise = null;
+  });
+  if (fetchImpl === fetch) {
+    runnerSyncPromise = run;
+  }
+  return run;
 }

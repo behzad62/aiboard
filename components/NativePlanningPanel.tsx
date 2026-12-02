@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { LoadingNotice } from "@/components/build/LoadingNotice";
 import { PlanningExportView } from "@/components/PlanningExportView";
 import type { PlanningExportDocument } from "@/lib/client/runner-v2";
-import { currentPlanningSchedule, displayedPlanStart, nativePlanningView, planningPassRows } from "@/lib/client/native-planning-view";
+import { currentPlanningSchedule, displayedPlanStart, nativePlanningView, planRevisionSummary, planningPassRows } from "@/lib/client/native-planning-view";
 import type { NativePlanningSchedule } from "@/runner-v2/src/planning-view-contracts";
 import { amendNativePlanningSource, exportNativePlanning, getNativeContextManifests, getNativePlanningReadiness, getNativePlanningSchedule, registerNativePlanningSource, setNativeAnswerReview, startNativeReadyPlan, type ApprovedSourceInputV1, type ExplicitStartRequestV1, type NativeBuildProjection, type NativeBuildUsageProjection, type NativeContextManifest, type NativeRunnerConnection, type PlanningReadinessSnapshot } from "@/lib/client/runner-v2";
 
@@ -141,11 +141,123 @@ function PlanningControls({ projection, connection, usage, onProjection }: { pro
   </section>;
 }
 
+function planStartTaskBadge(
+  status: string | undefined,
+  options: { isMidRunRevision: boolean; isAdded: boolean; isModified: boolean },
+): { label: string; className: string; showUpdatedTag: boolean } {
+  if (status === "done" || status === "accepted" || status === "integrated") {
+    return {
+      label: "Done",
+      className: "border-success/35 bg-success/15 text-success",
+      showUpdatedTag: options.isMidRunRevision && options.isModified,
+    };
+  }
+  if (status === "submitted" || status === "architect_review" || status === "approved" || status === "integrating") {
+    return {
+      label: "In review",
+      className: "border-warning/40 bg-warning-soft text-warning",
+      showUpdatedTag: options.isMidRunRevision && options.isModified,
+    };
+  }
+  if (status === "assigned" || status === "running" || status === "waiting_guidance") {
+    return {
+      label: "Building",
+      className: "border-primary/40 bg-primary/15 text-primary",
+      showUpdatedTag: options.isMidRunRevision && options.isModified,
+    };
+  }
+  if (status === "rejected" || status === "integration_resolution") {
+    return {
+      label: "Fixing",
+      className: "border-warning/40 bg-warning-soft text-warning",
+      showUpdatedTag: options.isMidRunRevision && options.isModified,
+    };
+  }
+  if (status === "failed") {
+    return {
+      label: "Failed",
+      className: "border-destructive/40 bg-destructive/15 text-destructive",
+      showUpdatedTag: options.isMidRunRevision && options.isModified,
+    };
+  }
+  if (status === "cancelled") {
+    return {
+      label: "Cancelled",
+      className: "border-border/60 bg-muted/60 text-muted-foreground",
+      showUpdatedTag: false,
+    };
+  }
+  if (options.isMidRunRevision && options.isAdded) {
+    return {
+      label: "New",
+      className: "border-primary/40 bg-primary/15 text-primary",
+      showUpdatedTag: false,
+    };
+  }
+  if (options.isMidRunRevision && options.isModified) {
+    return {
+      label: "Updated",
+      className: "border-warning/40 bg-warning-soft text-warning",
+      showUpdatedTag: false,
+    };
+  }
+  return {
+    label: "Queued",
+    className: "border-border/60 bg-background/60 text-muted-foreground",
+    showUpdatedTag: false,
+  };
+}
+
+function RevisionTaskChip({
+  taskId,
+  tone,
+  onSelectTask,
+}: {
+  taskId: string;
+  tone: "added" | "updated" | "removed";
+  onSelectTask?: (taskId: string) => void;
+}) {
+  const toneClass =
+    tone === "added"
+      ? "border-primary/40 bg-primary/15 text-primary hover:bg-primary/25"
+      : tone === "updated"
+        ? "border-warning/40 bg-warning-soft text-warning hover:bg-warning/20"
+        : "border-destructive/35 bg-destructive/10 text-destructive";
+  if (onSelectTask && tone !== "removed") {
+    return (
+      <button
+        type="button"
+        onClick={() => onSelectTask(taskId)}
+        className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium transition-colors ${toneClass}`}
+      >
+        {taskId}
+      </button>
+    );
+  }
+  return (
+    <span className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium ${toneClass}`}>
+      {taskId}
+    </span>
+  );
+}
+
 /**
  * Compact owner gate for the "Needs you" dock: the plan is ready and workers wait for an explicit
  * start. Shows what will run and starts exactly the displayed plan identity.
  */
-export function NativePlanStartCard({ projection, connection, onProjection }: { projection: NativeBuildProjection; connection?: NativeRunnerConnection; onProjection: (projection: NativeBuildProjection) => void }) {
+export function NativePlanStartCard({
+  projection,
+  connection,
+  onProjection,
+  onOpenPlan,
+  onSelectTask,
+}: {
+  projection: NativeBuildProjection;
+  connection?: NativeRunnerConnection;
+  onProjection: (projection: NativeBuildProjection) => void;
+  onOpenPlan?: () => void;
+  onSelectTask?: (taskId: string) => void;
+}) {
   const [readiness, setReadiness] = useState<PlanningReadinessSnapshot>();
   const [busy, setBusy] = useState(false), [message, setMessage] = useState("");
   const startKey = useRef(key("owner-start"));
@@ -162,21 +274,119 @@ export function NativePlanStartCard({ projection, connection, onProjection }: { 
     return () => abort.abort();
   }, [projection.runId, planRevisionId, connectionUrl, connectionToken]);
   const view = nativePlanningView(projection);
+  const summary = planRevisionSummary(projection);
+  const addedSet = new Set(summary.addedTaskIds);
+  const modifiedSet = new Set(summary.modifiedTaskIds);
   let start: ExplicitStartRequestV1 | undefined;
   try { start = readiness ? displayedPlanStart(readiness, startKey.current) : undefined; } catch { start = undefined; }
   const current = start && start.planRevisionId === planRevisionId;
   const review = view.planning?.coverageReview;
   const tasks = view.revision?.tasks ?? [];
+  const hasRevisionDiff =
+    summary.addedTaskIds.length > 0 ||
+    summary.modifiedTaskIds.length > 0 ||
+    summary.removedTaskIds.length > 0;
+
   return <div className="space-y-3 rounded-xl border border-warning/50 bg-warning-soft p-4 text-sm">
     <div>
-      <p className="font-semibold">Approve the plan to start workers</p>
+      <p className="font-semibold">
+        {summary.isMidRunRevision
+          ? `Approve revised plan (${planRevisionId ?? "—"})`
+          : "Approve the plan to start workers"}
+      </p>
       <p className="text-muted-foreground">
         Plan {planRevisionId ?? "—"} · {tasks.length} task{tasks.length === 1 ? "" : "s"} · {view.requirements.length} requirements
         {review ? ` · coverage reviewed by ${review.reviewerRuntimeId} (${review.independence.replaceAll("_", " ")})` : ""}
       </p>
     </div>
-    {tasks.length > 0 && <ol className="list-decimal space-y-1 pl-5">
-      {tasks.map((task) => <li key={task.id}>{task.outcome.user}{task.dependencies.length ? <span className="text-xs text-muted-foreground"> — after {task.dependencies.join(", ")}</span> : null}</li>)}
+    {summary.isMidRunRevision && (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-warning/40 bg-background/60 px-3 py-2 text-xs">
+        {summary.previousRevisionId && (
+          <span className="font-medium text-foreground">
+            Changes vs <span className="font-mono">{summary.previousRevisionId}</span>:
+          </span>
+        )}
+        {summary.addedTaskIds.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1">
+            <span className="text-muted-foreground">Added:</span>
+            {summary.addedTaskIds.map((taskId) => (
+              <RevisionTaskChip key={taskId} taskId={taskId} tone="added" onSelectTask={onSelectTask} />
+            ))}
+          </span>
+        )}
+        {summary.modifiedTaskIds.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1">
+            <span className="text-muted-foreground">Updated:</span>
+            {summary.modifiedTaskIds.map((taskId) => (
+              <RevisionTaskChip key={taskId} taskId={taskId} tone="updated" onSelectTask={onSelectTask} />
+            ))}
+          </span>
+        )}
+        {summary.removedTaskIds.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1">
+            <span className="text-muted-foreground">Removed:</span>
+            {summary.removedTaskIds.map((taskId) => (
+              <RevisionTaskChip key={taskId} taskId={taskId} tone="removed" />
+            ))}
+          </span>
+        )}
+        {!hasRevisionDiff && (
+          <span className="text-muted-foreground">Plan metadata or requirements updated</span>
+        )}
+        {summary.completedTaskCount > 0 && (
+          <span className="inline-flex items-center rounded-full border border-success/35 bg-success/15 px-2 py-0.5 text-[11px] font-medium text-success">
+            {summary.completedTaskCount} already done
+          </span>
+        )}
+      </div>
+    )}
+    {tasks.length > 0 && <ol className="space-y-1.5">
+      {tasks.map((task, index) => {
+        const badge = planStartTaskBadge(projection.tasks[task.id]?.status, {
+          isMidRunRevision: summary.isMidRunRevision,
+          isAdded: addedSet.has(task.id),
+          isModified: modifiedSet.has(task.id),
+        });
+        const rowContent = (
+          <>
+            <span className="w-4 shrink-0 text-right font-mono text-xs text-muted-foreground">{index + 1}.</span>
+            <span className="shrink-0 rounded border border-border/70 bg-background/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
+              {task.id}
+            </span>
+            <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${badge.className}`}>
+              {badge.label}
+            </span>
+            {badge.showUpdatedTag && (
+              <span className="shrink-0 rounded-full border border-warning/40 bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning">
+                Updated
+              </span>
+            )}
+            <span className="min-w-0 flex-1 text-foreground">
+              {task.outcome.user}
+              {task.dependencies.length > 0 && (
+                <span className="text-xs text-muted-foreground"> — after {task.dependencies.join(", ")}</span>
+              )}
+            </span>
+          </>
+        );
+        return (
+          <li key={task.id}>
+            {onSelectTask ? (
+              <button
+                type="button"
+                onClick={() => onSelectTask(task.id)}
+                className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-background/60"
+              >
+                {rowContent}
+              </button>
+            ) : (
+              <div className="flex items-start gap-2 rounded-lg px-2 py-1">
+                {rowContent}
+              </div>
+            )}
+          </li>
+        );
+      })}
     </ol>}
     {/* The missing owner start is what this card's button resolves; show only other blockers. */}
     {readiness?.blockers.filter((blocker) => !/explicit owner start/i.test(blocker)).map((blocker) => <p key={blocker} className="text-amber-700 dark:text-amber-300">{blocker}</p>)}
@@ -189,9 +399,19 @@ export function NativePlanStartCard({ projection, connection, onProjection }: { 
           .then((updated) => onProjection(updated))
           .catch((error: unknown) => { startKey.current = key("owner-start"); setMessage(`${error instanceof Error ? error.message : "Start failed."} Refresh and try again.`); })
           .finally(() => setBusy(false));
-      }}>{busy ? "Starting…" : "Start this plan"}</Button>
+      }}>{busy ? "Starting…" : summary.isMidRunRevision ? "Approve & continue" : "Start this plan"}</Button>
       {!readiness && !message && <LoadingNotice compact label="Checking plan readiness" since={loadingSince} />}
-      <span className="text-xs text-muted-foreground">Full requirements, phases, and source are in Overview → planning.</span>
+      {onOpenPlan ? (
+        <button
+          type="button"
+          onClick={onOpenPlan}
+          className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+        >
+          View full plan →
+        </button>
+      ) : (
+        <span className="text-xs text-muted-foreground">Full requirements, phases, and source are in Activity → Planning.</span>
+      )}
     </div>
   </div>;
 }

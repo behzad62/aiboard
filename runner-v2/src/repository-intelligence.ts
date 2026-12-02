@@ -40,6 +40,12 @@ export interface RepositorySnapshot {
 export interface RepositorySnapshotOptions {
   includeIgnored?: boolean;
   maxEntries?: number;
+  /** Optional workspace-relative POSIX path prefix to scope the snapshot before maxEntries slicing and file inspection. */
+  pathPrefix?: string;
+  /** When false, skip reading file prefixes for kind/language classification (used by fs.list). Defaults to true. */
+  classify?: boolean;
+  /** Optional predicate on workspace-relative POSIX path: when false, skip file lstat/prefix reads for that entry. */
+  classifyPath?: (relativePath: string) => boolean;
 }
 
 export interface RepositoryManifestOptions extends RepositorySnapshotOptions {
@@ -92,58 +98,58 @@ export class RepositoryIntelligence {
       1,
       DEFAULT_MAX_ENTRIES,
     );
+    const pathPrefix = normalizePrefixOption(options.pathPrefix);
+    const classify = options.classify !== false;
     throwIfAborted(signal);
 
-    const repositoryCheck = await this.execute({
+    const pathspecArgs = pathPrefix
+      ? ["--", `${process.platform === "win32" ? ":(icase,literal)" : ":(literal)"}${containedRelativePrefix(workspaceRoot, pathPrefix)}`]
+      : [];
+
+    const listed = await this.execute({
       cwd: workspaceRoot,
-      args: ["rev-parse", "--is-inside-work-tree"],
+      args: ["ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard", ...pathspecArgs],
       allowFailure: true,
-      maxOutputBytes: 16 * 1024,
+      maxOutputBytes: 8 * 1024 * 1024,
     });
-    if (repositoryCheck.exitCode !== 0) {
-      if (!/not a git repository/i.test(repositoryCheck.stderr)) {
-        const detail = repositoryCheck.stderr.trim() || repositoryCheck.stdout.trim();
-        throw new Error(`Repository scan failed: ${detail || "git rev-parse failed"}`);
+    if (listed.exitCode !== 0) {
+      if (!/not a git repository/i.test(listed.stderr)) {
+        const detail = listed.stderr.trim() || listed.stdout.trim();
+        throw new Error(`Repository scan failed: ${detail || "git ls-files failed"}`);
       }
-      return await this.filesystemSnapshot(workspaceRoot, maxEntries, signal);
+      return await this.filesystemSnapshot(workspaceRoot, maxEntries, signal, pathPrefix, classify, options.classifyPath);
     }
 
     const states = new Map<string, RepositoryGitState>();
-    await collectGitPaths(this.execute, workspaceRoot, ["ls-files", "-z"], "tracked", states);
-    await collectGitPaths(
-      this.execute,
-      workspaceRoot,
-      ["ls-files", "-z", "--others", "--exclude-standard"],
-      "untracked",
-      states,
-    );
+    recordTaggedGitPaths(workspaceRoot, listed.stdout, states);
     if (options.includeIgnored === true) {
+      const ignoredStates = new Map<string, RepositoryGitState>();
       await collectGitPaths(
-      this.execute,
+        this.execute,
         workspaceRoot,
-        ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
+        ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", ...pathspecArgs],
         "ignored",
-        states,
+        ignoredStates,
       );
+      for (const [path, state] of ignoredStates) if (!states.has(path)) states.set(path, state);
     }
 
-    const sortedPaths = [...states.keys()].sort((left, right) =>
+    const allPaths = [...states.keys()];
+    const scopedPaths = pathPrefix
+      ? allPaths.filter((path) => matchesPathPrefix(path, pathPrefix))
+      : allPaths;
+    const sortedPaths = scopedPaths.sort((left, right) =>
       left.localeCompare(right),
     );
     const selected = sortedPaths.slice(0, maxEntries);
-    const entries: RepositoryEntry[] = [];
-    for (const path of selected) {
-      throwIfAborted(signal);
-      const absolutePath = containedPath(workspaceRoot, path);
-      const details = await lstat(absolutePath);
-      if (!details.isFile()) continue;
-      entries.push(await classifyEntry(
-        absolutePath,
-        path,
-        states.get(path) ?? "untracked",
-        details.size,
-      ));
-    }
+    const entries = await inspectSelectedEntries(
+      workspaceRoot,
+      selected,
+      (path) => states.get(path) ?? "untracked",
+      classify,
+      signal,
+      options.classifyPath,
+    );
 
     return {
       root: workspaceRoot,
@@ -202,6 +208,9 @@ export class RepositoryIntelligence {
     root: string,
     maxEntries: number,
     signal?: AbortSignal,
+    pathPrefix?: string,
+    classify = true,
+    classifyPath?: (relativePath: string) => boolean,
   ): Promise<RepositorySnapshot> {
     const paths: string[] = [];
     let truncated = false;
@@ -224,22 +233,101 @@ export class RepositoryIntelligence {
         }
       }
     };
-    await walk(root);
-
-    const entries: RepositoryEntry[] = [];
-    for (const path of paths) {
-      const absolutePath = containedPath(root, path);
-      const details = await lstat(absolutePath);
-      entries.push(await classifyEntry(
-        absolutePath,
-        path,
-        "not_applicable",
-        details.size,
-      ));
+    const startPath = pathPrefix ? containedPath(root, pathPrefix) : root;
+    let startDetails;
+    try {
+      startDetails = await lstat(startPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { root, source: "filesystem", entries: [], truncated: false };
+      }
+      throw error;
     }
+    if (startDetails.isFile()) {
+      paths.push(displayPath(root, startPath));
+    } else if (startDetails.isDirectory()) {
+      await walk(startPath);
+    }
+
+    const entries = await inspectSelectedEntries(
+      root,
+      paths,
+      () => "not_applicable",
+      classify,
+      signal,
+      classifyPath,
+    );
     entries.sort((left, right) => left.path.localeCompare(right.path));
     return { root, source: "filesystem", entries, truncated };
   }
+}
+
+const ENTRY_INSPECTION_CONCURRENCY = 32;
+
+function normalizePrefixOption(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  if (!cleaned || cleaned === ".") return undefined;
+  return cleaned;
+}
+
+function matchesPathPrefix(candidate: string, prefix: string): boolean {
+  if (process.platform === "win32") {
+    const lowerCandidate = candidate.toLowerCase();
+    const lowerPrefix = prefix.toLowerCase();
+    return lowerCandidate === lowerPrefix || lowerCandidate.startsWith(`${lowerPrefix}/`);
+  }
+  return candidate === prefix || candidate.startsWith(`${prefix}/`);
+}
+
+async function inspectSelectedEntries(
+  workspaceRoot: string,
+  selected: readonly string[],
+  stateFor: (path: string) => RepositoryGitState,
+  classify: boolean,
+  signal?: AbortSignal,
+  classifyPath?: (relativePath: string) => boolean,
+): Promise<RepositoryEntry[]> {
+  const results = new Array<RepositoryEntry | undefined>(selected.length);
+  for (let start = 0; start < selected.length; start += ENTRY_INSPECTION_CONCURRENCY) {
+    throwIfAborted(signal);
+    const end = Math.min(selected.length, start + ENTRY_INSPECTION_CONCURRENCY);
+    await Promise.all(
+      selected.slice(start, end).map(async (path, offset) => {
+        throwIfAborted(signal);
+        if (classifyPath && !classifyPath(path)) {
+          results[start + offset] = {
+            path,
+            gitState: stateFor(path),
+            kind: "other",
+            byteLength: 0,
+            classificationReasons: [],
+          };
+          return;
+        }
+        const absolutePath = containedPath(workspaceRoot, path);
+        const details = await lstat(absolutePath);
+        if (!details.isFile()) return;
+        if (!classify) {
+          results[start + offset] = {
+            path,
+            gitState: stateFor(path),
+            kind: "other",
+            byteLength: details.size,
+            classificationReasons: [],
+          };
+          return;
+        }
+        results[start + offset] = await classifyEntry(
+          absolutePath,
+          path,
+          stateFor(path),
+          details.size,
+        );
+      }),
+    );
+  }
+  return results.filter((entry): entry is RepositoryEntry => entry !== undefined);
 }
 
 function parseCursor(value: string | undefined): number {
@@ -299,6 +387,30 @@ function sortedRecord(input: Record<string, number>): Record<string, number> {
   return Object.fromEntries(
     Object.entries(input).sort(([left], [right]) => left.localeCompare(right)),
   );
+}
+
+function containedRelativePrefix(root: string, pathPrefix: string): string {
+  const normalized = normalizeRepositoryPath(pathPrefix);
+  containedPath(root, normalized);
+  return normalized;
+}
+
+function recordTaggedGitPaths(
+  root: string,
+  stdout: string,
+  target: Map<string, RepositoryGitState>,
+): void {
+  for (const rawEntry of stdout.split("\0")) {
+    if (!rawEntry) continue;
+    if (rawEntry.length < 3 || rawEntry[1] !== " ") {
+      throw new Error(`Unexpected git ls-files -t entry: ${rawEntry.slice(0, 80)}`);
+    }
+    const state: RepositoryGitState = rawEntry[0] === "?" ? "untracked" : "tracked";
+    const path = normalizeRepositoryPath(rawEntry.slice(2));
+    containedPath(root, path);
+    const existing = target.get(path);
+    if (!existing || precedence(state) < precedence(existing)) target.set(path, state);
+  }
 }
 
 async function collectGitPaths(

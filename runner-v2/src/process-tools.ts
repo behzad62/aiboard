@@ -278,7 +278,7 @@ function runFailure(outcome: GenericProcessResult["outcome"], timeoutMs: number,
     return { code: "process_cleanup_failed", message: `Process launch failed: ${cleanup.detail}` };
   switch (outcome) {
     case "launch_failed": return { code: "process_start_failed", message: "Process launch was not proven." };
-    case "timed_out": return { code: "process_timeout", message: `Process exceeded ${timeoutMs} ms.` };
+    case "timed_out": return { code: "process_timeout", message: `Process exceeded ${timeoutMs} ms. For long one-shot tests, typechecks, or builds that should produce durable evidence, prefer run_evidence_command with an explicit timeoutMs.` };
     case "cancelled": return { code: "process_cancelled", message: "Process was cancelled." };
     case "cleanup_failed": return { code: "process_cleanup_failed", message: "Process cleanup could not be verified." };
     default: return undefined;
@@ -320,7 +320,7 @@ async function executeSession(input: ProcessInput, context: ToolExecutionContext
     const outcome = await support.sessions.run({ name: input.shellSession!, shell: input.shell as SessionShell, script: input.script!, timeoutMs,
       ...(input.cwd !== undefined ? { cwd: resolve(context.workspacePath!, input.cwd) } : {}), ...(input.env ? { env: input.env } : {}) }, context);
     const failure = outcome.error ?? (outcome.timedOut
-      ? { code: "process_timeout", message: `Command exceeded ${timeoutMs} ms${outcome.ended ? "." : "; the session stopped it and kept its state."} A longer job belongs in process.start.` }
+      ? { code: "process_timeout", message: `Command exceeded ${timeoutMs} ms${outcome.ended ? "." : "; the session stopped it and kept its state."} For one-shot builds, typechecks, or test suites, use run_evidence_command with an explicit timeoutMs (up to 30m); reserve process.start strictly for background servers/daemons.` }
       : undefined);
     const moved = outcome.cwd !== undefined && !samePath(outcome.cwd, context.workspacePath!);
     return await presentRun(input, context, {

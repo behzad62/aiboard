@@ -14,6 +14,7 @@ import test from "node:test";
 
 import { BuildRuntime, MANDATORY_CHECK_TOOL_MISSING_PAUSE } from "../src/build-runtime.js";
 import { mandatoryProjectCheckTools, missingCheckTools } from "../src/check-tool-lookup.js";
+import { selectDeliveryCategoryCommands } from "../src/delivery-execution.js";
 import {
   isNextStaticExportConfig,
   readProjectValidationConfig,
@@ -704,4 +705,30 @@ test("the final check pauses for the owner when a mandatory check's tool is miss
     evidence.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("VF3: delivery boundary checks prefer declared aiboard-validation.json checks over auto-detected package.json scripts", () => {
+  const profile: FinalVerificationExecutionProfile = {
+    ...emptyFinalVerificationProfile("a".repeat(40)),
+    commands: {
+      build: [{ label: "package build", executable: "npm", args: ["run", "build"] }],
+      tests: [{ label: "package tests", executable: "npm", args: ["run", "test"] }],
+    },
+    projectChecks: [
+      { ...TYPECHECK, id: "typecheck-runner-v2", label: "Type-check Runner V2", kind: "build", run: { executable: "npm", args: ["run", "typecheck:runner-v2"] } },
+      { ...TYPECHECK, id: "typecheck-web", label: "Type-check the web app", kind: "build", run: { executable: "npx", args: ["--no", "--", "tsc", "--noEmit"] } },
+    ],
+  };
+  const selectedBuild = selectDeliveryCategoryCommands(profile, "build");
+  assert.deepEqual(
+    selectedBuild.commands?.map((c) => c.label),
+    ["Type-check Runner V2", "Type-check the web app"],
+    "declared kind:build checks take precedence over auto-detected package.json#scripts.build",
+  );
+  const selectedTests = selectDeliveryCategoryCommands(profile, "tests");
+  assert.deepEqual(
+    selectedTests.commands?.map((c) => c.label),
+    ["package tests"],
+    "categories without declared checks still fall back to detected package.json scripts",
+  );
 });

@@ -50,6 +50,7 @@ import {
   V2_AGENTS_SECTION_BODY,
   V2_CLAUDE_POINTER_LINE,
 } from "./project-docs.js";
+import { integrationDependencyBlockReason } from "./task-graph.js";
 import {
   clearContextRecordingSuspension,
   ContextManifestRecordingError,
@@ -171,6 +172,11 @@ import {
   type TaskSchedulerOptions,
   type WorkerRuntimeDriver,
 } from "./task-scheduler.js";
+import { assignmentMatchesTask } from "./task-resource-claims.js";
+import type {
+  ReclaimTaskWorkspacesInput,
+  ReclaimTaskWorkspacesResult,
+} from "./workspace-manager.js";
 import { ToolRegistry } from "./tool-registry.js";
 import { redactSensitiveText } from "./sensitive-redaction.js";
 import { buildFinalVerificationPlanPrefill, buildVerificationPlanPrefillV2, type FinalVerificationExecutionProfile } from "./final-verification-profile.js";
@@ -474,6 +480,9 @@ export interface BuildRuntimeOptions {
    */
   resourceCapacity?: TaskSchedulerOptions["resourceCapacity"];
   workspaceFor: TaskSchedulerOptions["workspaceFor"];
+  reclaimTaskWorkspaces?: (
+    input: ReclaimTaskWorkspacesInput,
+  ) => Promise<ReclaimTaskWorkspacesResult>;
   maxTaskAttempts?: number;
   architectId?: string;
   clock?: () => string;
@@ -997,6 +1006,8 @@ export class BuildRuntime {
   private readonly repairApproachAvailable: boolean;
   private readonly flakyIsolation: BuildRuntimeOptions["flakyIsolation"];
   private readonly cleanupAfterAttempt: BuildRuntimeOptions["cleanupAfterAttempt"];
+  private readonly reclaimTaskWorkspaces?: BuildRuntimeOptions["reclaimTaskWorkspaces"];
+  private lastWorkspaceReclaimSignature?: string;
   private readonly reviewOutcomeRecorder: BuildRuntimeOptions["reviewOutcomeRecorder"];
   private readonly architectLifecycleProbe?: BuildRuntimeOptions["architectLifecycleProbe"];
   private readonly planningSourceReader?: PlanningSourceReader;
@@ -1068,6 +1079,7 @@ export class BuildRuntime {
     this.repairApproachAvailable = options.repairApproachAvailable ?? true;
     this.flakyIsolation = options.flakyIsolation;
     this.cleanupAfterAttempt = options.cleanupAfterAttempt;
+    this.reclaimTaskWorkspaces = options.reclaimTaskWorkspaces;
     this.reviewOutcomeRecorder = options.reviewOutcomeRecorder;
     this.architectLifecycleProbe = options.architectLifecycleProbe;
     this.planningSourceReader = options.planningSourceReader;
@@ -1238,6 +1250,7 @@ export class BuildRuntime {
     if (this.lifecycleController.signal.aborted) {
       this.lifecycleController = new AbortController();
     }
+    this.lastWorkspaceReclaimSignature = undefined;
     // C2a: a failed kernel snapshot pauses the handoff instead of blocking it;
     // the owner's resume retries the commit. C2b (N2): the exemption is
     // "docs v2, handoff requested, no snapshot for the current stop", not
@@ -1879,6 +1892,9 @@ export class BuildRuntime {
     projection = events.length === 0
       ? emptyProjection(this.runId)
       : rebuildSchedulerProjection(events);
+    if (projection.status === "running") {
+      await this.maybeReclaimTaskWorkspaces(projection);
+    }
     // VF1: before this step's work, the inventory of this epoch (the run's
     // start, then each resume), so the first planning turn sees one and a
     // resumed run sees a fresh one.
@@ -2064,6 +2080,28 @@ export class BuildRuntime {
       return this.afterArchitect("completion_decision_required");
     }
 
+    const staleCandidate = firstStaleBaselineCandidate(projection);
+    if (staleCandidate && projection.integrationRevision) {
+      this.store.append({
+        runId: this.runId,
+        type: "task.transitioned",
+        occurredAt: this.clock(),
+        actor: { role: "runner", id: "build-runtime" },
+        idempotencyKey: `rebase:${staleCandidate.id}:${staleCandidate.attempt}:${projection.integrationRevision}`,
+        payload: {
+          taskId: staleCandidate.id,
+          status: "planned",
+          patch: {
+            attemptLimit: Math.max(
+              staleCandidate.attemptLimit ?? this.maxTaskAttempts,
+              staleCandidate.attempt + 1,
+            ),
+          },
+        },
+      });
+      return { status: "progressed", action: "task_rebase_planned" };
+    }
+
     const submitted = firstTask(projection, "submitted");
     if (submitted?.changeSetId) {
       // T6a: a new-policy submission reaches the Architect only after its
@@ -2078,17 +2116,7 @@ export class BuildRuntime {
       return this.afterArchitect("review_required");
     }
 
-    const approved = firstTask(projection, "approved");
-    if (approved?.changeSetId) {
-      await this.runArchitect({
-        type: "integration_approval_required",
-        taskId: approved.id,
-        changeSetId: approved.changeSetId,
-      }, projection);
-      return this.afterArchitect("integration_approval_required");
-    }
-
-    const integrating = firstTask(projection, "integrating");
+    const integrating = firstIntegrationEligibleTask(projection, "integrating");
     if (integrating?.changeSetId) {
       const result = await this.integrationDriver.integrate({
         runId: this.runId,
@@ -2135,6 +2163,16 @@ export class BuildRuntime {
         },
       });
       return { status: "progressed", action: `integration_${result.status}` };
+    }
+
+    const approved = firstIntegrationEligibleTask(projection, "approved");
+    if (approved?.changeSetId) {
+      await this.runArchitect({
+        type: "integration_approval_required",
+        taskId: approved.id,
+        changeSetId: approved.changeSetId,
+      }, projection);
+      return this.afterArchitect("integration_approval_required");
     }
 
     const acceptance = await this.advanceDeliveryAcceptance(projection);
@@ -2255,6 +2293,7 @@ export class BuildRuntime {
     await this.scheduler.awaitIdle();
     if (this.projection().lastSequence > sequenceBeforeWorkers) {
       await this.recordCleanupSearch("task_attempt", this.workerSessionIdsSince(sequenceBeforeWorkers));
+      await this.maybeReclaimTaskWorkspaces(this.projection());
     }
     const afterWorkers = this.projection();
     if (afterWorkers.status === "paused") {
@@ -4683,6 +4722,21 @@ export class BuildRuntime {
     const sequenceBefore = this.store.readRun(this.runId).at(-1)?.sequence ?? 0;
     const providerRetryDeadlineMs = this.providerRetryDeadlineMs?.();
     const tools = new ToolRegistry();
+    // Once a non-plan_only run has entered execution (a plan revision has been ready or tasks exist),
+    // keep the Architect lifecycle tool list stable across mode transitions (guidance_required,
+    // mid-execution plan_required / patch_planning_plan, review_required, delivery_boundary_failed,
+    // verifier_repair_plan_required, final_verification_*, user_guidance_required). Anthropic caches
+    // `tools -> system -> messages`, so adding or removing any tool between turns invalidates 100%
+    // of the prompt cache. Each tool still enforces its exact state preconditions inside execute().
+    const hasReachedExecution =
+      projection.planRevision > 0 ||
+      Object.keys(projection.tasks).length > 0 ||
+      readyPlanIdentity(projection) !== undefined;
+    const stableExecutionTools =
+      this.runPolicy !== "plan_only" &&
+      !isAnsweredRun(projection) &&
+      reason.type !== "context_recording_decision_required" &&
+      hasReachedExecution;
     const created = this.bindProjectDocCommit(createArchitectTools({
       store: this.store,
       clock: this.clock,
@@ -4697,19 +4751,19 @@ export class BuildRuntime {
           ? readyPlanIdentity(projection) !== undefined || isAnsweredRun(projection)
           : projection.planRevision > 0),
       finalVerificationPlanAvailable:
-        reason.type === "final_verification_plan_required",
+        stableExecutionTools || reason.type === "final_verification_plan_required",
       finalVerificationReviewAvailable:
-        reason.type === "final_verification_review_required",
+        stableExecutionTools || reason.type === "final_verification_review_required",
       finalVerificationRepairPlanAvailable:
-        reason.type === "final_verification_repair_plan_required",
+        stableExecutionTools || reason.type === "final_verification_repair_plan_required",
       verifierRepairPlanAvailable:
-        reason.type === "verifier_repair_plan_required",
+        stableExecutionTools || reason.type === "verifier_repair_plan_required",
       // T6b repair: the approach/blocker tools are non-terminal, so every
       // non-answer turn carries them; dispatch still needs a live decision.
       repairApproachAvailable: this.repairApproachAvailable,
       repairProjectId: this.projectId ?? this.runId,
       deliveryBoundaryResolutionAvailable:
-        reason.type === "delivery_boundary_failed",
+        stableExecutionTools || reason.type === "delivery_boundary_failed",
       planCritiqueResolutionAvailable:
         projection.planCritique?.current?.status === "submitted",
       architectAction: {
@@ -4733,17 +4787,23 @@ export class BuildRuntime {
             triageTools: true,
           }
         : {}),
-      // T3a repair (B1b): in planning state the legacy plan/task tools are
-      // not offered. False for legacy runs and once a plan is ready.
-      ...(isPlanningState(projection) ? { planningState: true as const } : {}),
+      // T3a repair (B1b): during initial planning (before any plan has been ready)
+      // the legacy plan/task tools are not offered. Once execution has started,
+      // keep the tool surface stable across mid-execution plan revisions; each
+      // legacy tool still refuses via newPolicyPlanNotReady while unready.
+      ...(isPlanningState(projection) && !stableExecutionTools
+        ? { planningState: true as const }
+        : {}),
       // T9 (EP39): on the answer path no mutation lifecycle tool is offered.
       ...(isAnsweredRun(projection) ? { answerPath: true as const } : {}),
       // T9 repair cycle 1 (B3): a new-policy triage/answer/planning turn with
       // guidance pending also offers the acknowledgement, so the gate's
-      // refusal is actionable in the same turn. Legacy turns are untouched.
-      ...(reason.type === "plan_required" &&
-        projection.planningPolicyVersion === 1 &&
-        firstPendingUserGuidance(projection)
+      // refusal is actionable in the same turn. During execution, keep it
+      // registered for cache stability (execute() enforces pending guidance).
+      ...(stableExecutionTools ||
+        (reason.type === "plan_required" &&
+          projection.planningPolicyVersion === 1 &&
+          firstPendingUserGuidance(projection))
         ? { acknowledgeGuidanceAvailable: true as const }
         : {}),
       ...(this.finalVerificationProfileFor
@@ -5007,6 +5067,7 @@ export class BuildRuntime {
           idempotencyKey: `delivery-acceptance:${task.id}:${action.boundary.boundaryId}`,
           payload: { taskId: task.id, reviewId: review.reviewId, boundaryId: action.boundary.boundaryId },
         });
+        await this.maybeReclaimTaskWorkspaces(this.projection());
         return { status: "progressed", action: "task_acceptance_recorded" };
       }
       if (action.type === "architect") {
@@ -6271,6 +6332,26 @@ export class BuildRuntime {
   }
 
 
+  private async maybeReclaimTaskWorkspaces(projection: SchedulerProjection): Promise<void> {
+    if (!this.reclaimTaskWorkspaces || projection.status !== "running") return;
+    const plan = planTaskWorkspaceReclamation(projection);
+    if (plan.reclaimableTaskIds.size === 0 && (plan.supersededTaskIds?.size ?? 0) === 0) return;
+    const signature = JSON.stringify([
+      [...plan.reclaimableTaskIds].sort(),
+      [...(plan.supersededTaskIds ?? [])].sort(),
+      [...plan.retainPaths].sort(),
+      [...(plan.protectedTaskIds ?? [])].sort(),
+    ]);
+    if (signature === this.lastWorkspaceReclaimSignature) return;
+    try {
+      const result = await this.reclaimTaskWorkspaces(plan);
+      this.lastWorkspaceReclaimSignature = result.skipped.length === 0 ? signature : undefined;
+    } catch {
+      // Mid-run reclamation is best-effort; run-end cleanup remains authoritative.
+      this.lastWorkspaceReclaimSignature = undefined;
+    }
+  }
+
   private async recordCleanupSearch(trigger: "task_attempt" | "verification", sessionIds?: readonly string[]): Promise<void> {
     // T6b (OA-17) binds new-policy runs; legacy runs keep P6.5 behavior.
     if (this.projection().planningPolicyVersion !== 1) return;
@@ -6314,6 +6395,97 @@ function firstTask(
   return Object.values(projection.tasks)
     .filter((task) => task.status === status)
     .sort((left, right) => left.id.localeCompare(right.id))[0];
+}
+
+function firstIntegrationEligibleTask(
+  projection: SchedulerProjection,
+  status: "approved" | "integrating"
+): BuildTask | undefined {
+  const allTasks = Object.values(projection.tasks);
+  return allTasks
+    .filter(
+      (task) =>
+        task.status === status &&
+        integrationDependencyBlockReason(allTasks, task.id) === undefined
+    )
+    .sort((left, right) => left.id.localeCompare(right.id))[0];
+}
+
+function firstStaleBaselineCandidate(
+  projection: SchedulerProjection,
+): BuildTask | undefined {
+  const currentIntegrationRevision = projection.integrationRevision;
+  if (!currentIntegrationRevision) return undefined;
+  const allTasks = Object.values(projection.tasks);
+  return allTasks
+    .filter(
+      (task) =>
+        (task.status === "submitted" || task.status === "approved") &&
+        task.workspaceBaselineRevision !== undefined &&
+        task.workspaceBaselineRevision !== currentIntegrationRevision &&
+        integrationDependencyBlockReason(allTasks, task.id) === undefined,
+    )
+    .sort((left, right) => left.id.localeCompare(right.id))[0];
+}
+
+/**
+ * Classifies which task worktrees can be safely reclaimed mid-run without touching
+ * any active, resumable, reviewing, claimed, or unproven-stop worktree.
+ */
+export function planTaskWorkspaceReclamation(
+  projection: SchedulerProjection,
+): ReclaimTaskWorkspacesInput {
+  const reclaimableTaskIds = new Set<string>();
+  const retainPaths = new Set<string>();
+  const protectedTaskIds = new Set<string>();
+  const supersededTaskIds = new Set<string>();
+
+  for (const taskId of Object.keys(projection.unprovenWorkerStops ?? {})) {
+    protectedTaskIds.add(taskId);
+  }
+  const tasks = Object.values(projection.tasks);
+  for (const task of tasks) {
+    if (task.status === "running" || task.status === "assigned") {
+      protectedTaskIds.add(task.id);
+    }
+  }
+  for (const entry of Object.values(projection.planning?.assignments ?? {})) {
+    const claim = entry.claim;
+    if (claim.state !== "claimed") continue;
+    if (claim.branchOrWorktree) retainPaths.add(claim.branchOrWorktree);
+    protectedTaskIds.add(claim.packetId);
+    for (const task of tasks) {
+      if (assignmentMatchesTask(claim.packetId, task.id)) {
+        protectedTaskIds.add(task.id);
+      }
+    }
+  }
+
+  for (const task of tasks) {
+    if (task.kind === "final_verification") continue;
+    const terminalReclaimable =
+      task.status === "cancelled" ||
+      (projection.planningPolicyVersion === 1
+        ? projection.delivery?.taskAcceptances[task.id] !== undefined
+        : task.status === "integrated");
+    if (terminalReclaimable && !protectedTaskIds.has(task.id)) {
+      reclaimableTaskIds.add(task.id);
+      continue;
+    }
+    if (task.workspacePath) {
+      retainPaths.add(task.workspacePath);
+      if (!protectedTaskIds.has(task.id)) {
+        supersededTaskIds.add(task.id);
+      }
+    }
+  }
+
+  return {
+    reclaimableTaskIds,
+    retainPaths,
+    protectedTaskIds,
+    supersededTaskIds,
+  };
 }
 
 function firstMatchingArchitectActionEvent(

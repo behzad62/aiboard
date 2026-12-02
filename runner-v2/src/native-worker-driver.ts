@@ -23,7 +23,7 @@ import type { McpManager } from "./mcp-tools.js";
 import type { SqlitePermissionStore } from "./permission-store.js";
 import type { ManagedProcessService } from "./managed-process.js";
 import { BudgetedAgentModel, type ModelCostEstimator } from "./budgeted-model.js";
-import { ContextAssembler, type ContextLimits } from "./context-assembler.js";
+import { ContextAssembler, splitStaticInstructionSections, type ContextLimits } from "./context-assembler.js";
 import { recordContextPack, type ContextManifestStore } from "./context-manifest-store.js";
 import type { CapabilityRegistry } from "./capability-registry.js";
 import type { PermissionProfile } from "./contracts.js";
@@ -56,7 +56,11 @@ import type {
 import { AgentCleanupUnverifiedError, errorMessage, isProcessStopUnprovenError, boundedText } from "./process-stop-proof.js";
 import type { ToolInvocationLedger } from "./tool-ledger.js";
 import { ForeignHistoryError, type TaskWorkspace, type WorkspaceManager } from "./workspace-manager.js";
-import { runWorkerTask, workerSubmissionContext } from "./worker-runtime.js";
+import {
+  buildWorkerPriorReviewFeedback,
+  runWorkerTask,
+  workerSubmissionContext,
+} from "./worker-runtime.js";
 import type { ChangeSet } from "./change-set.js";
 import {
   proveCliStop,
@@ -142,8 +146,9 @@ export function buildWorkerSystemPrompt(criterionIds: readonly string[] = []): s
     "You are an AIBoard native worker. Use tools and finish with submit_task.",
     "Batch independent read-only tool calls in one turn when that reduces model round trips.",
     "Keep command output narrow: prefer native search/read tools and targeted ranges over broad file dumps.",
+    "Move from inspection to editing promptly well within your turn budget (target <15 turns before first edit; prolonged read-only research without workspace edits triggers stall warnings at 20 turns and suspends at 35). If the isolated worktree needs dependencies installed to run tests, check and install them once early rather than near the turn limit.",
     "`docs/project/**` is maintained only by the Architect. Do not edit it; a change there makes your submission fail integration. Put decisions or state worth recording in your submit_task summary.",
-    "Before every submit_task, record task-relevant durable evidence. Use run_evidence_command for command facts; browser snapshot, screenshot, and events tools record browser facts automatically. The Architect decides whether the evidence is sufficient.",
+    "Before every submit_task, record fresh task-relevant durable evidence AFTER your final edit (stale criterion evidence captured before your last edit is refused by submit_task). Use run_evidence_command with an explicit timeoutMs suited to the command (default 120000 ms, up to 1800000 ms) for all one-shot tests, typechecks, and builds — NEVER use process.start or a 90s shell session for one-shot test suites. Reserve process.start strictly for background servers/daemons. The Architect decides whether the evidence is sufficient.",
     ...(criterionIds.length > 0
       ? [
           `Submit one criterionEvidenceLinks entry for every acceptance criterion (${criterionIds.join(", ")}). Cite the durable evidence ID and only its recorded artifact hashes; the runner binds the mapping to this task attempt.`,
@@ -401,6 +406,37 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
       assignment.workerId,
       persistedAssignment?.sessionId
     );
+    if (runtimeId) {
+      const persistedModel = this.options.models.get(runtimeId);
+      const persistedCandidate = this.candidateById.get(runtimeId);
+      const persistedCli = this.cliRuntime(runtimeId);
+      // If a crew change retired the persisted runtime and its config/model is no longer present,
+      // hand off to a configured worker runtime instead of trapping the Build in an unrecoverable
+      // runtime_unavailable pause loop.
+      if (!persistedCandidate || (!persistedModel && !persistedCli)) {
+        const selection = this.options.router.selectWorker(
+          assignment.task.requiredCapabilities,
+          new Set([runtimeId]),
+          workerSelectionPreference(
+            rebuildSchedulerProjection(this.options.schedulerStore.readRun(assignment.runId)),
+            assignment.task.id,
+          ),
+        );
+        if (selection.status === "assigned") {
+          const previousRuntimeId = runtimeId;
+          runtimeId = selection.runtime.runtimeId;
+          this.assignRuntime(
+            assignment,
+            runtimeId,
+            sessionId,
+            workerHandoffCause(previousRuntimeId, {
+              kind: "provider_unavailable",
+              message: `Assigned runtime ${previousRuntimeId} is no longer configured after crew change.`,
+            }),
+          );
+        }
+      }
+    }
     if (!runtimeId) {
       const selection = this.options.router.selectWorker(
         assignment.task.requiredCapabilities,
@@ -444,6 +480,31 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
               type: "failed",
               reason: `repair_contract_unresolvable: repair ${task.id} lists no dependency on an integrated task, so it has no task contract to run under. Use revise_task to set its dependencies to the integrated task(s) whose delivered work it repairs.`,
             };
+          }
+          if (error.resolution === "scheduler_contract_mismatch" && task) {
+            const contractResolution = resolveTaskContractReference(projection, assignment.task.id);
+            if (contractResolution.status === "current" && contractResolution.ref.taskId === assignment.task.id) {
+              const normalizeCriteria = (values: readonly { id: string; text: string }[]) =>
+                values.map(({ id, text }) => ({ id, text })).sort((left, right) => left.id.localeCompare(right.id));
+              const mismatchedFields: string[] = [];
+              if (task.objective !== contractResolution.contract.outcome.user) mismatchedFields.push("objective");
+              if (
+                !isDeepStrictEqual(
+                  normalizeCriteria(task.acceptanceCriteria ?? []),
+                  normalizeCriteria(contractResolution.contract.acceptance.criteria)
+                )
+              ) {
+                mismatchedFields.push("acceptanceCriteria");
+              }
+              const fieldLabel = mismatchedFields.length > 0 ? mismatchedFields.join(" and ") : "objective or acceptanceCriteria";
+              return {
+                type: "failed",
+                reason:
+                  `scheduler_contract_mismatch: task ${task.id}'s ${fieldLabel} no longer matches its accepted plan contract ` +
+                  `(${contractResolution.ref.revisionId}). Call revise_task (omitting objective/acceptanceCriteria or passing the exact contract values) ` +
+                  `to restore the task to the accepted plan contract, or use patch_planning_plan to revise the contract.`,
+              };
+            }
           }
           return { type: "paused", reason: `missing_task_contract:${error.resolution}` };
         }
@@ -585,6 +646,20 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
             clock: this.clock,
           })
         : model!;
+      const workerContextSplit = splitStaticInstructionSections(context.pack.text);
+      const workerStaticInstructions =
+        sessionEventCount === 0 && workerContextSplit.staticInstructions && workerContextSplit.dynamicText
+          ? workerContextSplit.staticInstructions
+          : undefined;
+      const recoveredHasSystemInstructions =
+        sessionEventCount > 0 &&
+        (await this.options.sessions.load(sessionId)).checkpoint?.messages.some(
+          (message) => message.role === "system" && message.id === "worker-instructions"
+        ) === true;
+      const workerDynamicContextText =
+        (workerStaticInstructions || recoveredHasSystemInstructions) && workerContextSplit.dynamicText
+          ? workerContextSplit.dynamicText
+          : context.pack.text;
       const result = await runWorkerTask({
         model: budgetedModel,
         ...(this.options.budgetLedger
@@ -645,6 +720,13 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
               assignment.task.acceptanceCriteria?.map((criterion) => criterion.id) ?? [],
             ),
           },
+          ...(workerStaticInstructions
+            ? [{
+                id: "worker-instructions",
+                role: "system" as const,
+                content: workerStaticInstructions,
+              }]
+            : []),
         ],
         providerRetry: {
           runtimeId: candidate.runtimeId,
@@ -670,7 +752,7 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
             {
               id: `context:${context.pack.digest}`,
               role: "user",
-              content: context.pack.text,
+              content: workerDynamicContextText,
             },
             sessionEventCount > 0,
             assignment.task.id,
@@ -954,11 +1036,18 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
         ...(summary !== undefined && summary.length > 0 ? { summary } : {}),
       };
     });
+    const priorReviewFeedback = buildWorkerPriorReviewFeedback(
+      projection,
+      assignment.task.id,
+      assignment.attempt,
+      assignment.task.workspaceBaselineRevision
+    );
     const input = {
       limits: this.contextLimits,
       task: projection.tasks[assignment.task.id],
       ...(resolved ? { contract: resolved.contract, contractRef: resolved.ref } : {}),
       ...(dependencySummaries.length > 0 ? { dependencySummaries } : {}),
+      ...(priorReviewFeedback ? { priorReviewFeedback } : {}),
       guidance,
       instructions,
       skills,

@@ -13,6 +13,7 @@ import {
   startupFailureWithCleanup,
   type RunnerResources,
 } from "../src/runner-resource-cleanup.js";
+import { formatStartupError } from "../src/runner-start.js";
 
 test("Runner resource cleanup unwinds every acquired resource in reverse order after failures", async () => {
   const events: string[] = [];
@@ -223,4 +224,39 @@ test("CW8: the run's removal checks a CLI worker's session folder like any owner
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("formatStartupError preserves nested AggregateError causes including --set-aside-run and tolerates cycles", () => {
+  const leaf = new Error("Managed process cleanup remains unverified.");
+  const buildRecovery = new AggregateError(
+    [leaf],
+    "Native Build startup recovery left 1 unresolved owned resource failure(s): run-1:quiescence. The run stays paused; a fixed runner recovers it, or start with --set-aside-run run-1 to leave it untouched.",
+  );
+  const startup = new RunnerCleanupBlockedError(
+    "runner_startup_reconciliation_blocked",
+    [{ resource: "nativeBuildRuntime", cause: buildRecovery }],
+    "Runner startup reconciliation is blocked by nativeBuildRuntime.",
+  );
+  const cleanup = new RunnerCleanupBlockedError(
+    "runner_shutdown_cleanup_blocked",
+    [{ resource: "executionHost", cause: leaf }],
+    "Runner resource cleanup is blocked by one or more owned resources.",
+  );
+  const combined = startupFailureWithCleanup(startup, cleanup);
+
+  const formatted = formatStartupError(combined);
+  assert.match(formatted.error, /Runner startup failed/);
+  assert.ok(formatted.causes && formatted.causes.length >= 3);
+  assert.ok(formatted.causes.some((cause) => cause.includes("--set-aside-run run-1")));
+  assert.ok(formatted.causes.some((cause) => cause.includes("Managed process cleanup remains unverified.")));
+  assert.equal(
+    formatted.causes.filter((cause) => cause === "Managed process cleanup remains unverified.").length,
+    1,
+    "duplicate nested causes are deduplicated",
+  );
+
+  // Cyclic cause graphs terminate cleanly.
+  const cyclic = new Error("outer cycle") as Error & { cause?: unknown };
+  cyclic.cause = cyclic;
+  assert.deepEqual(formatStartupError(cyclic), { error: "outer cycle" });
 });

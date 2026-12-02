@@ -387,6 +387,49 @@ try {
     pass("a key is typed once and sent in a request body; Test saves it first, and a failed test leaves it saved and marked not validated");
   }
 
+  // ------------------------------------------------------------ unlisted model vision probe forwards capabilities
+  {
+    freshPage();
+    let sawAnthropicImageBlock = false;
+    const runner = installHomeRunner({
+      upstream: (request) => {
+        if (!request.url.startsWith(`${STUB_PROXY_URL}/v2/model-proxy/`)) return json({ error: "unexpected" }, 500);
+        const body = JSON.parse(request.body ?? "{}") as {
+          messages?: Array<{ role?: string; content?: Array<{ type?: string }> | string }>;
+        };
+        const userContent = body.messages?.find((m) => m.role === "user")?.content;
+        if (Array.isArray(userContent) && userContent.some((block) => block.type === "image")) {
+          sawAnthropicImageBlock = true;
+        }
+        const sse = [
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-opus-5-5", stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "red square" } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+        ].join("");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      await loadHome();
+      await saveProviderKey({ providerId: "anthropic", apiKey: "sk-ant-test-key-000000000015" });
+      const result = await validateProvider({ providerId: "anthropic", modelId: "claude-opus-5-5" });
+      assert.equal(result.valid, true, result.error);
+      assert.equal(result.usedImage, true);
+      assert.equal(result.preview, "red square");
+      assert.equal(
+        sawAnthropicImageBlock,
+        true,
+        "unlisted Anthropic model test must send an image block when probing vision"
+      );
+    } finally {
+      runner.restore();
+    }
+    pass("validateProvider forwards resolved/probe capabilities so unlisted Anthropic models receive the test image");
+  }
+
   // ------------------------------------------------------------ account providers: never a credential
   {
     freshPage();

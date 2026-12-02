@@ -156,6 +156,8 @@ export const NEW_POLICY_PLANNING_INSTRUCTIONS_DOCS_V2 = [
   "The plan becomes ready only with no blocking missing/weakened verdict, no unread source section, and every blocking prior finding resolved; resolve blocking findings by revising, then request again.",
   // VF5: planning-state commands run in the Architect's disposable copy.
   "No worker starts until the plan is ready, and plan-only runs never start workers. Outside plan-only runs you may run commands while planning, in your disposable copy, to learn how the project builds, tests and behaves before you plan.",
+  "Batch independent read-only inspections in parallel instead of issuing one small read/search per turn, and move to persist_planning_ledger and draft_planning_plan promptly once the requirements and verification layout are understood.",
+  "Keep draft_planning_plan concise (short task titles, focused descriptions and acceptance criteria without repeating full spec prose) so reasoning plus the complete JSON arguments fit comfortably within the model output token cap.",
 ].join("\n");
 
 export const REPAIR_APPROACH_DECISION_INSTRUCTIONS = [
@@ -327,8 +329,9 @@ const VERIFIER_VERDICT_FINISH =
  * documented pairing workflow was never run as a user would run it.
  */
 export const VERIFIER_LIVE_CHECK_INSTRUCTIONS = [
-  "Your checkout is a clean tree: build outputs and installed dependencies are absent until you create them, so install and build with run_evidence_command before running compiled entry points.",
-  "Verify behaviour live, the way a user would: start long-running programs (servers, daemons, connectors) with process.start, drive them with run_evidence_command (CLIs, HTTP requests, client scripts), read their output with process.poll, and stop them with process.signal.",
+  "Before installing dependencies or building, check with fs.stat whether dependencies (such as node_modules) or build outputs already exist in your checkout (high-tier Runner Checks provision dependencies in this checkout before your pass). If node_modules already exists, NEVER run npm ci or npm install — doing so deletes the installed node_modules tree and wastes minutes.",
+  "If dependencies or build outputs are genuinely absent and needed, install or build once synchronously with run_evidence_command with an explicit timeoutMs suited to the command (up to 1800000 ms; NEVER with process.start). Always use run_evidence_command for one-shot commands (tests, typechecks, builds, CLI invocations) so they run to completion in one turn and record durable evidence.",
+  "Verify behaviour live, the way a user would: reserve process.start strictly for long-running background programs (servers, daemons, connectors) that must stay alive while you drive them with run_evidence_command, read their output with process.poll / process.read_output, and stop them with process.signal.",
   "Follow the documented workflows literally, including commands the product itself prints; a documented or printed command that fails is a defect.",
 ].join("\n");
 
@@ -390,6 +393,81 @@ export interface BuildWorkerContextInput {
    * dependencies or the driver could not resolve them.
    */
   dependencySummaries?: readonly TaskDependencySummary[];
+  /**
+   * Rework feedback from the most recent rejected Architect review of an earlier
+   * attempt of this task (review summary, unsatisfied criteria, open repair issues,
+   * and prior rejected commit hash). Absent on first attempts or non-rejected retries.
+   */
+  priorReviewFeedback?: WorkerPriorReviewFeedback;
+}
+
+export interface WorkerPriorReviewFeedback {
+  readonly previousAttempt: number;
+  readonly reviewStatus: "rejected";
+  readonly reviewSummary: string;
+  readonly previousCommitHash?: string;
+  readonly startingBaselineRevision?: string;
+  readonly unsatisfiedCriteria: ReadonlyArray<{
+    readonly criterionId: string;
+    readonly rationale: string;
+  }>;
+  readonly openRepairs: ReadonlyArray<{
+    readonly issueId: string;
+    readonly rootCause: string;
+    readonly used: number;
+    readonly limit: number;
+    readonly latestHypothesis?: string;
+    readonly decidedApproach?: {
+      readonly approachId: string;
+      readonly hypothesis: string;
+    };
+  }>;
+}
+
+const PRIOR_REVIEW_SUMMARY_MAX_CHARS = 3_000;
+const PRIOR_REVIEW_ITEM_MAX_CHARS = 800;
+
+export function buildWorkerPriorReviewFeedbackBlock(
+  feedback: WorkerPriorReviewFeedback
+): string {
+  const lines: string[] = [
+    `Attempt ${feedback.previousAttempt} of this task was REJECTED by the Architect. You must resolve every unsatisfied criterion and open repair item below before calling submit_task.`,
+  ];
+  if (feedback.previousCommitHash) {
+    lines.push(
+      `Workspace starting state: this rework worktree starts from the clean baseline (${feedback.startingBaselineRevision ?? "baseline"}). ` +
+      `Your rejected Attempt ${feedback.previousAttempt} commit is ${feedback.previousCommitHash}. ` +
+      `Inspect it with git.show/git.diff or restore it as a starting point (e.g., \`git cherry-pick --no-commit ${feedback.previousCommitHash}\`) before applying targeted fixes. ` +
+      `Do NOT resubmit Attempt ${feedback.previousAttempt} unchanged.`
+    );
+  }
+  const summary = feedback.reviewSummary.trim();
+  if (summary) {
+    lines.push(
+      `Architect rejection summary (Attempt ${feedback.previousAttempt}): ${summary.slice(0, PRIOR_REVIEW_SUMMARY_MAX_CHARS)}`
+    );
+  }
+  if (feedback.unsatisfiedCriteria.length > 0) {
+    lines.push("Unsatisfied acceptance criteria:");
+    for (const item of feedback.unsatisfiedCriteria) {
+      lines.push(`- ${item.criterionId}: ${item.rationale.trim().slice(0, PRIOR_REVIEW_ITEM_MAX_CHARS)}`);
+    }
+  }
+  if (feedback.openRepairs.length > 0) {
+    lines.push("Open repair items to address:");
+    for (const repair of feedback.openRepairs) {
+      const detail = repair.latestHypothesis?.trim();
+      lines.push(
+        `- ${repair.rootCause} (cycle ${repair.used}/${repair.limit})${detail ? `: ${detail.slice(0, PRIOR_REVIEW_ITEM_MAX_CHARS)}` : ""}`
+      );
+      if (repair.decidedApproach) {
+        lines.push(
+          `  Architect repair approach (${repair.decidedApproach.approachId}): ${repair.decidedApproach.hypothesis.trim().slice(0, PRIOR_REVIEW_ITEM_MAX_CHARS)}`
+        );
+      }
+    }
+  }
+  return lines.join("\n");
 }
 
 /** T10 (L6): one dependency's durable delivery record for the worker. */
@@ -516,6 +594,16 @@ export function workerContextSections(input: BuildWorkerContextInput): ContextSe
       `(${input.contractRef.revisionId}/${input.contractRef.digest}) but carries no accepted contract — ` +
       "a reference without substance is refused.",
     );
+  }
+  if (input.priorReviewFeedback) {
+    sections.push({
+      ...required(
+        "prior-review-feedback",
+        "review-feedback",
+        buildWorkerPriorReviewFeedbackBlock(input.priorReviewFeedback),
+      ),
+      escapeFraming: true,
+    });
   }
   if (input.guidance.length > 0) {
     sections.push(
@@ -909,8 +997,10 @@ export const COVERAGE_REREVIEW_OWNVIEW_INSTRUCTIONS = [
 /** Re-review verdict pass: each prior finding is checked individually. */
 export const COVERAGE_REREVIEW_VERDICT_INSTRUCTIONS = [
   "The plan section shows only what changed since the revision the prior review judged, with the prior verdicts beside it. Carry a prior verdict forward when no added, changed or removed item touches its obligation; re-judge only the obligations the changes touch.",
+  "This is a convergence re-review of the plan diff, not a fresh from-scratch audit: only inspect files directly implicated by the prior findings or the plan diff, and do not re-audit untouched repository files.",
   "You now have the prior findings (the immediate prior's every finding plus every cumulative open blocking finding). Check EACH one as resolved or outstanding with a rationale, judge the plan against your recorded obligations, and finish by calling submit_coverage_verdict exactly once.",
   "Check both directions: each prior finding resolved or outstanding with a rationale, AND no correction beyond what the findings require and no previously covered obligation regressed.",
+  "Convergence rule: mark a finding blocking ONLY when a prior blocking finding remains genuinely unresolved in substance or this revision's diff introduced a clear regression, contradiction, or missing dependency/writable surface. Newly noticed implementation micro-details or secondary edge cases on already-covered obligations belong in non_blocking findings (or task implementation and code review), never as new blocking findings that stall execution.",
   "Restate verdicts only for obligations the plan diff affects; list the rest in carryForwardObligationIds to keep their prior verdicts.",
   "Findings retired by a source amendment are listed separately as retired: they need no check and never hold readiness.",
 ].join("\n");
@@ -1112,7 +1202,7 @@ export function architectContextSections(
     ...(input.projection.planningPolicyVersion === 1 &&
       input.projection.repairIssues &&
       Object.keys(input.projection.repairIssues).length > 0
-      ? [required("repair-issues", "repair", renderRepairIssues(input.projection))]
+      ? [required("repair-issues", "repair", renderRepairIssues(input.projection, focusTaskId(input.reason)))]
       : []),
   ];
   // VF1: the Runner's tool inventory on the turns that decide what to plan
@@ -1207,18 +1297,79 @@ function repairBudgetStatus(projection: SchedulerProjection): unknown {
   };
 }
 
+function repairIssueTargetTaskId(
+  rootCause: string,
+  tasks: SchedulerProjection["tasks"],
+): string | undefined {
+  let rest: string | undefined;
+  if (rootCause.startsWith("delivery-review:")) {
+    rest = rootCause.slice("delivery-review:".length);
+  } else if (rootCause.startsWith("delivery-boundary:")) {
+    rest = rootCause.slice("delivery-boundary:".length);
+  } else {
+    return undefined;
+  }
+  const firstColon = rest.indexOf(":");
+  const segment = firstColon === -1 ? rest : rest.slice(0, firstColon);
+  if (segment && tasks[segment]) return segment;
+  for (const taskId of Object.keys(tasks)) {
+    if (rest === taskId || rest.startsWith(`${taskId}:`)) return taskId;
+  }
+  return segment || undefined;
+}
+
+function hasOpenFailedDeliveryBoundary(projection: SchedulerProjection, taskId: string): boolean {
+  const boundaries = projection.delivery?.boundaries?.[taskId];
+  const latest = boundaries && boundaries.length > 0 ? boundaries[boundaries.length - 1] : undefined;
+  return Boolean(latest && !latest.passed && !projection.delivery?.taskAcceptances?.[taskId]);
+}
+
+function isSettledRepairIssue(
+  issue: NonNullable<SchedulerProjection["repairIssues"]>[string],
+  projection: SchedulerProjection,
+  focus?: string,
+): boolean {
+  const targetTaskId = repairIssueTargetTaskId(issue.rootCause, projection.tasks);
+  if (!targetTaskId || targetTaskId === focus) return false;
+  const task = projection.tasks[targetTaskId];
+  if (!task || !SETTLED_TASK_STATUSES.has(task.status)) return false;
+  if (hasOpenFailedDeliveryBoundary(projection, targetTaskId)) return false;
+  return true;
+}
+
 /** T6b repair (B4): open issues with budgets and prior approaches. */
-function renderRepairIssues(projection: SchedulerProjection): string {
-  const lines = [renderRunRepairBudget(projection), "Open repair issues. Record approach decisions with record_repair_approach_decision against the exact issueId; repeats need evidence NEW to the failed approach" + String.fromCharCode(39) + "s diagnostic set."];
+export function renderRepairIssues(projection: SchedulerProjection, focus?: string): string {
+  const openIssues: Array<NonNullable<SchedulerProjection["repairIssues"]>[string]> = [];
+  let settledOmitted = 0;
   for (const issue of Object.values(projection.repairIssues ?? {})) {
+    if (isSettledRepairIssue(issue, projection, focus)) {
+      settledOmitted += 1;
+    } else {
+      openIssues.push(issue);
+    }
+  }
+  if (openIssues.length === 0 && settledOmitted > 0) {
+    return [
+      renderRunRepairBudget(projection),
+      `No open repair issues. Settled repair issues omitted: ${settledOmitted} (for integrated/cancelled tasks).`,
+    ].join("\n");
+  }
+  const lines = [renderRunRepairBudget(projection), "Open repair issues. Record approach decisions with record_repair_approach_decision against the exact issueId; repeats need evidence NEW to the failed approach" + String.fromCharCode(39) + "s diagnostic set."];
+  for (const issue of openIssues) {
     lines.push("issueId: " + issue.issueId);
     lines.push("rootCause: " + issue.rootCause);
     lines.push("budget: used " + issue.used + "/" + issue.limit);
+    if (issue.hypotheses.length > 0) {
+      lines.push("latestCycle: " + issue.hypotheses[issue.hypotheses.length - 1]!.slice(0, 600));
+    }
     if (issue.externalBlocker) lines.push("externalBlocker: " + issue.externalBlocker.acceptanceCondition + " Required owner action: " + issue.externalBlocker.requiredOwnerAction);
     for (const approach of issue.approaches) {
       lines.push("approach " + approach.approachId + " repeat=" + approach.repeat + " failed=" + approach.failed + " dispatched=" + (approach.dispatched === true) + " hypothesis=" + approach.hypothesis + " diagnosticSet=[" + approach.diagnosticSet.join(", ") + "] evidence=[" + approach.evidenceIds.join(", ") + "] failureEvidence=[" + (approach.failureEvidenceIds ?? []).join(", ") + "]");
     }
     lines.push("---");
+  }
+  if (settledOmitted > 0) {
+    lines.push(`Settled repair issues omitted: ${settledOmitted} (for integrated/cancelled tasks).`);
   }
   return lines.join("\n");
 }
@@ -1529,6 +1680,41 @@ function focusTaskId(reason: unknown): string | undefined {
   return typeof taskId === "string" ? taskId : undefined;
 }
 
+function condenseValidationBudget(validationBudget: unknown): unknown {
+  if (!validationBudget || typeof validationBudget !== "object" || Array.isArray(validationBudget)) {
+    return validationBudget;
+  }
+  const record = validationBudget as Record<string, unknown>;
+  const summary = record.summary;
+  if (summary && typeof summary === "object" && !Array.isArray(summary)) {
+    const summaryRecord = summary as Record<string, unknown>;
+    if (Array.isArray(summaryRecord.segments)) {
+      const segments = summaryRecord.segments as Array<{ kind?: unknown }>;
+      const { segments: _omitted, ...restSummary } = summaryRecord;
+      return {
+        ...record,
+        summary: {
+          ...restSummary,
+          segmentCount: segments.length,
+          evidenceSegmentCount: segments.filter((segment) => segment?.kind === "evidence").length,
+          boundarySegmentCount: segments.filter((segment) => segment?.kind === "boundary").length,
+        },
+      };
+    }
+  }
+  if (Array.isArray(record.segments)) {
+    const segments = record.segments as Array<{ kind?: unknown }>;
+    const { segments: _omitted, ...rest } = record;
+    return {
+      ...rest,
+      segmentCount: segments.length,
+      evidenceSegmentCount: segments.filter((segment) => segment?.kind === "evidence").length,
+      boundarySegmentCount: segments.filter((segment) => segment?.kind === "boundary").length,
+    };
+  }
+  return validationBudget;
+}
+
 /**
  * Every Architect action re-sent the whole projection: settled tasks' scopes, encoding and evidence
  * links, every review's per-criterion verdicts and earlier final-verification generations' raw check
@@ -1544,11 +1730,22 @@ function condenseSettledTaskGraph(
   const settled = (taskId: string) =>
     taskId !== focus && SETTLED_TASK_STATUSES.has(graph.tasks[taskId]?.status ?? "");
   const tasks = Object.fromEntries(Object.entries(graph.tasks).map(([taskId, task]) => {
-    if (!settled(taskId)) return [taskId, task];
-    const lean: Record<string, unknown> = { ...task };
-    for (const field of SETTLED_TASK_DETAIL) delete lean[field];
-    return [taskId, lean];
+    if (settled(taskId)) {
+      const lean: Record<string, unknown> = { ...task };
+      for (const field of SETTLED_TASK_DETAIL) delete lean[field];
+      return [taskId, lean];
+    }
+    if (task.validationBudget !== undefined) {
+      return [taskId, { ...task, validationBudget: condenseValidationBudget(task.validationBudget) }];
+    }
+    return [taskId, task];
   }));
+  const guidance = Object.fromEntries(
+    Object.entries(graph.guidance ?? {}).filter(([key, entry]) => {
+      const taskId = typeof entry?.taskId === "string" ? entry.taskId : key;
+      return !settled(taskId);
+    }),
+  );
   const reviews = Object.fromEntries(Object.entries(graph.reviews).map(([reviewId, review]) => {
     if (!settled(review.taskId)) return [reviewId, review];
     const { criterionVerdicts: _verdicts, criterionEvidenceLinks: _links, evidenceArtifactHashes: _hashes, ...lean } = review;
@@ -1585,9 +1782,10 @@ function condenseSettledTaskGraph(
   return {
     ...graph,
     tasks,
+    guidance,
     reviews,
     finalVerification,
-    condensed: `Settled (integrated or cancelled) tasks, their reviews and earlier final-verification generations are condensed; artifact.read ${fullGraphArtifact} for the full graph.`,
+    condensed: `Settled (integrated or cancelled) tasks, their guidance/reviews, validation-budget segments and earlier final-verification generations are condensed; artifact.read ${fullGraphArtifact} for the full graph.`,
   };
 }
 

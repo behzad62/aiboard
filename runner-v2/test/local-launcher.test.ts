@@ -113,6 +113,7 @@ class FakeRunner extends EventEmitter {
   git?: "git_missing" | "git_too_old" | "git_unverified";
   gitReason?: string;
   buildPathProblem?: string;
+  pairRegistrations: Array<{ digest: string; peers?: readonly { kind: string; port: number; code: string }[] }> = [];
 
   send(message: unknown, callback?: (error: Error | null) => void): boolean {
     callback?.(null);
@@ -148,7 +149,7 @@ class FakeRunner extends EventEmitter {
       identity: handshake.identity, instanceId: handshake.instanceId, version: handshake.version,
       startedAt: 1_700_000_000_000, port: address.port, token: handshake.token,
       controlKey: Buffer.from(handshake.controlKey, "hex"), shutdown: () => { void this.stop(); },
-      registerPair: () => undefined, remote: this.remote.control(),
+      registerPair: (digest, peers) => { this.pairRegistrations.push({ digest, peers }); }, remote: this.remote.control(),
     });
     this.beforeReady?.();
     this.emit("message", { type: "aiboard-launcher-ready", instance: this.control.instance, ...(this.git ? { git: this.git } : {}), ...(this.gitReason ? { gitReason: this.gitReason } : {}), ...(this.buildPathProblem ? { buildPathProblem: this.buildPathProblem } : {}) });
@@ -1289,4 +1290,112 @@ test("VF7b the Settings button runs aiboard browser install as a Runner-internal
   assert.deepEqual(done.output, ["Installing Playwright's Chromium...", "|■■■■■| 100% of 150 MiB"], "a progress bar keeps its newest line");
   assert.deepEqual(done.browsers, [{ id: "chromium", installed: true }]);
   assert.match(done.linuxLibraries?.command ?? "", /^sudo "\/usr\/bin\/node" ".+cli\.js" install-deps chromium$/);
+});
+
+test("slow anchor startup refreshes aged peer pairing tickets before printing the Connect link", async () => {
+  const f = await fixture();
+  const children: FakeRunner[] = [];
+  const calls: { command: string; args: string[]; options: SpawnOptions }[] = [];
+  const peers: RunnerKind[] = [];
+  const output: string[] = [];
+  const runtime = {
+    cwd: f.project,
+    spawnRunner: slowRunnerSpawner(children, calls, 120),
+    spawnPeer: realAccountsPeer(join(f.root, "accounts.json"), peers),
+    peerTicketRefreshAfterMs: 40,
+    write: (line: string) => output.push(line),
+    openUrl: neverOpenBrowser,
+  };
+  const running = runLauncher(["--state-dir", f.state, "--no-open"], runtime);
+  void running.catch(() => undefined);
+  try {
+    await waitUntil(() => output.join("").includes("Pairing code:"), 30_000);
+    const text = output.join("");
+    const printedCode = /Pairing code: (\S+)/.exec(text)?.[1];
+    assert.ok(printedCode, "printed pairing code");
+    const initialPeerCode = children[0]!.handshake!.peers![0]!.code;
+    const latestPeer = children[0]!.pairRegistrations.at(-1)?.peers?.[0];
+    assert.ok(latestPeer, "anchor received refreshed peer list");
+    assert.notEqual(latestPeer.code, initialPeerCode, "aged accounts peer ticket was refreshed after slow anchor boot");
+    // The refreshed accounts peer ticket exchanges cleanly against the real account runner HTTP endpoint.
+    const exchange = await fetch(`http://127.0.0.1:${latestPeer.port}/v1/local-pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-AIBoard-Pair-Version": "1", Origin: "https://aiboard.me" },
+      body: JSON.stringify({ version: 1, code: latestPeer.code }),
+    });
+    assert.equal(exchange.status, 200, "refreshed accounts peer ticket exchanges cleanly");
+    await runLauncher(["stop", "--state-dir", f.state], { cwd: f.project, write: () => undefined });
+    await running;
+  } finally {
+    await runLauncher(["stop", "--state-dir", f.state], { cwd: f.project, write: () => undefined }).catch(() => undefined);
+    await Promise.all(children.map((child) => child.stop()));
+    await running.catch(() => undefined);
+    await f.cleanup();
+  }
+});
+
+test("launcher surfaces startup-error IPC immediately with causes even when blocked cleanup keeps child alive", async () => {
+  const f = await fixture();
+  let childDisconnected = false;
+  let capturedToken = "";
+  const runtime = {
+    cwd: f.project,
+    spawnRunner: (() => {
+      const child = new EventEmitter() as EventEmitter & {
+        pid: number;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        connected: boolean;
+        send: (message: unknown, callback?: (error: Error | null) => void) => boolean;
+        disconnect: () => void;
+      };
+      child.pid = process.pid;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.connected = true;
+      child.disconnect = () => {
+        childDisconnected = true;
+        child.connected = false;
+      };
+      child.send = (message: unknown, callback?: (error: Error | null) => void) => {
+        callback?.(null);
+        if (typeof message === "object" && message !== null && "type" in message && message.type === "aiboard-launcher-init") {
+          capturedToken = (message as LauncherHandshake).token;
+          // Emit startup failure over IPC without closing the child (simulating blocked cleanup holding lifetime lock).
+          queueMicrotask(() => {
+            child.emit("message", {
+              type: "aiboard-launcher-startup-error",
+              error: `Runner startup failed with secret ${capturedToken}`,
+              causes: [
+                "Native Build startup recovery left 1 unresolved owned resource failure(s): run-1:quiescence. Start with --set-aside-run run-1.",
+                "Managed process cleanup remains unverified.",
+              ],
+              cleanupBlocked: true,
+            });
+          });
+        }
+        return true;
+      };
+      queueMicrotask(() => child.emit("message", { type: "aiboard-launcher-awaiting-init" }));
+      return child as unknown as ChildProcess;
+    }) as typeof import("node:child_process").spawn,
+    write: () => undefined,
+    openUrl: neverOpenBrowser,
+  };
+  try {
+    await assert.rejects(
+      runLauncher(["--state-dir", f.state, "--no-open"], runtime),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        assert.match(message, /runner_start_failed:/);
+        assert.match(message, /--set-aside-run run-1/);
+        assert.match(message, /Managed process cleanup remains unverified/);
+        assert.ok(capturedToken.length > 0 && !message.includes(capturedToken), "launcher token is redacted");
+        return true;
+      },
+    );
+    assert.equal(childDisconnected, true, "launcher disconnects child IPC on startup error");
+  } finally {
+    await f.cleanup();
+  }
 });

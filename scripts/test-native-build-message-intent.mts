@@ -67,6 +67,44 @@ try {
   const clarify = await respondToBuildMessage({ model: question, intent: "clarify", text: "That thing", objective: "Make app", projection, projectRoot: root });
   assert.equal(clarify.reply, "Which environment?");
   assert.equal(question.seen[0]?.tools.length, 0);
+
+  // Batch 27: classifier receives Build state context and steering guidance rules.
+  const steeringModel = fakeModel([one(JSON.stringify({ intent: "change" }))]);
+  const steeringIntent = await classifyBuildMessage(
+    steeringModel,
+    "The host Runner is fixed; please recheck boundary:T-SB1:1.",
+    [],
+    [],
+    { status: "paused", pauseReason: "repair_issue_paused:repair:123" },
+  );
+  assert.equal(steeringIntent, "change");
+  const steeringPrompt = JSON.stringify(steeringModel.seen[0]?.messages);
+  assert.match(steeringPrompt, /steer the Build/i);
+  assert.match(steeringPrompt, /repair_issue_paused:repair:123/);
+
+  // Batch 27: read-only check that hits its 7-turn tool limit finalizes cleanly without tools instead of throwing HTTP 500.
+  const exhaustTurns: ModelTurn[] = [
+    ...Array.from({ length: 7 }, (_, idx) => ({
+      stopReason: "tool_calls" as const,
+      blocks: [{ type: "tool_call" as const, name: "read_project_file", callId: `c${idx}`, arguments: { path: "src/auth.ts" } }],
+    })),
+    one("Inspected src/auth.ts up to the read-only limit; isAuthorized is true."),
+  ];
+  const exhaustModel = fakeModel(exhaustTurns);
+  const capped = await respondToBuildMessage({
+    model: exhaustModel,
+    intent: "check",
+    text: "Check everything in auth",
+    objective: "Make app",
+    projection,
+    projectRoot: root,
+  });
+  assert.equal(capped.intent, "check");
+  assert.match(capped.reply ?? "", /isAuthorized is true/);
+  assert.deepEqual(capped.inspectedPaths, ["src/auth.ts"]);
+  assert.equal(exhaustModel.seen.length, 8);
+  assert.equal(exhaustModel.seen[7]?.tools.length, 0, "Final synthesis turn must disable tools");
+
   console.log("PASS follow-up LLM intent classification, fail-closed routing and read-only inspection.");
 } finally {
   await rm(root, { recursive: true, force: true });

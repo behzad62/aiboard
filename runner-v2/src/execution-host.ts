@@ -21,12 +21,19 @@ import {
   type ExecutionHostStreamingOpenRequest,
 } from "./execution-host-streaming.js";
 import { ManagedProcessService } from "./managed-process.js";
+import {
+  computeOwnerProcessRecoveryFingerprint,
+  isPidAliveFailClosed,
+  type OwnerProcessRecoveryAcknowledgeItem,
+  type OwnerProcessRecoveryBlocker,
+} from "./owner-process-recovery-contracts.js";
 import { createExecutionHostManagedRuntime } from "./execution-host-managed-transport.js";
 import type { ManagedProcessLaunchRequest, ManagedProcessRunRuntime, ManagedProcessTarget } from "./managed-process-transport.js";
 import { createWindowsJobProcessHost, windowsBirthHelperDirectory, type WindowsJobProcessHost, type WindowsJobReleasedRecord, type WindowsJobSpareOptions } from "./windows-job-process-host.js";
 import {
   createBoundedProcessOutputFactory,
   createRuntimeBackedOneShotCommandExecutor,
+  delegateCommandEvidenceReuse,
   type OneShotCommandExecutor,
 } from "./one-shot-command-executor.js";
 import {
@@ -81,6 +88,14 @@ import { sweepMarkedWindowsProcesses } from "./windows-job-process-host.js";
 const STREAMING_QUEUE_BYTES = 256 * 1024;
 const STREAMING_QUEUE_CHUNKS = 16;
 const STREAMING_FRAME_BYTES = 256 * 1024;
+/**
+ * Default record-inspection ceiling for streaming startup/close recovery.
+ * Long Builds keep settled historical launches and sessions as durable evidence
+ * (two rows per completed process), so the default bound comfortably exceeds
+ * multi-thousand-command runs while close() and recover() still fail closed if
+ * any unsettled record remains uninspected beyond the bound.
+ */
+export const DEFAULT_STREAMING_RECOVERY_MAX_RECORDS = 16_384;
 
 export type ExecutionHostPlatform = "posix" | "windows";
 
@@ -97,6 +112,8 @@ export interface ExecutionHostOptions {
   readonly windowsJobSpare?: WindowsJobSpareOptions;
   readonly processHostFacts?: ProcessHostSemanticFacts;
   readonly streamingStoreOptions?: SqliteStreamingSessionStoreOptions;
+  /** Optional override for internal streaming recovery passes (construction rollback and close). */
+  readonly streamingRecoveryMaxRecords?: number;
   readonly streamingOutput?: Pick<
     StreamingRuntimeOptions["output"],
     "createEvidenceSpool" | "deliver"
@@ -234,6 +251,19 @@ export interface ExecutionHostRunBinding {
     ReturnType<typeof createExecutionHostStreamingGraph>["open"]
   >;
   recover(input: { readonly maxRecords: number; readonly timeoutMs: number }): Promise<ExecutionHostRecoveryResult>;
+  /** Read-only live probe of unverified/dead-supervisor processes blocking this run. */
+  inspectOwnerRecovery?(): Promise<readonly OwnerProcessRecoveryBlocker[]>;
+  /** Audited owner-initiated dead-supervisor recovery; fails closed if any PID is live or escape sweep fails. */
+  acknowledgeOwnerRecovery?(input: {
+    readonly items: readonly OwnerProcessRecoveryAcknowledgeItem[];
+    readonly reason: string;
+  }): Promise<{
+    readonly acknowledgedProcessIds: readonly string[];
+    readonly remaining: readonly OwnerProcessRecoveryBlocker[];
+  }>;
+  /** Mark/unmark a startup-quarantined run so Runner shutdown leaves untouched dead records intact on disk. */
+  setQuarantined?(quarantined: boolean): void;
+  isQuarantined?(): boolean;
   snapshot(): ExecutionHostRunBindingSnapshot;
   close(): Promise<void>;
 }
@@ -280,6 +310,10 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
     throw new Error("ExecutionHost state must remain outside the project root.");
   }
   const platform = options.platform ?? (process.platform === "win32" ? "windows" : "posix");
+  const streamingRecoveryMaxRecords = options.streamingRecoveryMaxRecords ?? DEFAULT_STREAMING_RECOVERY_MAX_RECORDS;
+  if (!Number.isSafeInteger(streamingRecoveryMaxRecords) || streamingRecoveryMaxRecords < 1) {
+    throw new Error("ExecutionHost streamingRecoveryMaxRecords must be a positive integer.");
+  }
   const ambientEnvironment = snapshotFilteredEnvironment(
     options.ambientEnvironment ?? {},
   );
@@ -394,6 +428,7 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
           windowsJobHost: transient ? transient.windowsJobHost : windowsJobHost,
           platform,
           streamingStoreOptions: options.streamingStoreOptions,
+          streamingRecoveryMaxRecords,
           streamingOutput: options.streamingOutput,
           cleanupFault: options.cleanupFault,
           ...(options.escapeSweep ? { escapeSweep: options.escapeSweep } : {}),
@@ -483,6 +518,7 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
             runtimeRoot: join(root, "runtime"), permissionProfile: input.permissionProfile,
             capabilityContractDigest: digest, capabilitiesConfig: input.capabilitiesConfig,
             ambientEnvironment, artifacts: new ArtifactStore(join(root, "artifacts")), managedProcesses: queryProcesses, windowsJobHost, platform,
+            streamingRecoveryMaxRecords,
             resolveWindowsFacts: async () => {
               if (options.processHostFacts) return options.processHostFacts;
               return await (windowsFactsPromise ??= probeProcessHostSemantics({
@@ -685,6 +721,7 @@ interface CreateRunBindingInput {
   readonly windowsJobHost: WindowsJobProcessHost;
   readonly platform: ExecutionHostPlatform;
   readonly streamingStoreOptions?: SqliteStreamingSessionStoreOptions;
+  readonly streamingRecoveryMaxRecords: number;
   readonly streamingOutput?: Pick<
     StreamingRuntimeOptions["output"],
     "createEvidenceSpool" | "deliver"
@@ -724,14 +761,15 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
     // A session's sweep would end a packaged member of a Runner Job of that session, and fail on an unpackaged one, so
     // it runs only once every launch of the session (and of its subagents) is released in the run's own stores: a live
     // one (a language or MCP server, a one-shot command, another actor's process) leaves the stop unproven instead.
-    const liveLaunchesOf = (sessionId: string): string[] => {
+    const liveLaunchesOf = (sessionId: string, precomputedUnsettled?: readonly string[]): string[] => {
       const belongs = (session: string | undefined) => session !== undefined && (session === sessionId || session.startsWith(`${sessionId}:subagent:`));
       const live: string[] = [];
       for (const id of streamingKernel.store.listSessionIds()) {
         const record = streamingKernel.store.readBySession(id);
         if (record && belongs(record.agentSessionId) && record.state !== "released") live.push(`streaming session ${id} (${record.state})`);
       }
-      for (const id of subprocessKernel.readOnlyStore.listRowIds()) {
+      const ids = precomputedUnsettled ?? (subprocessKernel.readOnlyStore.listUnsettledRowIds?.() ?? subprocessKernel.readOnlyStore.listRowIds());
+      for (const id of ids) {
         const record = subprocessKernel.readOnlyStore.readByInvocation(id);
         if (!record || !belongs(record.sessionId) || subprocessResidue?.get(id) === record.revision) continue;
         const noLaunch = !record.backendBinding && (record.state === "reused" || record.state === "launch_not_proven") && record.cleanup.state === "not_required";
@@ -743,7 +781,36 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
     const sweepEscapes = escapeMarks
       ? async (scope: { readonly sessionId?: string }) => {
         if (scope.sessionId !== undefined) {
-          const live = liveLaunchesOf(scope.sessionId);
+          // Settle any cleanup_blocked one-shot command of this session (for example, an ENOENT
+          // Windows Job spare-claim failure whose supervisor already stopped with jobEmptyProof)
+          // through the existing fenced reconcile/verify-empty/release path before refusing.
+          // Commands that are still running, hold unsettled R2 memberEvidence, fail empty/release
+          // verification, or belong to another live lease remain cleanup_blocked and fail closed.
+          // Startup-quarantined runs never mutate pre-existing records here.
+          // Scan unsettled rows once; only re-scan if an awaited cancel actually ran so concurrent
+          // launches cannot slip past the live check while avoiding a redundant full-store scan in
+          // the common zero-cancel path.
+          const unsettledIds = subprocessKernel.readOnlyStore.listUnsettledRowIds?.() ?? subprocessKernel.readOnlyStore.listRowIds();
+          let cancelledAny = false;
+          if (!(quarantined && !launchedInThisRunner)) {
+            const belongs = (session: string | undefined) =>
+              session !== undefined && (session === scope.sessionId || session.startsWith(`${scope.sessionId}:subagent:`));
+            for (const id of unsettledIds) {
+              const record = subprocessKernel.readOnlyStore.readByInvocation(id);
+              if (
+                record &&
+                belongs(record.sessionId) &&
+                record.state === "cleanup_blocked" &&
+                record.backendBinding &&
+                record.pendingEffects.length === 0 &&
+                subprocessResidue?.get(id) !== record.revision
+              ) {
+                cancelledAny = true;
+                await subprocessKernel.runtime.cancel(id).catch(() => false);
+              }
+            }
+          }
+          const live = liveLaunchesOf(scope.sessionId, cancelledAny ? undefined : unsettledIds);
           if (live.length > 0) {
             throw new ManagedProcessError("process_cleanup_unverified",
               `Processes started outside the Runner's Job cannot be swept while the session still has live launches: ${live.slice(0, 5).join(", ")}.`);
@@ -831,7 +898,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
       const runtime = getStreamingGraph().runtime;
       const failures: unknown[] = [];
       const recover = async () => {
-        const recovery = await runtime.reconcileStartup({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
+        const recovery = await runtime.reconcileStartup({ maxRecords: input.streamingRecoveryMaxRecords, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
         for (const entry of recovery.outcomes) if (entry.disposition !== "cleaned") failures.push(new Error(`Streaming launch ${entry.launchId} remains ${entry.disposition}.`));
         for (const entry of recovery.sessionOutcomes) if (!["reattached", "cleanup_released"].includes(entry.disposition)) failures.push(new Error(`Streaming session ${entry.sessionId} remains ${entry.disposition}.`));
         for (const entry of recovery.lateCleanupFailures) failures.push(new Error(`Streaming session ${entry.sessionId} cleanup remains ${entry.code}.`));
@@ -865,6 +932,8 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
     let closeComplete = false;
     let closePromise: Promise<void> | undefined;
     let cleanupDutiesSettled = false;
+    let quarantined = false;
+    let launchedInThisRunner = false;
     let settledSubprocesses: SettledSubprocessBindings | undefined;
     let streamingStoreClosed = false;
     let subprocessStoreClosed = false;
@@ -872,12 +941,23 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
     let subprocessResidue: ReadonlyMap<string, number> | undefined;
     const managedRuntimeRegistration: { detach?: () => void } = {};
 
+    const gatedCommandExecution: OneShotCommandExecutor = Object.freeze({
+      execute: (request: Parameters<OneShotCommandExecutor["execute"]>[0]) => {
+        if (quarantined) {
+          throw new Error(`process_recovery_required: Run ${input.runId} is quarantined pending owner process recovery.`);
+        }
+        launchedInThisRunner = true;
+        return commandExecution.execute(request);
+      },
+    });
+    delegateCommandEvidenceReuse(gatedCommandExecution, commandExecution);
+
     const git = createRunGitExecutionContext({
       runId: input.runId,
       projectRoot: input.projectRoot,
       stateDirectory: input.stateDirectory,
       permissionProfile: input.permissionProfile,
-      execution: commandExecution,
+      execution: gatedCommandExecution,
       executionGrants,
       artifacts: input.artifacts,
       assertOpen: () => { if (closed) throw new Error("ExecutionHost run binding is closed."); },
@@ -887,7 +967,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
       runId: input.runId,
       runRoot,
       git,
-      commandExecution,
+      commandExecution: gatedCommandExecution,
       executionGrants,
       processRecoveryRuntime,
       sessionAuthority: sessionAuthority!,
@@ -900,7 +980,13 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
       }),
       isolation,
       managedProcesses: input.managedProcesses,
-      openStreaming: streamingGraph.open,
+      openStreaming: (request: ExecutionHostStreamingOpenRequest) => {
+        if (quarantined) {
+          throw new Error(`process_recovery_required: Run ${input.runId} is quarantined pending owner process recovery.`);
+        }
+        launchedInThisRunner = true;
+        return streamingGraph.open(request);
+      },
       observeProcessUsage: streamingGraph.observeUsage,
       async recover(recoveryInput: { readonly maxRecords: number; readonly timeoutMs: number }) {
         if (closed) throw new Error("ExecutionHost run binding is closed.");
@@ -909,6 +995,29 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
           throw new Error("ExecutionHost recovery bounds are invalid.");
         }
         const streaming = await streamingRuntime.reconcileStartup(recoveryInput);
+        if (streaming.processed >= recoveryInput.maxRecords) {
+          const inspectedLaunches = new Set(streaming.outcomes.map((entry) => entry.launchId));
+          const inspectedSessions = new Set(streaming.sessionOutcomes.map((entry) => entry.sessionId));
+          for (const launchId of streamingKernel.store.listHostLaunchIds()) {
+            const record = streamingKernel.store.readHostLaunch(launchId);
+            if (!record || record.state === "released") continue;
+            if (record.state === "handed_off") {
+              const paired = streamingKernel.store.readBySession(record.sessionId);
+              if (paired?.state === "released" || inspectedSessions.has(record.sessionId)) continue;
+              throw new Error(`Streaming launch ${launchId} paired session ${record.sessionId} remains uninspected beyond recovery bound ${recoveryInput.maxRecords} (${paired?.state ?? "missing"}).`);
+            }
+            if (!inspectedLaunches.has(launchId)) {
+              throw new Error(`Streaming launch ${launchId} remains uninspected beyond recovery bound ${recoveryInput.maxRecords} (${record.state}).`);
+            }
+          }
+          for (const sessionId of streamingKernel.store.listSessionIds()) {
+            const record = streamingKernel.store.readBySession(sessionId);
+            if (!record || record.state === "released") continue;
+            if (!inspectedSessions.has(sessionId)) {
+              throw new Error(`Streaming session ${sessionId} remains uninspected beyond recovery bound ${recoveryInput.maxRecords} (${record.state}).`);
+            }
+          }
+        }
         const subprocess = await subprocessKernel.runtime.reconcileStartup();
         subprocessResidue ??= inheritedSubprocessResidue(subprocessKernel.readOnlyStore);
         const isolationRecovery = await isolation.recoverOwnedLeases();
@@ -916,6 +1025,283 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
           subprocess: Object.freeze([...subprocess]),
           streaming,
           isolation: Object.freeze([...isolationRecovery]),
+        });
+      },
+      setQuarantined(next: boolean) {
+        quarantined = next;
+        input.managedProcesses.setRunQuarantined(input.runId, next);
+      },
+      isQuarantined() {
+        return quarantined;
+      },
+      async inspectOwnerRecovery() {
+        if (closed) return Object.freeze([]);
+        const blockers: OwnerProcessRecoveryBlocker[] = [];
+        const stored = input.managedProcesses.listStoredRunRecords(input.runId);
+        for (const record of stored) {
+          const session = streamingKernel.store.readBySession(record.streamingSessionId);
+          const sessionBlocked = session !== undefined && session.state !== "released";
+          const launchId = record.launchId ?? `managed-launch-${record.processId}`;
+          const launch = session ? undefined : streamingKernel.store.readHostLaunch(launchId);
+          const launchBlocked = launch !== undefined && launch.state !== "released" && launch.state !== "handed_off";
+          if (record.status === "stopped" && !sessionBlocked && !launchBlocked) continue;
+          const backendBinding = session?.backendBinding ?? launch?.backendBinding;
+          const backendProcessId = backendBinding?.backendId === "runner-windows-job-v1"
+            ? decodeWindowsJobOpaqueProcessId(backendBinding.opaqueIdentity)
+            : undefined;
+          let pid: number | null = record.pid > 0 ? record.pid : (backendBinding?.rootPid ?? null);
+          let supervisorPid: number | null = null;
+          let supervisorAlive = false;
+          let childAlive = false;
+          let startedAt = record.startedAt;
+          let supportedForOwnerRecovery = false;
+          let blockReason: string | undefined;
+          if (backendProcessId && input.windowsJobHost.inspectDeadSupervisorRecord) {
+            const inspected = await input.windowsJobHost.inspectDeadSupervisorRecord(
+              backendProcessId,
+              { runId: input.runId, sessionId: record.sessionId },
+            );
+            if (inspected) {
+              pid = inspected.pid > 0 ? inspected.pid : pid;
+              supervisorPid = inspected.supervisorPid;
+              supervisorAlive = inspected.supervisorAlive;
+              childAlive = inspected.childAlive;
+              startedAt = inspected.startedAt;
+              if (inspected.memberEvidence) {
+                supportedForOwnerRecovery = false;
+                blockReason = `Windows Job held ${inspected.memberEvidence.count} packaged or unidentified member(s) (${inspected.memberEvidence.entries[0]?.detail ?? "unknown"}); automatic or owner dead-supervisor recovery is refused.`;
+              } else {
+                supportedForOwnerRecovery = true;
+                blockReason = supervisorAlive
+                  ? `Supervisor PID ${supervisorPid ?? "unknown"} is still running on this machine.`
+                  : childAlive
+                    ? `Process PID ${pid ?? "unknown"} is still running or unverified on this machine; stop it before confirming recovery.`
+                    : undefined;
+              }
+            } else {
+              childAlive = pid === null ? true : isPidAliveFailClosed(pid);
+              blockReason = "Backing Windows Job record is missing or unreadable; owner dead-supervisor recovery cannot verify process identity.";
+            }
+          } else if (launchBlocked && launch && !launch.backendBinding) {
+            const isolateEffect = launch.effects.find((effect) => effect.effectId === `isolate:${launch.launchId}`);
+            const launchEffect = launch.effects.find((effect) => effect.effectId === `launch:${launch.launchId}`);
+            const cleanup = launch.effects.find((effect) => effect.kind === "cleanup");
+            const resources = cleanup?.resources ?? [];
+            const hostResource = resources.find((resource) => resource.resource === "host");
+            const windowsJobEligible =
+              input.platform === "windows" &&
+              input.permissionProfile === "full" &&
+              launch.leaseBinding?.providerId === "runner-unconfined-explicit-full" &&
+              typeof input.windowsJobHost.inspectUnboundSessionRecords === "function";
+            const unboundBlocked =
+              launch.state === "cleanup_blocked" &&
+              Boolean(launch.leaseBinding) &&
+              !launch.channelAcquisitionStartedAt &&
+              !launch.outputCheckpointCreatedAt &&
+              isolateEffect?.status === "acknowledged" &&
+              launchEffect?.status === "pending" &&
+              cleanup?.status === "blocked" &&
+              cleanup.blocker?.code === "host_outcome_unknown" &&
+              Boolean(hostResource && hostResource.status !== "succeeded") &&
+              resources.every((resource) => resource.resource === "host" || resource.status === "succeeded");
+            if (!windowsJobEligible) {
+              childAlive = pid === null ? true : isPidAliveFailClosed(pid);
+              blockReason = "Unbound failed-launch owner recovery requires an inspectable Windows Job host under full-access unconfined execution.";
+            } else if (unboundBlocked) {
+              try {
+                const related = await input.windowsJobHost.inspectUnboundSessionRecords!({
+                  runId: input.runId,
+                  sessionId: record.sessionId,
+                });
+                const withEvidence = related.find((item) => item.memberEvidence);
+                const liveSupervisor = related.find((item) => item.supervisorAlive);
+                const liveChild = related.find((item) => item.childAlive);
+                const pidAlive = pid !== null && isPidAliveFailClosed(pid);
+                if (withEvidence?.memberEvidence) {
+                  supportedForOwnerRecovery = false;
+                  supervisorAlive = Boolean(liveSupervisor);
+                  childAlive = Boolean(liveChild) || pidAlive;
+                  blockReason = `Windows Job held ${withEvidence.memberEvidence.count} packaged or unidentified member(s) (${withEvidence.memberEvidence.entries[0]?.detail ?? "unknown"}); automatic or owner recovery is refused.`;
+                } else {
+                  supportedForOwnerRecovery = true;
+                  supervisorPid = liveSupervisor?.supervisorPid ?? null;
+                  supervisorAlive = Boolean(liveSupervisor);
+                  childAlive = Boolean(liveChild) || pidAlive;
+                  if (liveChild && liveChild.pid > 0) pid = liveChild.pid;
+                  blockReason = supervisorAlive
+                    ? `Supervisor PID ${supervisorPid ?? "unknown"} for this session is still running on this machine.`
+                    : childAlive
+                      ? `Process PID ${pid ?? "unknown"} for this session is still running or unverified on this machine; stop it before confirming recovery.`
+                      : undefined;
+                }
+              } catch (inspectionError) {
+                supportedForOwnerRecovery = false;
+                childAlive = true;
+                blockReason = inspectionError instanceof Error
+                  ? inspectionError.message
+                  : "Windows Job record scan failed; unbound owner recovery is refused fail-closed.";
+              }
+            } else {
+              childAlive = pid === null ? true : isPidAliveFailClosed(pid);
+              blockReason = "This failed launch is not in an owner-recoverable unbound host_outcome_unknown state.";
+            }
+          } else {
+            childAlive = pid === null ? true : isPidAliveFailClosed(pid);
+            blockReason = "This process is not backed by an inspectable Windows Job supervisor record; owner dead-supervisor recovery is unavailable.";
+          }
+          const recoverableByOwner = supportedForOwnerRecovery && !supervisorAlive && !childAlive;
+          const fingerprint = computeOwnerProcessRecoveryFingerprint({
+            runId: input.runId,
+            processId: record.processId,
+            ...(backendProcessId ? { backendProcessId } : {}),
+            streamingSessionId: record.streamingSessionId,
+            ...(launchBlocked && launch && !launch.backendBinding ? { launchRevision: launch.revision } : {}),
+            startedAt,
+            pid,
+            supervisorPid,
+            command: record.command,
+            args: record.args,
+          });
+          blockers.push(Object.freeze({
+            processId: record.processId,
+            ...(backendProcessId ? { backendProcessId } : {}),
+            streamingSessionId: record.streamingSessionId,
+            runId: input.runId,
+            agentSessionId: record.sessionId,
+            command: record.command,
+            args: Object.freeze([...record.args]),
+            cwd: record.cwd,
+            startedAt,
+            pid,
+            supervisorPid,
+            supervisorAlive,
+            childAlive,
+            supportedForOwnerRecovery,
+            recoverableByOwner,
+            ...(blockReason ? { blockReason } : {}),
+            fingerprint,
+          }));
+        }
+        return Object.freeze(blockers);
+      },
+      async acknowledgeOwnerRecovery(ackInput: { readonly items: readonly OwnerProcessRecoveryAcknowledgeItem[]; readonly reason: string }) {
+        if (closed) throw new Error("ExecutionHost run binding is closed.");
+        const reason = ackInput.reason.trim();
+        if (!reason) throw new Error("Owner process recovery requires a non-empty reason.");
+        if (!Array.isArray(ackInput.items) || ackInput.items.length === 0) {
+          throw new Error("Owner process recovery requires at least one process item.");
+        }
+        const currentBlockers = await binding.inspectOwnerRecovery!();
+        const byId = new Map(currentBlockers.map((item) => [item.processId, item]));
+        const selected: OwnerProcessRecoveryBlocker[] = [];
+        const seen = new Set<string>();
+        for (const item of ackInput.items) {
+          if (seen.has(item.processId)) continue;
+          seen.add(item.processId);
+          const blocker = byId.get(item.processId);
+          if (!blocker) {
+            throw new Error(`Process ${item.processId} is not currently blocked for owner recovery in run ${input.runId}.`);
+          }
+          if (blocker.fingerprint !== item.fingerprint) {
+            throw new Error(`process_identity_mismatch: Recovery fingerprint for process ${item.processId} does not match the current state; re-inspect and try again.`);
+          }
+          if (!blocker.recoverableByOwner) {
+            throw new Error(`process_still_alive: ${blocker.blockReason ?? `Process ${item.processId} cannot be recovered.`}`);
+          }
+          selected.push(blocker);
+        }
+        const selectedIds = new Set(selected.map((item) => item.processId));
+        const affectedSessions = new Set(selected.map((item) => item.agentSessionId));
+        // Refuse partial-session acknowledgement when another blocker in the same agentSessionId is still unselected
+        // so escape-mark sweeping never touches a session with another live/unacknowledged launch.
+        for (const agentSessionId of affectedSessions) {
+          const unselectedInSession = currentBlockers.filter(
+            (item) =>
+              (item.agentSessionId === agentSessionId || item.agentSessionId.startsWith(`${agentSessionId}:subagent:`)) &&
+              !selectedIds.has(item.processId),
+          );
+          if (unselectedInSession.length > 0) {
+            throw new Error(
+              `process_cleanup_unverified: Session ${agentSessionId} has other unacknowledged processes (${unselectedInSession.map((item) => item.processId).join(", ")}); acknowledge all blockers for the session together.`,
+            );
+          }
+        }
+        // Sweep escaped processes carrying each touched session's AIBOARD_PROCESS_MARK BEFORE
+        // irreversibly persisting ownerRecovery or releasing durable records, so any failed or
+        // unended escape sweep leaves every durable record intact and quarantined across restarts.
+        if (escapeMarks) {
+          for (const agentSessionId of affectedSessions) {
+            await sweepEscapedProcesses(escapeMarks, escapeSweep, { sessionId: agentSessionId }, input.escapeSweepFault);
+          }
+        }
+        const storedByProcessId = new Map(
+          input.managedProcesses.listStoredRunRecords(input.runId).map((record) => [record.processId, record]),
+        );
+        const acknowledgedProcessIds: string[] = [];
+        for (const blocker of selected) {
+          const storedRecord = storedByProcessId.get(blocker.processId);
+          const launchId = storedRecord?.launchId ?? `managed-launch-${blocker.processId}`;
+          const session = blocker.streamingSessionId
+            ? streamingKernel.store.readBySession(blocker.streamingSessionId)
+            : undefined;
+          const launch = session ? undefined : streamingKernel.store.readHostLaunch(launchId);
+          if (blocker.backendProcessId) {
+            if (!input.windowsJobHost.acknowledgeDeadSupervisor) {
+              throw new Error(`process_cleanup_unverified: Backing Windows Job host is unavailable for ${blocker.processId}.`);
+            }
+            await input.windowsJobHost.acknowledgeDeadSupervisor(
+              blocker.backendProcessId,
+              { runId: input.runId, sessionId: blocker.agentSessionId },
+              blocker.startedAt,
+              { reason },
+            );
+            if (session && session.state !== "released") {
+              // cleanupOwnedSession throws on failure and returns { released: true } on success.
+              await streamingRuntime.cleanupOwnedSession({
+                sessionId: blocker.streamingSessionId!,
+                timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
+              });
+            } else if (launch && launch.state !== "released" && launch.state !== "handed_off") {
+              await streamingRuntime.cleanupOwnedLaunch({
+                launchId,
+                timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
+              });
+            }
+          } else if (launch && launch.state === "cleanup_blocked" && !launch.backendBinding) {
+            if (
+              input.platform !== "windows" ||
+              input.permissionProfile !== "full" ||
+              launch.leaseBinding?.providerId !== "runner-unconfined-explicit-full" ||
+              typeof input.windowsJobHost.inspectUnboundSessionRecords !== "function"
+            ) {
+              throw new Error(`process_cleanup_unverified: Unbound failed-launch owner recovery is unavailable for ${blocker.processId}.`);
+            }
+            if (storedRecord && storedRecord.pid > 0 && isPidAliveFailClosed(storedRecord.pid)) {
+              throw new Error(`process_still_alive: Process PID ${storedRecord.pid} is still running on this machine.`);
+            }
+            const related = await input.windowsJobHost.inspectUnboundSessionRecords({
+              runId: input.runId,
+              sessionId: blocker.agentSessionId,
+            });
+            if (related.some((item) => item.memberEvidence || item.supervisorAlive || item.childAlive)) {
+              throw new Error(`process_still_alive: Session ${blocker.agentSessionId} still has a live or unverified Windows Job process.`);
+            }
+            await streamingRuntime.acknowledgeOwnerRecoveryLaunch({
+              launchId,
+              reason,
+              timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
+            });
+          } else {
+            throw new Error(`process_cleanup_unverified: Backing Windows Job host is unavailable for ${blocker.processId}.`);
+          }
+          acknowledgedProcessIds.push(blocker.processId);
+        }
+        // Persist terminal managed-process records ONLY for the acknowledged process IDs.
+        await input.managedProcesses.stopProcesses(acknowledgedProcessIds);
+        const remaining = await binding.inspectOwnerRecovery!();
+        return Object.freeze({
+          acknowledgedProcessIds: Object.freeze(acknowledgedProcessIds),
+          remaining,
         });
       },
       snapshot() {
@@ -957,63 +1343,60 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
             // calls never depend on the spare, and a missing method (fakes)
             // is skipped.
             try { await input.windowsJobHost.retireSpare?.({ runId: input.runId }); } catch (error) { failures.push(error); }
-            try { await input.managedProcesses.stopRun(input.runId); } catch (error) { failures.push(error); }
             try { await executionGrants.revokeAll("cleanup"); } catch (error) { failures.push(error); }
-            try {
-              consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
-            } catch (error) { failures.push(error); }
-            for (const sessionId of streamingKernel.store.listSessionIds()) {
-              if (streamingKernel.store.readBySession(sessionId)?.state === "released") continue;
+            if (quarantined && !launchedInThisRunner) {
+              // Startup-quarantined runs never launched work in this Runner; leave
+              // their pre-existing unverified records untouched on disk for next startup.
+              cleanupDutiesSettled = failures.length === 0;
+            } else {
+              try { await input.managedProcesses.stopRun(input.runId); } catch (error) { failures.push(error); }
               try {
-                await streamingRuntime.cleanupOwnedSession({ sessionId, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
+                consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: input.streamingRecoveryMaxRecords, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
               } catch (error) { failures.push(error); }
-            }
-            try {
-              consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
-            } catch (error) { failures.push(error); }
-            for (const sessionId of streamingKernel.store.listSessionIds()) {
-              const record = streamingKernel.store.readBySession(sessionId);
-              if (record && record.state !== "released") {
-                failures.push(new Error(`Streaming session ${sessionId} remains unreleased in ${record.state}.`));
+              for (const sessionId of streamingKernel.store.listSessionIds()) {
+                if (streamingKernel.store.readBySession(sessionId)?.state === "released") continue;
+                try {
+                  await streamingRuntime.cleanupOwnedSession({ sessionId, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
+                } catch (error) { failures.push(error); }
               }
-            }
-            // Recovery is bounded; terminal ownership must also hold for every
-            // durable launch, including records beyond either recovery pass.
-            for (const launchId of streamingKernel.store.listHostLaunchIds()) {
-              const record = streamingKernel.store.readHostLaunch(launchId);
-              if (record?.state === "released") continue;
-              if (record?.state === "handed_off" &&
-                  streamingKernel.store.readBySession(record.sessionId)?.state === "released") continue;
-              failures.push(new Error(`Streaming launch ${launchId} remains unreleased in ${record?.state ?? "missing"}.`));
-            }
-            try {
-              await subprocessKernel.runtime.reconcileStartup();
-              settledSubprocesses = assertSubprocessCleanupSettled(subprocessKernel.readOnlyStore, subprocessResidue);
-            } catch (error) { failures.push(error); }
-            try {
-              await input.cleanupFault?.({
-                runId: input.runId,
-                point: "before_isolation_recovery",
-              });
-              const recovery = await isolation.recoverOwnedLeases();
-              const blockers = recovery.flatMap((entry) => entry.blockers);
-              if (blockers.length > 0) throw new Error(blockers.join(" "));
-            } catch (error) { failures.push(error); }
-            // Last, once every process the run's stores record is released: no live Runner-owned process carries a mark
-            // now, so every marked process still alive was started outside a Job, and is ended or leaves the close failed.
-            if (failures.length === 0 && sweepEscapes) {
-              try { await sweepEscapes({}); } catch (error) { failures.push(error); }
-            }
-            if (failures.length === 0) {
-              cleanupDutiesSettled = true;
-              // Every process the run's stores record as released is final there, so the shared Job host may delete
-              // those records and their raw output. It re-checks each stop itself and keeps anything unproven. The
-              // list is taken now, while the stores are open; the deletions run off the close path, tracked so the
-              // ExecutionHost's own close waits for them. Best effort: a record that stays is only disk, never authority.
-              if (input.jobRecordRetention && input.windowsJobHost.retireReleasedRecords && settledSubprocesses) {
-                let released: WindowsJobReleasedRecord[] = [];
-                try { released = releasedWindowsJobRecords(input.runId, settledSubprocesses, streamingKernel.store); } catch { released = []; }
-                input.jobRecordRetention.track(input.windowsJobHost.retireReleasedRecords({ runId: input.runId, released }).catch(() => undefined));
+              try {
+                consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: input.streamingRecoveryMaxRecords, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
+              } catch (error) { failures.push(error); }
+              for (const sessionId of streamingKernel.store.listSessionIds()) {
+                const record = streamingKernel.store.readBySession(sessionId);
+                if (record && record.state !== "released") {
+                  failures.push(new Error(`Streaming session ${sessionId} remains unreleased in ${record.state}.`));
+                }
+              }
+              // Recovery is bounded; terminal ownership must also hold for every
+              // durable launch, including records beyond either recovery pass.
+              for (const launchId of streamingKernel.store.listHostLaunchIds()) {
+                const record = streamingKernel.store.readHostLaunch(launchId);
+                if (record?.state === "released") continue;
+                if (record?.state === "handed_off" &&
+                    streamingKernel.store.readBySession(record.sessionId)?.state === "released") continue;
+                failures.push(new Error(`Streaming launch ${launchId} remains unreleased in ${record?.state ?? "missing"}.`));
+              }
+              try {
+                await subprocessKernel.runtime.reconcileStartup();
+                settledSubprocesses = assertSubprocessCleanupSettled(subprocessKernel.readOnlyStore, subprocessResidue);
+              } catch (error) { failures.push(error); }
+              try {
+                await input.cleanupFault?.({
+                  runId: input.runId,
+                  point: "before_isolation_recovery",
+                });
+                const recovery = await isolation.recoverOwnedLeases();
+                const blockers = recovery.flatMap((entry) => entry.blockers);
+                if (blockers.length > 0) throw new Error(blockers.join(" "));
+              } catch (error) { failures.push(error); }
+              // Last, once every process the run's stores record is released: no live Runner-owned process carries a mark
+              // now, so every marked process still alive was started outside a Job, and is ended or leaves the close failed.
+              if (failures.length === 0 && sweepEscapes) {
+                try { await sweepEscapes({}); } catch (error) { failures.push(error); }
+              }
+              if (failures.length === 0) {
+                cleanupDutiesSettled = true;
               }
             }
           }
@@ -1021,6 +1404,15 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
             throw new AggregateError(failures, `ExecutionHost run ${input.runId} cleanup failed.`);
           }
           await constructionOwner.closeInspections();
+          // Every process the run's stores record as released is final there, so the shared Job host may delete
+          // those records and their raw output. It re-checks each stop itself and keeps anything unproven. The
+          // list is taken now, while the stores are open, after process inspection has retired; the deletions run
+          // off the close path, tracked so the ExecutionHost's own close waits for them. Best effort: a record that
+          // stays is only disk, never authority.
+          let releasedToRetire: WindowsJobReleasedRecord[] | undefined;
+          if (!streamingStoreClosed && input.jobRecordRetention && input.windowsJobHost.retireReleasedRecords && settledSubprocesses) {
+            try { releasedToRetire = releasedWindowsJobRecords(input.runId, settledSubprocesses, streamingKernel.store); } catch { releasedToRetire = []; }
+          }
           if (!streamingStoreClosed) {
             try {
               streamingKernel.store.close();
@@ -1035,6 +1427,9 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
           }
           if (failures.length > 0) {
             throw new AggregateError(failures, `ExecutionHost run ${input.runId} cleanup failed.`);
+          }
+          if (releasedToRetire !== undefined && input.jobRecordRetention && input.windowsJobHost.retireReleasedRecords) {
+            input.jobRecordRetention.track(input.windowsJobHost.retireReleasedRecords({ runId: input.runId, released: releasedToRetire }).catch(() => undefined));
           }
           managedRuntimeRegistration.detach?.();
           input.onClosed();
@@ -1258,6 +1653,18 @@ function safeSegment(value: string): string {
     throw new Error("ExecutionHost run/session identity is invalid.");
   }
   return value;
+}
+
+function decodeWindowsJobOpaqueProcessId(opaqueIdentity: string | undefined): string | undefined {
+  if (typeof opaqueIdentity !== "string" || !opaqueIdentity) return undefined;
+  try {
+    const parsed = JSON.parse(Buffer.from(opaqueIdentity, "base64url").toString("utf8")) as { processId?: unknown };
+    return typeof parsed.processId === "string" && /^process_[a-zA-Z0-9_-]{1,120}$/.test(parsed.processId)
+      ? parsed.processId
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Reserved by the B3 public-family seam; the host never fabricates this intent. */

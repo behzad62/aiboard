@@ -36,7 +36,7 @@ export function classifyOwnedWorktreeAssociations(
     (association) => association.branch === expectedBranch
   );
   const pathAssociations = associations.filter(
-    (association) => resolve(association.path) === expectedPath
+    (association) => samePath(association.path, expectedPath)
   );
   if (branchAssociations.length === 0 && pathAssociations.length === 0) {
     return "none";
@@ -49,6 +49,14 @@ export function classifyOwnedWorktreeAssociations(
     return "exact";
   }
   return "unexpected";
+}
+
+function samePath(left: string, right: string): boolean {
+  const leftResolved = resolve(left);
+  const rightResolved = resolve(right);
+  return process.platform === "win32"
+    ? leftResolved.toLowerCase() === rightResolved.toLowerCase()
+    : leftResolved === rightResolved;
 }
 
 export async function isEmptyDirectory(path: string): Promise<boolean> {

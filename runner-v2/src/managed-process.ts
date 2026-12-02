@@ -123,6 +123,8 @@ export class ManagedProcessService {
   private closing = false;
   private closed = false;
   private closePromise?: Promise<void>;
+  /** Runs quarantined on startup due to unverified prior-boot/dead-supervisor processes. */
+  private readonly quarantinedRuns = new Set<string>();
 
   constructor(options: ManagedProcessServiceOptions) {
     if (!isAbsolute(options.stateDirectory)) throw new ManagedProcessError("process_record_invalid", "Managed state requires an absolute directory.");
@@ -142,6 +144,11 @@ export class ManagedProcessService {
     if (options.runtime) this.registerRuntime(options.runtime);
   }
 
+  setRunQuarantined(runId: string, quarantined: boolean): void {
+    if (quarantined) this.quarantinedRuns.add(runId);
+    else this.quarantinedRuns.delete(runId);
+  }
+
   /** Composition-only: bind an already-created execution graph, never create one here. */
   registerRuntime(runtime: ManagedProcessRunRuntime): () => void {
     this.assertOpen();
@@ -150,7 +157,7 @@ export class ManagedProcessService {
     if (prior && prior !== runtime) throw new ManagedProcessError("process_runtime_unavailable", "A different managed runtime already owns this run.");
     this.runtimes.set(runtime.runId, runtime);
     return () => {
-      if ([...this.records.values()].some(record => record.runId === runtime.runId && record.status !== "stopped")) throw new ManagedProcessError("process_cleanup_unverified", "Managed runtime cannot detach before exact cleanup is verified.");
+      if (!this.quarantinedRuns.has(runtime.runId) && [...this.records.values()].some(record => record.runId === runtime.runId && record.status !== "stopped")) throw new ManagedProcessError("process_cleanup_unverified", "Managed runtime cannot detach before exact cleanup is verified.");
       if (this.runtimes.get(runtime.runId) === runtime) this.runtimes.delete(runtime.runId);
     };
   }
@@ -158,6 +165,9 @@ export class ManagedProcessService {
   async start(input: StartManagedProcessInput, context: ToolExecutionContext, workspaceRoot = context.workspacePath): Promise<ManagedProcessSnapshot> {
     // process.run launches a shell session (shell-session.ts) under its own grant, as process.start launches a process.
     this.assertOpen(); const exact = exactCall(context, ["process.start", "process.run"]);
+    if (this.quarantinedRuns.has(exact.runId)) {
+      throw new ManagedProcessError("process_recovery_required", `Run ${exact.runId} is quarantined pending owner process recovery.`);
+    }
     if (!workspaceRoot || !isAbsolute(workspaceRoot) || !exact.workspacePath || resolve(workspaceRoot) !== resolve(exact.workspacePath)) throw new ManagedProcessError("invalid_arguments", "Managed start requires the actual absolute calling workspace.");
     const runtime = this.runtime(exact.runId);
     const processId = managedProcessId(this.idFactory());
@@ -478,13 +488,49 @@ export class ManagedProcessService {
   }
 
   /** Trusted control-plane observation, never a model-facing substitute for poll authority. */
+  /** Read-only stored records for a run without probing live runtimes (used by owner recovery inspection). */
+  listStoredRunRecords(runId: string): readonly Readonly<{
+    processId: string;
+    runId: string;
+    sessionId: string;
+    streamingSessionId: string;
+    launchId?: string;
+    command: string;
+    args: readonly string[];
+    cwd: string;
+    pid: number;
+    status: "running" | "stopped" | "exited_unknown";
+    startedAt: string;
+  }>[] {
+    const stored = [];
+    for (const record of this.records.values()) {
+      if (record.runId !== runId) continue;
+      stored.push(Object.freeze({
+        processId: record.processId,
+        runId: record.runId,
+        sessionId: record.sessionId,
+        streamingSessionId: record.streamingSessionId,
+        ...(record.launchId ? { launchId: record.launchId } : {}),
+        command: record.command,
+        args: Object.freeze([...record.args]),
+        cwd: record.cwd,
+        pid: record.pid,
+        status: record.status,
+        startedAt: record.startedAt,
+      }));
+    }
+    return Object.freeze(stored);
+  }
+
   async listRun(runId: string): Promise<ManagedProcessObservation[]> {
     const observations: ManagedProcessObservation[] = [...this.legacy.values()].filter(record => record.runId === runId)
       .map(record => ({ ...historicalSnapshot(record, this.maxPollBytes), runId: record.runId, sessionId: record.sessionId, actor: { ...record.actor }, command: record.command, args: [...record.args], cwd: record.cwd, environmentKeys: [...record.environmentKeys] }));
     for (const record of this.records.values()) {
       if (record.runId !== runId) continue;
       const runtime = this.runtimes.get(runId);
-      const snapshot = runtime ? await runtime.observe(record, undefined, this.maxPollBytes) : managedSnapshot(record);
+      const snapshot = runtime && !this.quarantinedRuns.has(runId)
+        ? await runtime.observe(record, undefined, this.maxPollBytes)
+        : managedSnapshot(record);
       observations.push({ ...snapshot, runId, sessionId: record.sessionId, actor: { ...record.actor }, command: record.command, args: [...record.args], cwd: record.cwd, environmentKeys: [...record.environmentKeys] });
     }
     return observations;
@@ -548,7 +594,7 @@ export class ManagedProcessService {
     const attempt = (async () => {
       // A late start cannot disappear merely because the owner requested close.
       await Promise.allSettled([...this.starts]);
-      await this.stopMatching(() => true);
+      await this.stopMatching((record) => !this.quarantinedRuns.has(record.runId));
       await Promise.allSettled([...this.reads]);
       this.closed = true; this.runtimes.clear();
     })();

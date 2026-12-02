@@ -1286,6 +1286,36 @@ test("policy inspection target fault injection fails closed without empty discov
   }
 });
 
+test("fs.list scopes repository snapshot to requested subdirectory so directories past maxEntries are not returned empty", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-fs-list-scoped-"));
+  const workspace = join(root, "workspace");
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  mkdirSync(join(workspace, "a-prefix"), { recursive: true });
+  mkdirSync(join(workspace, "z-target"), { recursive: true });
+  for (let i = 0; i < 6; i += 1) {
+    writeFileSync(join(workspace, "a-prefix", `file-${i}.ts`), `export const a${i} = ${i};\n`);
+  }
+  writeFileSync(join(workspace, "z-target", "one.ts"), "export const one = 1;\n");
+  writeFileSync(join(workspace, "z-target", "two.ts"), "export const two = 2;\n");
+  try {
+    const repository = new RepositoryIntelligence();
+    const broker = new ToolBroker({ permissionProfile: "full", workspacePath: workspace, artifacts });
+    for (const tool of createFilesystemTools({ artifacts, repository, maxEntries: 3 })) {
+      broker.register(tool);
+    }
+    const listed = await invoke(broker, "scoped_list", "fs.list", { path: "z-target", maxDepth: 1 });
+    assert.equal(listed.isError, false);
+    const payload = json(listed) as { entries: Array<{ path: string; type: string }>; truncated: boolean };
+    assert.deepEqual(
+      payload.entries.map((entry) => entry.path),
+      ["z-target/one.ts", "z-target/two.ts"],
+    );
+    assert.equal(payload.truncated, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function sameFilesystemObject(lowerPath: string, upperPath: string): boolean {
   try {
     const lower = statSync(lowerPath, { bigint: true });

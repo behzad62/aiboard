@@ -70,6 +70,8 @@ async function fixture(options: {
   closeFailures?: number;
   configs?: readonly RunnerProviderConfig[];
   saved?: readonly NativeBuildSpec[];
+  onFiles?: () => Promise<import("../src/integration-manager.js").IntegrationFileSnapshot>;
+  onClose?: () => void;
 } = {}): Promise<Fixture> {
   let closeFailures = options.closeFailures ?? 0;
   const root = mkdtempSync(join(tmpdir(), "aiboard-crew-change-"));
@@ -123,11 +125,15 @@ async function fixture(options: {
         usage: () => { throw new Error("unused"); },
         observability: async () => { throw new Error("unused"); },
         transcript: async () => ({ turns: [], cursor: 0 }),
-        files: async () => { throw new Error("unused"); },
+        files: async () => {
+          if (options.onFiles) return await options.onFiles();
+          throw new Error("unused");
+        },
         compact: async () => undefined,
         projectHandoff: async () => { throw new Error("unused"); },
         cleanup: async () => undefined,
         close: async () => {
+          options.onClose?.();
           if (closeFailures > 0) {
             closeFailures -= 1;
             throw new AggregateError([new Error("Subprocess inv-1 cleanup remains unverified in orphaned.")], "Could not close all native Build handle resources.");
@@ -321,6 +327,58 @@ test("CW4 a spec saved before CW4 with a CLI verifier is a runtime_construction 
     assert.equal((recovered.failures[0]!.error as { code?: string }).code, "cli_runtime_role_refused");
     assert.deepEqual(f.created.map((created) => created.runId), [spec.runId], "the other Build recovered");
     assert.equal(f.manager.projection(spec.runId).runId, spec.runId);
+  } finally {
+    await f.close();
+  }
+});
+
+test("providerCredentialsChanged waits for in-flight files() activity before closing the handle", async () => {
+  const timeline: string[] = [];
+  let releaseFiles!: () => void;
+  let filesEntered!: () => void;
+  const filesStarted = new Promise<void>((resolve) => { filesEntered = resolve; });
+  const filesGate = new Promise<void>((resolve) => { releaseFiles = resolve; });
+
+  const f = await fixture({
+    onFiles: async () => {
+      timeline.push("files:start");
+      filesEntered();
+      await filesGate;
+      timeline.push("files:end");
+      return {
+        source: "integration",
+        revision: "a".repeat(40),
+        appliedToProject: false,
+        omittedFileCount: 0,
+        files: [],
+      };
+    },
+    onClose: () => {
+      timeline.push("handle:close");
+    },
+  });
+  try {
+    const filesPromise = f.manager.files(spec.runId);
+    await filesStarted;
+
+    // Trigger credential refresh while files() is still running (as happens on Runner reconnect).
+    const refreshPromise = f.manager.providerCredentialsChanged([
+      { runtimeId: "deepseek:flash", providerId: "deepseek" },
+    ]);
+    // Give microtasks a turn: handle.close() must NOT have fired yet.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.deepEqual(timeline, ["files:start"], "rebuildRuntime must wait for in-flight files() before closing the handle");
+
+    // A concurrent resume() arriving during rebuild must wait and run on the newly rebuilt open handle.
+    const resumePromise = f.manager.resume(spec.runId, "resume:after-refresh");
+    releaseFiles();
+
+    const [snapshot, refreshed, resumed] = await Promise.all([filesPromise, refreshPromise, resumePromise]);
+    assert.equal(snapshot.revision, "a".repeat(40));
+    assert.deepEqual(refreshed, [spec.runId]);
+    assert.equal(resumed.status, "running");
+    assert.deepEqual(timeline, ["files:start", "files:end", "handle:close"]);
+    assert.equal(f.created.length, 2, "handle was cleanly rebuilt once files() settled");
   } finally {
     await f.close();
   }

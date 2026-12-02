@@ -9,7 +9,7 @@ import { verifyFinalizedEvidence, createEvidenceContinuation, initialEvidenceCon
 import { registerConsumedExecutionGrantRevoker, type ConsumedExecutionGrantClaims, type ExecutionGrantBinding, type OpaqueExecutionGrant } from "./execution-grants.js";
 import type { LaunchOperationAuthorizationRequest, OperationAuthorizationAssertion, SessionAuthority, SessionInteractionRequest, SessionOperationAuthorization, SessionOperationRequest } from "./session-authority.js";
 import type { AdoptedCleanupBlockerCode, AdoptedCleanupEvidenceReference, AdoptedCleanupResourceFact, AdoptedCleanupResourceKind, HostCleanupFailure, HostCleanupFailureCode, HostCleanupResourceFact, HostLaunchRecord, StreamingSessionBackendBinding, StreamingSessionEnvelope, StreamingSessionLease, StreamingSessionRecord, StreamingSessionStoreKernel } from "./streaming-session-store.js";
-import { ADOPTED_CLEANUP_BLOCKER_MESSAGES, HOST_CLEANUP_FAILURE_MESSAGES, HOST_LAUNCH_RECORD_VERSION, StreamingSessionStoreError, getStreamingSessionKernelWriter, validateFinalizedEvidenceObservation } from "./streaming-session-store.js";
+import { ADOPTED_CLEANUP_BLOCKER_MESSAGES, HOST_CLEANUP_FAILURE_MESSAGES, HOST_LAUNCH_RECORD_VERSION, StreamingSessionStoreError, getStreamingSessionKernelWriter, validateFinalizedEvidenceObservation, validateVerifiedQuiescenceObservation } from "./streaming-session-store.js";
 import { BoundedProtocolQueue } from "./bounded-protocol-queue.js";
 import { createProtocolEvidenceTee, type EvidenceSpoolSink } from "./protocol-evidence-tee.js";
 import { createStreamingOutputController, type StreamingOutputMetadata, type StreamingOutputStream } from "./streaming-output-controller.js";
@@ -1349,6 +1349,30 @@ export function createStreamingProcessSessionRuntime(options: StreamingRuntimeOp
         // The store rechecks the entire checkpoint and exact session authority in
         // one transaction. Observation never issues or retains an effect attempt.
         record = writer.apply({ ...observation, at: clock().toISOString() });
+      } else if (blocked.length === 1 && !blocked[0]!.attempt && blocked[0]!.resource === "workload_quiescence" &&
+          blocked[0]!.blocker?.code === "workload_outcome_unknown") {
+        // Read-only exact-backend quiescence observation under the current fence: issues
+        // neither a stop nor an application RPC, and resolves only on proven backend exit.
+        const observation = { type: "observe_verified_quiescence", sessionId, ownerId: run.ownerId, fencingToken: run.fencingToken,
+          expectedRevision: record.revision, effectId: cleanup.effectId, resourceIdentity: blocked[0]!.identity,
+          at: clock().toISOString(), deadlineAt: new Date(run.deadlineAt).toISOString() };
+        validateVerifiedQuiescenceObservation(record, observation);
+        const context = contextFor(record, live);
+        try { await prepareAdoptedCleanupOutput(record, context); }
+        catch { throw runnerSessionError("cleanup_blocked", "Exact output cleanup authority is unavailable."); }
+        exactCleanupOwner(sessionId, record.ownerId, record.fencingToken);
+        context.control = adoptedBackendControl(record);
+        const observed = await options.host.observeQuiescence({
+          launchId: context.control.launch.launchId,
+          record: context.control.launch,
+          fence: context.control.fence,
+          deadlineAt: run.deadlineAt,
+        });
+        if (observed !== "verified" || clock().getTime() >= run.deadlineAt) {
+          throw runnerSessionError("cleanup_blocked", "Workload quiescence remains unverified.");
+        }
+        assertAuthority();
+        record = writer.apply({ ...observation, at: clock().toISOString() });
       } else if (blocked.length === 1 && !blocked[0]!.attempt) {
         record = writer.apply({
           type: "retry_cleanup_resource", sessionId, ownerId: record.ownerId, fencingToken: record.fencingToken,
@@ -1738,6 +1762,45 @@ export function createStreamingProcessSessionRuntime(options: StreamingRuntimeOp
       await bounded(runHostCleanup(input.launchId, input.timeoutMs, input.signal), input.timeoutMs, input.signal);
       if (options.kernel.store.readHostLaunch(input.launchId)?.state !== "released")
         throw runnerSessionError("cleanup_blocked", "Failed-launch cleanup has not certified exact resource release.");
+      return Object.freeze({ released: true as const });
+    },
+    async acknowledgeOwnerRecoveryLaunch(input: { readonly launchId: string; readonly reason: string; readonly timeoutMs: number }) {
+      if (!input.launchId || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 3_600_000)
+        throw runnerSessionError("cleanup_blocked", "Exact owner-recovery launch bounds are invalid.");
+      const reason = input.reason.trim();
+      if (!reason || reason.length > 500)
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires a bounded non-empty reason.");
+      if (hostCleanupRuns.has(input.launchId) || unresolvedProviderEffects.has(input.launchId) || lateLaunchResults.has(input.launchId))
+        throw runnerSessionError("cleanup_blocked", "Host launch cleanup or late provider launch settlement is still in flight.");
+      const record = options.kernel.store.readHostLaunch(input.launchId);
+      if (!record || record.state === "released") return Object.freeze({ released: true as const });
+      if (record.state === "handed_off")
+        throw runnerSessionError("cleanup_blocked", "An adopted session requires its session cleanup owner.");
+      if (record.state !== "cleanup_blocked" || !record.leaseBinding || record.backendBinding || record.channelAcquisitionStartedAt || record.outputCheckpointCreatedAt)
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement applies only to isolated unbound blocked launches.");
+      const isolate = record.effects.find((effect) => effect.effectId === `isolate:${record.launchId}`);
+      const launch = record.effects.find((effect) => effect.effectId === `launch:${record.launchId}`);
+      if (isolate?.status !== "acknowledged" || launch?.status !== "pending")
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires an acknowledged isolation and pending launch.");
+      const existingCleanup = cleanupEffect(record);
+      if (!existingCleanup || existingCleanup.status !== "blocked" || existingCleanup.blocker?.code !== "host_outcome_unknown")
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires a host_outcome_unknown blocker.");
+      const resources = existingCleanup.resources ?? [];
+      const hostResource = resources.find((resource) => resource.resource === "host");
+      if (!hostResource || hostResource.status === "succeeded" || resources.some((resource) => resource.resource !== "host" && resource.status !== "succeeded"))
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement requires all non-host cleanup resources to be settled.");
+      const released = writer.transitionLaunch({
+        type: "acknowledge_owner_recovery_cleanup",
+        launchId: input.launchId,
+        ownerId: record.ownerId,
+        fencingToken: record.fencingToken,
+        expectedRevision: record.revision,
+        reason,
+        at: clock().toISOString(),
+      });
+      hostCleanupFailures.delete(input.launchId);
+      if (released.state !== "released")
+        throw runnerSessionError("cleanup_blocked", "Owner recovery launch acknowledgement did not settle the host launch.");
       return Object.freeze({ released: true as const });
     },
     async cleanupOwnedSession(input: {

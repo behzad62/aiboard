@@ -41,6 +41,11 @@ export function remoteDeviceDirectory(options: StateLocationOptions): string {
   return (options.platform === "win32" ? win32 : posix).join(userDataRoot(options), "remote");
 }
 
+/** Per-user workspace store (chats, benchmark history, model stats, provider artifacts) inside the Runner data root. */
+export function workspaceStorageDirectory(options: StateLocationOptions): string {
+  return (options.platform === "win32" ? win32 : posix).join(userDataRoot(options), "workspace-store");
+}
+
 /** The per-user AIBoard data root: per-folder state, the remote device key and the AIBoard home key live here. */
 export function userDataRoot(options: StateLocationOptions): string {
   const paths = options.platform === "win32" ? win32 : posix;
@@ -52,10 +57,20 @@ export function userDataRoot(options: StateLocationOptions): string {
     }
     base = paths.join(local, "AIBoard");
   } else if (options.platform === "darwin") {
+    if (!options.home || !paths.isAbsolute(options.home)) {
+      throw new Error("launcher_state_unverified: HOME must be an absolute path; choose --state-dir.");
+    }
     base = paths.join(options.home, "Library", "Application Support", "AIBoard");
   } else {
     const xdg = options.environment.XDG_DATA_HOME;
-    base = paths.join(xdg && paths.isAbsolute(xdg) ? xdg : paths.join(options.home, ".local", "share"), "aiboard");
+    if (xdg && paths.isAbsolute(xdg)) {
+      base = paths.join(xdg, "aiboard");
+    } else {
+      if (!options.home || !paths.isAbsolute(options.home)) {
+        throw new Error("launcher_state_unverified: HOME or XDG_DATA_HOME must be an absolute path; choose --state-dir.");
+      }
+      base = paths.join(options.home, ".local", "share", "aiboard");
+    }
   }
   return base;
 }

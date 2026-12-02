@@ -94,7 +94,14 @@ export async function fetchProviderJson<T>(
         "timeout"
       );
     }
-    throw error;
+    if (init.signal?.aborted || error instanceof ProviderTransportError || (error instanceof Error && error.name === "AbortError")) {
+      throw error;
+    }
+    throw new ProviderTransportError(
+      error instanceof Error ? error.message : "Provider request failed.",
+      undefined,
+      "network_error"
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -120,9 +127,22 @@ export function toolResultText(result: ToolResult): string {
     : content;
 }
 
-export function safeToolArguments(value: unknown): unknown {
+export interface ParseToolArgumentsOptions {
+  truncatedAtMaxTokens?: boolean;
+}
+
+export function isMalformedToolArguments(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record._malformedArgumentsJson === "string";
+}
+
+export function safeToolArguments(
+  value: unknown,
+  options?: ParseToolArgumentsOptions,
+): unknown {
   if (typeof value !== "string") return value ?? {};
-  return parseToolArgumentsJson(value);
+  return parseToolArgumentsJson(value, options);
 }
 
 /**
@@ -130,7 +150,10 @@ export function safeToolArguments(value: unknown): unknown {
  * dropped: what remains is exactly the model's text, and a 12 KB submit_task was refused for one
  * stray "}" (tunnel run). Anything else malformed is reported, never repaired.
  */
-export function parseToolArgumentsJson(text: string): unknown {
+export function parseToolArgumentsJson(
+  text: string,
+  options?: ParseToolArgumentsOptions,
+): unknown {
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -146,6 +169,13 @@ export function parseToolArgumentsJson(text: string): unknown {
         // keep trimming closers
       }
     }
+    if (options?.truncatedAtMaxTokens) {
+      return {
+        _malformedArgumentsJson: text.length > 400 ? text.slice(-400) : text,
+        _truncatedAtMaxTokens: true,
+        _truncatedBytes: text.length,
+      };
+    }
     return { _malformedArgumentsJson: text };
   }
 }
@@ -160,9 +190,10 @@ function contentBlockText(block: ToolContentBlock): string {
   });
 }
 
-function providerError(data: unknown): { message?: string; code?: string } {
-  if (!data || typeof data !== "object") return {};
-  const record = data as Record<string, unknown>;
+export function providerError(data: unknown): { message?: string; code?: string } {
+  const root = Array.isArray(data) ? data[0] : data;
+  if (!root || typeof root !== "object") return {};
+  const record = root as Record<string, unknown>;
   const nested = record.error;
   if (nested && typeof nested === "object") {
     const error = nested as Record<string, unknown>;
@@ -184,7 +215,7 @@ function providerError(data: unknown): { message?: string; code?: string } {
   };
 }
 
-function retryAfter(value: string | null): number | undefined {
+export function retryAfter(value: string | null): number | undefined {
   if (!value) return undefined;
   const seconds = Number(value);
   if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1_000);

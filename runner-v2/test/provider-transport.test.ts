@@ -1199,6 +1199,86 @@ test("Google transport maps function declarations, function responses, calls, an
   }, "thinking tokens are billed output; cache hits are reported");
 });
 
+test("Google transport merges parallel tool results and adjacent same-role turns for strict alternation", async () => {
+  let capturedBody: string | undefined;
+  const model = new GoogleModel({
+    baseUrl: "https://generativelanguage.example/v1beta",
+    apiKey: "google-secret",
+    modelId: "gemini-code",
+    fetch: async (_input, init) => {
+      capturedBody = String(init?.body);
+      return Response.json({
+        responseId: "req_google_merged",
+        candidates: [{ finishReason: "STOP", content: { role: "model", parts: [{ text: "Done." }] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2 },
+      });
+    },
+  });
+  await model.complete({
+    sessionId: "session_google_merged",
+    messages: [
+      { id: "s1", role: "system", content: "System." },
+      { id: "u1", role: "user", content: "Start task." },
+      { id: "a_reason", role: "assistant", content: [{ type: "reasoning", text: "Thinking only." }] },
+      {
+        id: "a1",
+        role: "assistant",
+        content: [
+          { type: "tool_call", callId: "c1", name: "fs.read", arguments: { path: "a.ts" } },
+          { type: "tool_call", callId: "c2", name: "fs.read", arguments: { path: "b.ts" } },
+        ],
+      },
+      {
+        id: "t1",
+        role: "tool",
+        content: { callId: "c1", toolName: "fs.read", isError: false, content: [{ type: "text", text: "A" }] },
+      },
+      {
+        id: "t2",
+        role: "tool",
+        content: { callId: "c2", toolName: "fs.read", isError: false, content: [{ type: "text", text: "B" }] },
+      },
+      { id: "u2", role: "user", content: "Resume checkpoint." },
+      { id: "u3", role: "user", content: "Additional guidance." },
+      { id: "a2", role: "assistant", content: [{ type: "text", text: "Continuing." }] },
+      { id: "s_mid", role: "system", content: "Mid-session reminder." },
+      {
+        id: "a3",
+        role: "assistant",
+        content: [{ type: "tool_call", callId: "c3", name: "fs.read", arguments: { path: "c.ts" } }],
+      },
+      {
+        id: "t3",
+        role: "tool",
+        content: { callId: "c3", toolName: "fs.read", isError: false, content: [{ type: "text", text: "C" }] },
+      },
+    ],
+    tools: [{
+      name: "fs.read",
+      description: "Read a file",
+      inputSchema: { type: "object", properties: { path: { type: "string" } } },
+      readOnly: true,
+      effect: "none",
+    }],
+  });
+
+  const body = JSON.parse(capturedBody ?? "{}") as {
+    systemInstruction: { parts: Array<{ text: string }> };
+    contents: Array<{ role: string; parts: Array<{ text?: string; functionCall?: { id: string }; functionResponse?: { id: string } }> }>;
+  };
+  assert.equal(body.systemInstruction.parts[0].text, "System.\n\nMid-session reminder.");
+  assert.deepEqual(body.contents.map((c) => c.role), ["user", "model", "user", "model", "user"]);
+  assert.equal(body.contents[0].parts[0].text, "Start task.");
+  assert.deepEqual(body.contents[1].parts.map((p) => p.functionCall?.id), ["c1", "c2"]);
+  assert.deepEqual(
+    body.contents[2].parts.map((p) => p.functionResponse?.id ?? p.text),
+    ["c1", "c2", "Resume checkpoint.", "Additional guidance."],
+  );
+  assert.equal(body.contents[3].parts[0].text, "Continuing.");
+  assert.equal(body.contents[3].parts[1].functionCall?.id, "c3");
+  assert.equal(body.contents[4].parts[0].functionResponse?.id, "c3");
+});
+
 test("native HTTP provider failures preserve routing metadata without leaking secrets", async () => {
   const model = new OpenAICompatibleModel({
     baseUrl: "https://gateway.example/v1",
@@ -1249,6 +1329,30 @@ test("native Build factory instantiates every provider-neutral transport", () =>
     ...common,
     transport: "google",
   }) instanceof GoogleModel);
+});
+
+test("AccountRunnerModel dynamically resolves a refreshed Account Runner baseUrl and token", async () => {
+  let active = { baseUrl: "http://127.0.0.1:41001", runnerToken: "token-old" };
+  const calls: Array<{ url: string; token: string | null }> = [];
+  const model = new AccountRunnerModel({
+    baseUrl: active.baseUrl,
+    runnerPath: "chatgpt",
+    runnerToken: active.runnerToken,
+    modelId: "gpt-6.2-sol",
+    resolveConnection: () => active,
+    fetch: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      calls.push({ url: String(input), token: headers.get("x-runner-token") });
+      return Response.json({ content: "ok" });
+    },
+  });
+  await model.complete({ sessionId: "s1", messages: [], tools: [] });
+  active = { baseUrl: "http://127.0.0.1:52289", runnerToken: "token-new" };
+  await model.complete({ sessionId: "s2", messages: [], tools: [] });
+  assert.deepEqual(calls, [
+    { url: "http://127.0.0.1:41001/providers/chatgpt/chat", token: "token-old" },
+    { url: "http://127.0.0.1:52289/providers/chatgpt/chat", token: "token-new" },
+  ]);
 });
 
 test("factory-created direct transports preserve canonical reasoning effort in provider-native bodies", async () => {

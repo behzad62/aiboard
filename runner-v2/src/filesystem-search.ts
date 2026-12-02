@@ -166,12 +166,13 @@ export class SearchError extends Error {
  * Minimal bounded glob: `*` (no slash), `**` (any depth), `?`, `{a,b}` and `[...]` classes.
  * A pattern without `/` matches the basename at any depth; otherwise the workspace-relative path.
  */
-export function compileGlobs(patterns: readonly unknown[] | undefined, label: string): ((path: string) => boolean) | undefined {
+export function compileGlobs(patterns: readonly unknown[] | string | undefined, label: string): ((path: string) => boolean) | undefined {
   if (patterns === undefined) return undefined;
-  if (!Array.isArray(patterns) || patterns.length > SEARCH_LIMITS.maxGlobs || patterns.some(item => typeof item !== "string" || !item || item.length > 256 || item.includes("\0")))
+  const normalizedInput = typeof patterns === "string" ? [patterns] : patterns;
+  if (!Array.isArray(normalizedInput) || normalizedInput.length > SEARCH_LIMITS.maxGlobs || normalizedInput.some(item => typeof item !== "string" || !item || item.length > 256 || item.includes("\0")))
     throw new SearchError("invalid_glob", `${label} must be up to ${SEARCH_LIMITS.maxGlobs} non-empty glob strings.`);
-  if (!patterns.length) return undefined;
-  const compiled = (patterns as string[]).map(pattern => {
+  if (!normalizedInput.length) return undefined;
+  const compiled = (normalizedInput as string[]).map(pattern => {
     const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
     const basenameOnly = !normalized.includes("/");
     return { basenameOnly, expression: new RegExp(`^${globSource(normalized)}$`, "i") };

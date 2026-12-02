@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
+  clearLauncherSession,
+  storeLauncherSession,
+} from "../lib/client/local-runner-handoff";
+import {
   applyToolRuntimeToRequest,
   buildToolResourceState,
   configuredOpenAIFileSearchIntent,
@@ -135,6 +139,42 @@ assert.equal(liveRunnerState.prerequisites.local_editor_executor?.ready, true);
 assert.equal(liveRunnerState.prerequisites.computer_executor?.ready, false);
 assert.equal(liveRunnerState.prerequisites.browser_executor?.ready, false);
 console.log("PASS live Runner V2 health unlocks only the local execution capabilities it actually provides");
+
+// Paired `aiboard` launcher session must unlock local_shell_executor and local_editor_executor
+// even when no manually saved Runner exists in browser settings.
+storeLauncherSession({
+  port: 61894,
+  instanceId: "inst-test",
+  kind: "runner",
+  sessionToken: "launcher-session-token",
+}, null);
+try {
+  let probed: { url: string; token: string } | undefined;
+  const pairedState = await resolveToolRuntimeResourceState({
+    checkRunner: async (conn) => {
+      probed = conn;
+      return {
+        ok: true,
+        protocolVersion: 2,
+        projectPath: "D:/repo",
+        nodeVersion: "24.18.0",
+      };
+    },
+  });
+  assert.deepEqual(probed, { url: "http://127.0.0.1:61894", token: "launcher-session-token" });
+  assert.equal(pairedState.prerequisites.local_shell_executor?.ready, true);
+  assert.equal(pairedState.prerequisites.local_editor_executor?.ready, true);
+  const pairedAnthropicRows = capabilityStatusRows(resolveProviderCapabilityProfile({
+    providerId: "anthropic",
+    modelId: "claude-opus-4-8",
+    resourceState: pairedState,
+  }));
+  assert.equal(pairedAnthropicRows.find((row) => row.capabilityId === "shell")?.statusLabel, "Available now");
+  assert.equal(pairedAnthropicRows.find((row) => row.capabilityId === "apply_patch")?.statusLabel, "Available now");
+  console.log("PASS paired aiboard launcher session marks Shell and Apply Patch Available now");
+} finally {
+  clearLauncherSession(null);
+}
 
 
 let healthChecks = 0;

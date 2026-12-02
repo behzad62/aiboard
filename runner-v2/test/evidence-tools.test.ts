@@ -10,6 +10,7 @@ import { ArtifactStore } from "../src/artifact-store.js";
 import type { CommandOutputCapture } from "../src/command-output-files.js";
 import { evidenceFactArtifactHashes, evidenceFactSummary, RUNNER_RERUN_OF_CLI_CLAIM, type CommandEvidenceFact } from "../src/evidence-store.js";
 import { createEvidenceTools } from "../src/evidence-tools.js";
+import { createExecutionGrantAuthority } from "../src/execution-grants.js";
 import type { GenericProcessResult } from "../src/execution-safety-contracts.js";
 import { encodePng } from "../src/image-inspection.js";
 import type { OneShotCommandExecutor, OneShotCommandRequest } from "../src/one-shot-command-executor.js";
@@ -688,6 +689,128 @@ test("CW6: only the Runner's re-run instance marks a record as a re-run of a CLI
     assert.equal(own.request?.freshExecution, undefined);
     assert.equal(own.result.isError ? undefined : (jsonValue(own.result) as { fact: CommandEvidenceFact }).fact.source, undefined);
     assert.deepEqual(store.list({ runId: "run_1", taskId: "task_a" }).filter((record) => (record.fact as CommandEvidenceFact).source).length, 1);
+  } finally {
+    store.close();
+    fixture.cleanup();
+  }
+});
+
+test("inspect_evidence resolves unique prefixes across paired task and delivery:<task> scopes", async () => {
+  const fixture = evidenceFixture();
+  const store = new SqliteEvidenceStore(fixture.database);
+  const artifacts = new ArtifactStore(fixture.artifacts);
+  try {
+    const workerRec = store.record({
+      runId: "run_1",
+      taskId: "task_a",
+      attempt: 1,
+      createdAt: "2026-11-24T00:00:00.000Z",
+      actor: { role: "worker", id: "worker_1" },
+      idempotencyKey: "worker-ev-1",
+      fact: commandFact(),
+    });
+    const deliveryRec = store.record({
+      runId: "run_1",
+      taskId: "delivery:task_a",
+      attempt: 1,
+      createdAt: "2026-11-24T00:00:01.000Z",
+      actor: { role: "verifier", id: "reviewer_1" },
+      idempotencyKey: "delivery-ev-1",
+      fact: { ...commandFact(), label: "verifier depth check" },
+    });
+    const registry = new ToolRegistry();
+    for (const tool of createEvidenceTools({ store, artifacts, taskId: "task_a", execution: fakeExecution().execution })) {
+      registry.register(tool);
+    }
+    const reviewerCtx = {
+      runId: "run_1",
+      sessionId: "reviewer_session",
+      actor: { role: "verifier" as const, id: "reviewer_1" },
+      workspacePath: fixture.workspace,
+    };
+
+    const byTaskPrefix = await registry.invoke({
+      type: "tool_call",
+      callId: "p1",
+      name: "inspect_evidence",
+      arguments: { taskId: "task_a", evidenceId: deliveryRec.id.slice(0, "evidence_".length + 8) },
+    }, reviewerCtx);
+    assert.equal(byTaskPrefix.isError, false, JSON.stringify(byTaskPrefix.error));
+    assert.equal((jsonValue(byTaskPrefix) as Array<{ id: string; taskId: string }>)[0]!.id, deliveryRec.id);
+    assert.equal((jsonValue(byTaskPrefix) as Array<{ id: string; taskId: string }>)[0]!.taskId, "delivery:task_a");
+
+    const byDeliveryPrefix = await registry.invoke({
+      type: "tool_call",
+      callId: "p2",
+      name: "inspect_evidence",
+      arguments: { taskId: "delivery:task_a", evidenceId: workerRec.id.slice(0, "evidence_".length + 8) },
+    }, reviewerCtx);
+    assert.equal(byDeliveryPrefix.isError, false, JSON.stringify(byDeliveryPrefix.error));
+    assert.equal((jsonValue(byDeliveryPrefix) as Array<{ id: string; taskId: string }>)[0]!.id, workerRec.id);
+    assert.equal((jsonValue(byDeliveryPrefix) as Array<{ id: string; taskId: string }>)[0]!.taskId, "task_a");
+
+    // When taskId is omitted and the ID belongs to another task, refusal still fails closed
+    // without disclosing any foreign record while reminding the caller to pass taskId explicitly.
+    const otherTaskRec = store.record({
+      runId: "run_1",
+      taskId: "task_other",
+      attempt: 1,
+      createdAt: "2026-11-24T00:00:02.000Z",
+      actor: { role: "worker", id: "worker_2" },
+      idempotencyKey: "other-ev-1",
+      fact: { ...commandFact(), label: "other task secret" },
+    });
+    const omittedTaskMiss = await registry.invoke({
+      type: "tool_call",
+      callId: "p3",
+      name: "inspect_evidence",
+      arguments: { evidenceId: otherTaskRec.id },
+    }, reviewerCtx);
+    assert.equal(omittedTaskMiss.isError, true);
+    assert.equal(omittedTaskMiss.error?.code, "evidence_not_found");
+    assert.match(omittedTaskMiss.error?.message ?? "", /Pass taskId explicitly/);
+    assert.equal((omittedTaskMiss.error?.message ?? "").includes("task_other"), false);
+    assert.equal((omittedTaskMiss.error?.message ?? "").includes(otherTaskRec.id), false);
+  } finally {
+    store.close();
+    fixture.cleanup();
+  }
+});
+
+test("ToolBroker aligns run_evidence_command ExecutionGrant TTL with timeoutMs > 120s", async () => {
+  const fixture = evidenceFixture();
+  const store = new SqliteEvidenceStore(fixture.database);
+  const artifacts = new ArtifactStore(fixture.artifacts);
+  const now = new Date("2026-11-26T00:00:00.000Z");
+  const executionGrants = createExecutionGrantAuthority({ clock: () => now });
+  let observedGrantTtlMs: number | undefined;
+  try {
+    const fake = fakeExecution({
+      onExecute: () => {
+        const active = executionGrants.activeSnapshots();
+        assert.equal(active.length, 1);
+        observedGrantTtlMs = Date.parse(active[0]!.expiresAt) - now.getTime();
+      },
+    });
+    const broker = new ToolBroker({
+      permissionProfile: "full",
+      workspacePath: fixture.workspace,
+      artifacts,
+      executionGrants,
+    });
+    for (const tool of createEvidenceTools({ store, artifacts, taskId: "task_a", execution: fake.execution })) {
+      broker.register(tool);
+    }
+    const result = await broker.invoke({
+      type: "tool_call",
+      callId: "long-evidence-1",
+      name: "run_evidence_command",
+      arguments: { label: "long check", command: "fixture", args: [], timeoutMs: 300_000 },
+    }, workerContext(fixture.workspace));
+    assert.equal(result.isError, false, JSON.stringify(result.error));
+    // run_evidence_command timeoutMs(input) = 300_000 + 5 * 60_000 = 600_000 ms (not capped to 120_000 ms).
+    assert.equal(observedGrantTtlMs, 600_000);
+    assert.equal(executionGrants.activeSnapshots().length, 0);
   } finally {
     store.close();
     fixture.cleanup();

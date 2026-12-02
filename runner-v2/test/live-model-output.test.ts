@@ -87,6 +87,56 @@ test("Anthropic SSE emits text, not tool argument fragments", async () => {
   assert.equal(turn.stopReason, "tool_calls");
   assert.equal(turn.usage?.outputTokens, 8);
 });
+test("Anthropic SSE preserves truncated tool JSON at max_tokens and caches stable prefix before trailing context", async () => {
+  let sentBody: Record<string, unknown> | undefined;
+  const provider = new AnthropicModel({ apiKey: "test", modelId: "claude-opus-5-5", fetch: async (_url, init) => {
+    sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return sse([
+      { type: "message_start", message: { id: "m2", usage: { input_tokens: 100 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t_trunc", name: "do_work" } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"revision":{"id":"p1"' } },
+      { type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { output_tokens: 64_000 } },
+    ]);
+  } });
+  const turn = await provider.complete({
+    ...request(() => {}),
+    messages: [
+      { id: "sys", role: "system", content: "policy" },
+      { id: "u1", role: "user", content: "earlier history" },
+      { id: "context:abc", role: "user", content: "ephemeral snapshot" },
+    ],
+  });
+  const call = turn.blocks.find((block) => block.type === "tool_call");
+  assert.ok(call && call.type === "tool_call");
+  assert.deepEqual(call.arguments, {
+    _malformedArgumentsJson: '{"revision":{"id":"p1"',
+    _truncatedAtMaxTokens: true,
+    _truncatedBytes: 22,
+  });
+  const sentMessages = sentBody?.messages as Array<{ content: unknown }>;
+  assert.deepEqual(sentMessages[0]?.content, [
+    { type: "text", text: "earlier history", cache_control: { type: "ephemeral" } },
+  ]);
+  assert.equal(sentMessages[1]?.content, "ephemeral snapshot");
+
+  // Mid-conversation context snapshot followed by assistant/tool turns still keeps its prefix breakpoint.
+  sentBody = undefined;
+  await provider.complete({
+    ...request(() => {}),
+    messages: [
+      { id: "sys", role: "system", content: "policy" },
+      { id: "u1", role: "user", content: "stable summary" },
+      { id: "context:mid", role: "user", content: "older context snapshot" },
+      { id: "a1", role: "assistant", content: [{ type: "text", text: "checked" }] },
+      { id: "u2", role: "user", content: "follow-up" },
+    ],
+  });
+  const midMessages = (sentBody as Record<string, unknown> | undefined)?.messages as Array<{ content: unknown }>;
+  assert.deepEqual(midMessages[0]?.content, [
+    { type: "text", text: "stable summary", cache_control: { type: "ephemeral" } },
+  ]);
+  assert.equal(midMessages[1]?.content, "older context snapshot");
+});
 test("Gemini SSE streams text and preserves function calls", async () => {
   const received: string[] = [];
   const provider = new GoogleModel({ apiKey: "test", modelId: "gemini", fetch: async (url) => {

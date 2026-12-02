@@ -40,7 +40,7 @@ import {
   type OAuthServerDescription,
   type OAuthTokens,
 } from "./mcp-remote.js";
-import type { ExecutionHost, ExecutionHostRunBinding } from "./execution-host.js";
+import { DEFAULT_STREAMING_RECOVERY_MAX_RECORDS, type ExecutionHost, type ExecutionHostRunBinding } from "./execution-host.js";
 import { cleanupRecoveredMcpTransports, createExecutionHostMcpTransportFactory } from "./execution-host-mcp-transport.js";
 import type { PermissionProfile } from "./contracts.js";
 import { canonicalMcpDigest, formatMcpCommand, parseMcpCommand, type McpServerSpec } from "./mcp-configuration.js";
@@ -921,7 +921,7 @@ export class ManagedMcpRuntime {
     const snapshots = new Map<string, { schemaDigest: string; names: readonly string[]; stdioBinding?: string }>();
     try {
       if (!build) {
-        await binding.recover({ maxRecords: 1_024, timeoutMs: 30_000 });
+        await binding.recover({ maxRecords: DEFAULT_STREAMING_RECOVERY_MAX_RECORDS, timeoutMs: 30_000 });
         await cleanupRecoveredMcpTransports(binding);
       }
       for (const plan of plans) if (plan.secrets) await provisionMcpSecrets(plan.secrets.directory, plan.secrets.values);

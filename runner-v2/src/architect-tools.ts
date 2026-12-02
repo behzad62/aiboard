@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { TASK_COHESION_GUIDELINE } from "./task-cohesion.js";
 
 import type {
@@ -19,6 +20,7 @@ import {
   readyPlanIdentity,
   rebuildSchedulerProjection,
   repairParentContractId,
+  resolveTaskContractReference,
   undisposedCompletionFindings,
   type CompletionFindingDispositionInput,
   type SchedulerActor,
@@ -218,6 +220,11 @@ interface AnswerGuidanceInput {
   requestId: string;
   expectedVersion: number;
   answer: string;
+  staleEvidenceExemptions?: Array<{
+    criterionId: string;
+    evidenceId: string;
+    rationale: string;
+  }>;
 }
 
 interface ReviewTaskInput {
@@ -2742,7 +2749,9 @@ function reviseTaskTool(
 ): NativeTool<ReviseTaskInput> {
   return lifecycleTool({
     name: "revise_task",
-    description: "Revise a task; when it has already been attempted, grant the revised task one fresh attempt without interpreting its semantic intent",
+    description:
+      "Revise a task; when it has already been attempted, grant the revised task one fresh attempt without interpreting its semantic intent. " +
+      "On evidence-gated plans, do not alter objective or acceptanceCriteria away from the accepted plan contract (omit them to grant a fresh attempt, or use patch_planning_plan to revise the contract).",
     schema: {
       type: "object",
       properties: {
@@ -2764,14 +2773,78 @@ function reviseTaskTool(
       if (answered) return answered;
       const notReady = newPolicyPlanNotReady(store, context.runId);
       if (notReady) return notReady;
+      const projection = rebuildSchedulerProjection(store.readRun(context.runId));
+      const existingTask = projection.tasks[input.taskId];
+      let syncedObjective: string | undefined;
+      let syncedAcceptanceCriteria: AcceptanceCriterion[] | undefined;
+      if (projection.planningPolicyVersion === 1) {
+        const contractResolution = resolveTaskContractReference(projection, input.taskId);
+        if (contractResolution.status === "current" && contractResolution.ref.taskId === input.taskId) {
+          const normalizeCriteria = (values: readonly { id: string; text: string }[]) =>
+            values.map(({ id, text }) => ({ id, text })).sort((left, right) => left.id.localeCompare(right.id));
+          if (
+            input.objective !== undefined &&
+            input.objective !== contractResolution.contract.outcome.user
+          ) {
+            return errorOutput(
+              "contract_mismatch",
+              `Task ${input.taskId} is bound to accepted plan contract ${contractResolution.ref.revisionId}; ` +
+              `revise_task cannot change objective away from the contract's outcome.user ` +
+              `(${JSON.stringify(contractResolution.contract.outcome.user)}). ` +
+              `To grant a fresh attempt without changing the contract, omit objective or pass the exact contract outcome.user; ` +
+              `to change task scope or criteria, use patch_planning_plan.`
+            );
+          }
+          if (input.acceptanceCriteria !== undefined) {
+            if (
+              !isDeepStrictEqual(
+                normalizeCriteria(input.acceptanceCriteria),
+                normalizeCriteria(contractResolution.contract.acceptance.criteria)
+              )
+            ) {
+              return errorOutput(
+                "contract_mismatch",
+                `Task ${input.taskId} is bound to accepted plan contract ${contractResolution.ref.revisionId}; ` +
+                `revise_task cannot change acceptanceCriteria away from the accepted plan contract. ` +
+                `Use patch_planning_plan to revise criteria.`
+              );
+            }
+          }
+          // When granting a fresh attempt on a drifted task (e.g. after scheduler_contract_mismatch),
+          // automatically resync omitted objective / acceptanceCriteria back to the accepted plan
+          // contract so the next attempt does not fail with the same mismatch again.
+          if (
+            input.objective === undefined &&
+            existingTask &&
+            existingTask.objective !== contractResolution.contract.outcome.user
+          ) {
+            syncedObjective = contractResolution.contract.outcome.user;
+          }
+          if (
+            input.acceptanceCriteria === undefined &&
+            existingTask &&
+            !isDeepStrictEqual(
+              normalizeCriteria(existingTask.acceptanceCriteria ?? []),
+              normalizeCriteria(contractResolution.contract.acceptance.criteria)
+            )
+          ) {
+            syncedAcceptanceCriteria = contractResolution.contract.acceptance.criteria.map((criterion) => ({
+              id: criterion.id,
+              text: criterion.text,
+            }));
+          }
+        }
+      }
+      const effectiveObjective = input.objective ?? syncedObjective;
+      const effectiveAcceptanceCriteria = input.acceptanceCriteria ?? syncedAcceptanceCriteria;
       const patch = {
-        ...(input.objective !== undefined ? { objective: input.objective } : {}),
+        ...(effectiveObjective !== undefined ? { objective: effectiveObjective } : {}),
         ...(input.dependencies ? { dependencies: [...input.dependencies] } : {}),
         ...(input.requiredCapabilities
           ? { requiredCapabilities: [...input.requiredCapabilities] }
           : {}),
-        ...(input.acceptanceCriteria
-          ? { acceptanceCriteria: input.acceptanceCriteria.map((criterion) => ({ ...criterion })) }
+        ...(effectiveAcceptanceCriteria
+          ? { acceptanceCriteria: effectiveAcceptanceCriteria.map((criterion) => ({ ...criterion })) }
           : {}),
       };
       return appendEvent(store, {
@@ -2801,11 +2874,34 @@ function answerGuidanceTool(
       requestId: { type: "string", minLength: 1 },
       expectedVersion: { type: "integer", minimum: 1 },
       answer: { type: "string", minLength: 1 },
+      staleEvidenceExemptions: {
+        type: "array",
+        minItems: 1,
+        description: "Optional explicit Architect authorization allowing the current task attempt to submit specific criterion/evidence pairs despite post-evidence workspace edits (still marked stale for independent review and Architect override).",
+        items: {
+          type: "object",
+          properties: {
+            criterionId: { type: "string", minLength: 1 },
+            evidenceId: { type: "string", minLength: 1 },
+            rationale: { type: "string", minLength: 1 },
+          },
+          required: ["criterionId", "evidenceId", "rationale"],
+          additionalProperties: false,
+        },
+      },
     }, ["requestId", "expectedVersion", "answer"]),
     validate: (input) => validateObject(input, (value) => {
       if (!nonEmpty(value.requestId) || !positiveInteger(value.expectedVersion) || !nonEmpty(value.answer)) return null;
+      if (value.staleEvidenceExemptions !== undefined) {
+        if (!Array.isArray(value.staleEvidenceExemptions) || value.staleEvidenceExemptions.length === 0) return null;
+        for (const item of value.staleEvidenceExemptions) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+          const rec = item as Record<string, unknown>;
+          if (!nonEmpty(rec.criterionId) || !nonEmpty(rec.evidenceId) || !nonEmpty(rec.rationale)) return null;
+        }
+      }
       return value as unknown as AnswerGuidanceInput;
-    }, "requestId, expectedVersion, and answer are required"),
+    }, "requestId, expectedVersion, and answer are required (and any staleEvidenceExemptions must have criterionId, evidenceId, and rationale)"),
     execute: async (input, context) => {
       const denied = architectOnly(context);
       if (denied) return denied;
@@ -2814,11 +2910,12 @@ function answerGuidanceTool(
         type: "guidance.answered",
         occurredAt: clock(),
         actor: { role: "architect", id: context.actor.id },
-        idempotencyKey: `guidance-answer:${input.requestId}:${input.expectedVersion}:${shortHash(input.answer)}`,
+        idempotencyKey: `guidance-answer:${input.requestId}:${input.expectedVersion}:${shortHash(JSON.stringify({ answer: input.answer, staleEvidenceExemptions: input.staleEvidenceExemptions ?? null }))}`,
         payload: {
           requestId: input.requestId,
           expectedVersion: input.expectedVersion,
           answer: input.answer,
+          ...(input.staleEvidenceExemptions ? { staleEvidenceExemptions: input.staleEvidenceExemptions } : {}),
         },
       }, {
         type: "architect_action",
@@ -2861,6 +2958,8 @@ function reviewTaskTool(
           findingId: { type: "string", minLength: 1 },
           resolution: { type: "string", enum: ["plan_reconciled", "rejected", "deferred"] },
           rationale: { type: "string", minLength: 1 },
+          planRevisionId: { type: "string", minLength: 1 },
+          planDigest: { type: "string", minLength: 1 },
         }, ["findingId", "resolution", "rationale"]),
       },
       claimDispositions: {
@@ -3546,9 +3645,9 @@ function validateReview(input: unknown): ValidationResult<ReviewTaskInput> {
       ? undefined
       : parsePlanReconciliation(value.planReconciliation);
     if (value.planReconciliation !== undefined && !planReconciliation) return null;
-    issue = "findingDispositions is malformed: each needs findingId, resolution plan_reconciled|rejected|deferred and rationale";
+    issue = "findingDispositions is malformed: each needs findingId, resolution plan_reconciled|rejected|deferred, rationale, and non-empty planRevisionId/planDigest when provided";
     const rawFindingDispositions: unknown = value.findingDispositions;
-    const findingDispositions = rawFindingDispositions === undefined ? undefined : Array.isArray(rawFindingDispositions) ? rawFindingDispositions.map((candidate: unknown) => isRecord(candidate) && nonEmpty(candidate.findingId) && (candidate.resolution === "plan_reconciled" || candidate.resolution === "rejected" || candidate.resolution === "deferred") && nonEmpty(candidate.rationale) ? { findingId: candidate.findingId, resolution: candidate.resolution as "plan_reconciled" | "rejected" | "deferred", rationale: candidate.rationale, ...(nonEmpty(candidate.planRevisionId) ? { planRevisionId: candidate.planRevisionId } : {}), ...(nonEmpty(candidate.planDigest) ? { planDigest: candidate.planDigest } : {}) } : null) : null;
+    const findingDispositions = rawFindingDispositions === undefined ? undefined : Array.isArray(rawFindingDispositions) ? rawFindingDispositions.map((candidate: unknown) => isRecord(candidate) && nonEmpty(candidate.findingId) && (candidate.resolution === "plan_reconciled" || candidate.resolution === "rejected" || candidate.resolution === "deferred") && nonEmpty(candidate.rationale) && (candidate.planRevisionId === undefined || nonEmpty(candidate.planRevisionId)) && (candidate.planDigest === undefined || nonEmpty(candidate.planDigest)) ? { findingId: candidate.findingId, resolution: candidate.resolution as "plan_reconciled" | "rejected" | "deferred", rationale: candidate.rationale, ...(nonEmpty(candidate.planRevisionId) ? { planRevisionId: candidate.planRevisionId } : {}), ...(nonEmpty(candidate.planDigest) ? { planDigest: candidate.planDigest } : {}) } : null) : null;
     if (findingDispositions === null || findingDispositions?.some((candidate) => candidate === null)) return null;
     issue = "claimDispositions is malformed: each needs claimId, status verified and rationale";
     const claimDispositions = value.claimDispositions === undefined ? undefined : Array.isArray(value.claimDispositions) ? value.claimDispositions.map((candidate: unknown) => isRecord(candidate) && nonEmpty(candidate.claimId) && candidate.status === "verified" && nonEmpty(candidate.rationale) ? { claimId: candidate.claimId, status: "verified" as const, rationale: candidate.rationale } : null) : null;

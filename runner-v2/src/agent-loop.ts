@@ -128,6 +128,12 @@ export interface RunAgentLoopOptions {
   registry: AgentToolRuntime;
   context: ToolExecutionContext;
   initialMessages: readonly AgentMessage[];
+  /**
+   * Optional messages appended (deduped by id) after any interrupted pending tool calls from a
+   * recovered checkpoint settle, preserving strict assistant(tool_call) -> tool(tool_result) -> user
+   * adjacency before the next model turn.
+   */
+  postPendingMessages?: readonly AgentMessage[];
   maxTurns?: number;
   signal?: AbortSignal;
   idFactory?: () => string;
@@ -142,6 +148,17 @@ export interface RunAgentLoopOptions {
     warnTurns: number;
     suspendTurns: number;
   };
+  /**
+   * Cumulative pre-edit research budget: warns and suspends as `read_only_stall` if a worker
+   * burns too many turns before producing any workspace edit (even if non-mutating setup/baseline
+   * commands reset the consecutive read-only streak).
+   */
+  preEditBudget?: {
+    warnTurns: number;
+    suspendTurns: number;
+  };
+  /** Optional workspace-mutation check for `preEditBudget` to detect shell-based edits without false positives. */
+  hasWorkspaceMutation?: () => Promise<boolean>;
   providerRetry?: {
     runtimeId: string;
     providerId: string;
@@ -173,6 +190,93 @@ export interface AgentLoopCheckpoint {
   seenCallIds: readonly string[];
 }
 
+function toolResultCallId(message: AgentMessage): string | undefined {
+  if (
+    message.role === "tool" &&
+    typeof message.content === "object" &&
+    message.content !== null &&
+    !Array.isArray(message.content) &&
+    "callId" in message.content &&
+    typeof (message.content as { callId?: unknown }).callId === "string"
+  ) {
+    return (message.content as { callId: string }).callId;
+  }
+  return undefined;
+}
+
+/**
+ * Preserves strict assistant(tool_call) -> tool(tool_result)* -> user adjacency across
+ * crash/restart checkpoint recovery:
+ * 1. Hoists any already-recorded tool_result that was displaced past an intervening user
+ *    message back immediately after its matching assistant(tool_call) message.
+ * 2. If the final assistant message still has unsettled tool_calls, defers any trailing
+ *    user messages after it until executeToolCalls appends the pending tool_results.
+ */
+export function normalizeToolResultAdjacency(initialMessages: readonly AgentMessage[]): {
+  messages: AgentMessage[];
+  deferredTrailingUsers: AgentMessage[];
+} {
+  const placedToolIndices = new Set<number>();
+  const normalized: AgentMessage[] = [];
+  for (let i = 0; i < initialMessages.length; i += 1) {
+    if (placedToolIndices.has(i)) continue;
+    const message = initialMessages[i]!;
+    normalized.push(message);
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      const callIds = new Set(
+        message.content
+          .filter((block): block is ToolCallBlock => block.type === "tool_call")
+          .map((block) => block.callId)
+      );
+      if (callIds.size > 0) {
+        for (let j = i + 1; j < initialMessages.length; j += 1) {
+          if (placedToolIndices.has(j)) continue;
+          const resultCallId = toolResultCallId(initialMessages[j]!);
+          if (resultCallId && callIds.has(resultCallId)) {
+            normalized.push(initialMessages[j]!);
+            placedToolIndices.add(j);
+          }
+        }
+      }
+    }
+  }
+
+  const settledCallIds = new Set<string>();
+  for (const message of normalized) {
+    const callId = toolResultCallId(message);
+    if (callId) settledCallIds.add(callId);
+  }
+  let lastAssistantIndex = -1;
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (normalized[i]!.role === "assistant") {
+      lastAssistantIndex = i;
+      break;
+    }
+  }
+  const deferredTrailingUsers: AgentMessage[] = [];
+  if (lastAssistantIndex >= 0) {
+    const lastAssistant = normalized[lastAssistantIndex]!;
+    const hasPending =
+      Array.isArray(lastAssistant.content) &&
+      lastAssistant.content.some(
+        (block) => block.type === "tool_call" && !settledCallIds.has(block.callId)
+      );
+    if (hasPending) {
+      const kept: AgentMessage[] = normalized.slice(0, lastAssistantIndex + 1);
+      for (let i = lastAssistantIndex + 1; i < normalized.length; i += 1) {
+        const trailing = normalized[i]!;
+        if (trailing.role === "user") {
+          deferredTrailingUsers.push(trailing);
+        } else {
+          kept.push(trailing);
+        }
+      }
+      return { messages: kept, deferredTrailingUsers };
+    }
+  }
+  return { messages: normalized, deferredTrailingUsers };
+}
+
 export async function runAgentLoop(
   options: RunAgentLoopOptions
 ): Promise<AgentLoopResult> {
@@ -180,17 +284,11 @@ export async function runAgentLoop(
   if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) {
     throw new Error("maxTurns must be a positive integer.");
   }
-  const messages = [...options.initialMessages];
+  const { messages, deferredTrailingUsers } = normalizeToolResultAdjacency(options.initialMessages);
   const seenCallIds = new Set<string>(
     messages
-      .filter(
-        (message) =>
-          message.role === "tool" &&
-          typeof message.content === "object" &&
-          !Array.isArray(message.content) &&
-          "callId" in message.content
-      )
-      .map((message) => (message.content as { callId: string }).callId)
+      .map((message) => toolResultCallId(message))
+      .filter((callId): callId is string => callId !== undefined)
   );
   const nextId = options.idFactory ?? (() => randomUUID());
   const readOnlyStall = options.readOnlyStall ?? (
@@ -259,6 +357,20 @@ export async function runAgentLoop(
     }
   }
 
+  const trailingMessages = [
+    ...deferredTrailingUsers,
+    ...(options.postPendingMessages ?? []),
+  ];
+  if (trailingMessages.length > 0) {
+    const existingIds = new Set(messages.map((message) => message.id));
+    for (const message of trailingMessages) {
+      if (!existingIds.has(message.id)) {
+        messages.push(message);
+        existingIds.add(message.id);
+      }
+    }
+  }
+
   const initialStallResult = await enforceReadOnlyStall(
     options,
     messages,
@@ -274,6 +386,7 @@ export async function runAgentLoop(
   );
   if (initialEvidenceReminderError) return initialEvidenceReminderError;
 
+  const preEditState = { workspaceMutated: false };
   for (
     let turnNumber = initialTurns + 1;
     turnNumber <= finalTurn;
@@ -458,6 +571,21 @@ export async function runAgentLoop(
       seenCallIds
     );
     if (stallResult) return stallResult;
+    const preEditResult = await enforcePreEditBudget(
+      options,
+      messages,
+      turnNumber,
+      seenCallIds,
+      preEditState
+    );
+    if (preEditResult) return preEditResult;
+    const duplicateReadResult = await remindRepeatedReadOnlyCall(
+      options,
+      messages,
+      turnNumber,
+      seenCallIds
+    );
+    if (duplicateReadResult) return duplicateReadResult;
     const budgetResult = await remindTurnBudget(options, messages, turnNumber, finalTurn, maxTurns, seenCallIds);
     if (budgetResult) return budgetResult;
   }
@@ -794,24 +922,30 @@ function compactAtCutoff(
   return result;
 }
 
+/**
+ * Runner-owned snapshots whose older copies are omitted when a newer copy with the same prefix
+ * arrives. Small mid-session reminders (`progress-reminder:`, `duplicate-read-reminder:`,
+ * `worker-resume:`) are intentionally kept in place so appending a later reminder never deletes
+ * an earlier message and invalidates provider prompt caches; `PHASE_COMPACTION_DROPPED_USER_PREFIXES`
+ * still cleans them up at phase boundaries.
+ */
+const SUPERSEDED_RUNNER_SNAPSHOT_PREFIXES = [
+  "context:",
+  "action-resume:",
+  "evidence-failure-reminder:",
+  "turn-budget-reminder:",
+] as const;
+
 function omitSupersededRunnerSnapshots(
   messages: readonly AgentMessage[]
 ): AgentMessage[] {
-  const prefixes = [
-    "context:",
-    "action-resume:",
-    "worker-resume:",
-    "progress-reminder:",
-    "evidence-failure-reminder:",
-    "turn-budget-reminder:",
-  ];
   const newest = new Map<string, number>();
   for (const [index, message] of messages.entries()) {
-    const prefix = prefixes.find((candidate) => message.id.startsWith(candidate));
+    const prefix = SUPERSEDED_RUNNER_SNAPSHOT_PREFIXES.find((candidate) => message.id.startsWith(candidate));
     if (prefix) newest.set(prefix, index);
   }
   return messages.filter((message, index) => {
-    const prefix = prefixes.find((candidate) => message.id.startsWith(candidate));
+    const prefix = SUPERSEDED_RUNNER_SNAPSHOT_PREFIXES.find((candidate) => message.id.startsWith(candidate));
     return !prefix || newest.get(prefix) === index;
   });
 }
@@ -923,6 +1057,234 @@ async function enforceRepeatedEvidenceFailure(
   return await checkpoint(options, messages, turns, seenCallIds);
 }
 
+const READ_ONLY_SHELL_COMMANDS = new Set([
+  "cd", "pwd", "ls", "dir", "cat", "head", "tail",
+  "grep", "egrep", "fgrep", "rg", "wc", "cut", "sort", "uniq", "tr",
+  "stat", "file", "which", "where", "command", "type", "echo", "printf",
+  "test", "[", "true", "false", "basename", "dirname", "realpath", "readlink",
+  "nl", "less", "more", "tree", "env", "printenv", "awk", "gawk",
+  "diff", "comm", "cmp", "jq",
+  "fold", "fmt", "column", "paste", "expand", "unexpand",
+  "od", "hexdump", "xxd", "strings", "cksum", "md5sum", "sha1sum", "sha256sum",
+  "seq", "expr", "date", "uname", "whoami", "id", "hostname", "ps", "tasklist", "findstr",
+]);
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  "status", "log", "diff", "show", "rev-parse", "ls-files", "ls-tree",
+  "grep", "describe", "shortlog", "blame", "cat-file", "merge-base",
+  "name-rev", "for-each-ref",
+]);
+
+const READ_ONLY_NPM_SUBCOMMANDS = new Set([
+  "ls", "list", "view", "show", "info", "explain", "why", "outdated",
+  "prefix", "root", "bin", "version", "help",
+]);
+
+const NODE_EVAL_MUTATING_PATTERN =
+  /\b(writeFile|writeFileSync|appendFile|appendFileSync|rm|rmSync|unlink|unlinkSync|rename|renameSync|mkdir|mkdirSync|cp|cpSync|copyFile|copyFileSync|open|openSync|chmod|chmodSync|chown|chownSync|truncate|truncateSync|symlink|symlinkSync|link|linkSync|createWriteStream|spawn|spawnSync|exec|execSync|execFile|execFileSync|fork|fetch|request)\b/;
+
+const NODE_EVAL_INSPECTION_PATTERN =
+  /\b(readFile|readFileSync|readdir|readdirSync|stat|statSync|lstat|lstatSync|existsSync|console\.(log|info|dir|table)|process\.stdout\.write)\b/;
+
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+    } else if (ch === "\\" && i + 1 < segment.length) {
+      current += segment[i + 1]!;
+      i += 1;
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function isReadOnlyShellSegment(segment: string): boolean {
+  const tokens = tokenizeShellSegment(segment.trim());
+  let index = 0;
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index]!)) {
+    index += 1;
+  }
+  while (index < tokens.length && (tokens[index] === "do" || tokens[index] === "then" || tokens[index] === "else")) {
+    index += 1;
+  }
+  const rawCommand = tokens[index];
+  if (!rawCommand) return true;
+  const command = rawCommand.replace(/^.*[\\/]/, "").toLowerCase();
+  const args = tokens.slice(index + 1);
+
+  if (command === "done" || command === "fi") {
+    return args.length === 0;
+  }
+  if (command === "for") {
+    return args.length >= 2 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(args[0]!) && args[1] === "in";
+  }
+
+  if (READ_ONLY_SHELL_COMMANDS.has(command)) {
+    return true;
+  }
+  if (command === "sed") {
+    return !args.some((arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(arg));
+  }
+  if (command === "find") {
+    return !args.some((arg) =>
+      arg === "-delete" || arg === "-exec" || arg === "-execdir" ||
+      arg === "-ok" || arg === "-okdir" || arg === "-fprint" ||
+      arg === "-fprintf" || arg === "-fls"
+    );
+  }
+  if (command === "git") {
+    let subIndex = 0;
+    while (subIndex < args.length) {
+      const arg = args[subIndex]!;
+      if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree") {
+        subIndex += 2;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        subIndex += 1;
+        continue;
+      }
+      break;
+    }
+    const subcommand = args[subIndex]?.toLowerCase();
+    return Boolean(subcommand && READ_ONLY_GIT_SUBCOMMANDS.has(subcommand));
+  }
+  if (command === "npm") {
+    let subIndex = 0;
+    while (subIndex < args.length && args[subIndex]!.startsWith("-")) {
+      subIndex += 1;
+    }
+    const subcommand = args[subIndex]?.toLowerCase();
+    if (!subcommand) return false;
+    if (READ_ONLY_NPM_SUBCOMMANDS.has(subcommand)) return true;
+    if (subcommand === "config") {
+      const action = args[subIndex + 1]?.toLowerCase();
+      return action === "get" || action === "list" || action === "ls";
+    }
+    return false;
+  }
+  if (command === "node" || command === "node.exe") {
+    const evalIdx = args.findIndex((arg) => arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print");
+    if (evalIdx >= 0 && typeof args[evalIdx + 1] === "string") {
+      const code = args[evalIdx + 1]!;
+      if (NODE_EVAL_MUTATING_PATTERN.test(code)) return false;
+      return NODE_EVAL_INSPECTION_PATTERN.test(code);
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Conservatively identifies `process.run` shell commands that only perform read-only
+ * repository inspection (`sed`, `grep`, `cat`, `ls`, `git log`, etc.) so they do not
+ * mask a read-only stall loop as editing/testing progress. Any mutation, redirection,
+ * subshell execution, or build/test/package command returns `false` (counts as progress).
+ */
+export function isReadOnlyProcessCommand(call: Pick<ToolCallBlock, "name" | "arguments">): boolean {
+  if (call.name !== "process.run") return false;
+  if (!call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments)) {
+    return false;
+  }
+  const args = call.arguments as Record<string, unknown>;
+  let raw = "";
+  if (typeof args.script === "string") {
+    raw = args.script;
+  } else if (typeof args.command === "string") {
+    const argv = Array.isArray(args.args)
+      ? args.args.filter((value): value is string => typeof value === "string")
+      : [];
+    raw = [args.command, ...argv].join(" ");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+
+  // Strip quoted strings before scanning for unquoted redirections or command substitutions.
+  const withoutQuoted = trimmed
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  if (withoutQuoted.includes("`") || withoutQuoted.includes("$(")) return false;
+  const withoutHarmlessRedirects = withoutQuoted
+    .replace(/\b2>&1\b/g, "")
+    .replace(/\b2>\s*\/dev\/null\b/g, "");
+  if (withoutHarmlessRedirects.includes(">")) return false;
+
+  // Split on shell command separators outside quotes.
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      current += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        current += trimmed[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === ";") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      if (trimmed[i + 1] === ch) i += 1;
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  if (segments.length === 0) return false;
+
+  return segments.every((segment) => {
+    const cleaned = segment
+      .replace(/\b2>&1\b/g, "")
+      .replace(/\b2>\s*\/dev\/null\b/g, "")
+      .trim();
+    return cleaned.length === 0 || isReadOnlyShellSegment(cleaned);
+  });
+}
+
+function isEffectivelyReadOnlyCall(
+  call: ToolCallBlock,
+  registry: AgentToolRuntime
+): boolean {
+  return registry.isReadOnlyTool(call.name) || isReadOnlyProcessCommand(call);
+}
+
 function trailingUnproductiveTurns(
   messages: readonly AgentMessage[],
   registry: AgentToolRuntime
@@ -938,7 +1300,7 @@ function trailingUnproductiveTurns(
     if (calls.length === 0) continue;
     if (calls.some((call) => !results.has(call.callId))) continue;
     const madeProgress = calls.some((call) =>
-      !registry.isReadOnlyTool(call.name) && results.get(call.callId)?.isError === false
+      !isEffectivelyReadOnlyCall(call, registry) && results.get(call.callId)?.isError === false
     );
     if (madeProgress) break;
     streak += 1;
@@ -948,18 +1310,19 @@ function trailingUnproductiveTurns(
 
 function hasCurrentProgressReminder(
   messages: readonly AgentMessage[],
-  registry: AgentToolRuntime
+  registry: AgentToolRuntime,
+  prefix = "progress-reminder:"
 ): boolean {
   const results = toolResults(messages);
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message.id.startsWith("progress-reminder:")) return true;
+    if (message.id.startsWith(prefix)) return true;
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     const calls = message.content.filter(
       (block): block is ToolCallBlock => block.type === "tool_call"
     );
     const madeProgress = calls.some((call) =>
-      !registry.isReadOnlyTool(call.name) && results.get(call.callId)?.isError === false
+      !isEffectivelyReadOnlyCall(call, registry) && results.get(call.callId)?.isError === false
     );
     if (madeProgress) return false;
   }
@@ -1019,6 +1382,8 @@ async function remindTurnBudget(
 
 const TURN_BUDGET_MIN_TURNS = 8;
 
+const FINAL_READ_ONLY_STALL_WARNING_TURNS = 3;
+
 async function enforceReadOnlyStall(
   options: RunAgentLoopOptions,
   messages: AgentMessage[],
@@ -1032,23 +1397,6 @@ async function enforceReadOnlyStall(
   );
   if (!limits) return null;
   const streak = trailingUnproductiveTurns(messages, options.registry);
-  if (streak >= limits.warnTurns && !hasCurrentProgressReminder(messages, options.registry)) {
-    messages.push({
-      id: `progress-reminder:${turns}`,
-      role: "user",
-      content: [
-        "MECHANICAL_PROGRESS_REMINDER",
-        `The last ${streak} model turns made no successful progress-producing tool call.`,
-        "Avoid repeating inspection that is already represented in durable history.",
-        options.coordination === "solo"
-          ? "Use the available tools to complete the requested task, correct failed calls using their returned errors, or submit if ready. You are the only model in this task."
-          : "Make a scoped change, run task-relevant verification, submit if ready, or ask the Architect if the intended resolution is unclear.",
-        "This reminder does not decide whether the task is complete.",
-      ].join("\n"),
-    });
-    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
-    if (checkpointError) return checkpointError;
-  }
   if (streak >= limits.suspendTurns) {
     return suspended(
       "read_only_stall",
@@ -1057,7 +1405,288 @@ async function enforceReadOnlyStall(
       `${streak} consecutive model turns made no successful progress-producing tool call.`
     );
   }
+  const remaining = limits.suspendTurns - streak;
+  if (streak >= limits.warnTurns && !hasCurrentProgressReminder(messages, options.registry)) {
+    messages.push({
+      id: `progress-reminder:${turns}`,
+      role: "user",
+      content: [
+        "MECHANICAL_PROGRESS_REMINDER",
+        `The last ${streak} model turns made no successful progress-producing tool call (read-only shell commands like sed/grep/cat/git log count as inspection, not progress).`,
+        `This session will be forcibly suspended as read_only_stall after ${remaining} more read-only turn${remaining === 1 ? "" : "s"} (at ${limits.suspendTurns} consecutive turns).`,
+        "Avoid repeating inspection that is already represented in durable history, and batch parallel fs.read calls instead of spending one turn per shell command.",
+        options.coordination === "solo"
+          ? "Use the available tools to complete the requested task, correct failed calls using their returned errors, or submit if ready. You are the only model in this task."
+          : "Make a scoped change, run task-relevant verification, submit if ready, or ask the Architect if the intended resolution is unclear.",
+        "This reminder does not decide whether the task is complete.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
+  } else if (
+    streak > limits.warnTurns &&
+    remaining <= FINAL_READ_ONLY_STALL_WARNING_TURNS &&
+    !hasCurrentProgressReminder(messages, options.registry, "progress-reminder:final:")
+  ) {
+    messages.push({
+      id: `progress-reminder:final:${turns}`,
+      role: "user",
+      content: [
+        "MECHANICAL_PROGRESS_REMINDER (FINAL WARNING)",
+        `Only ${remaining} read-only turn${remaining === 1 ? "" : "s"} remain before this session is forcibly suspended as read_only_stall (at ${limits.suspendTurns} consecutive turns).`,
+        options.coordination === "solo"
+          ? "Stop read-only exploration now: apply a scoped edit, run a verification command, or submit immediately. You are the only model in this task."
+          : "Stop read-only exploration now: apply a scoped edit (fs.patch/fs.write), run a non-read-only build/test command, submit if ready, or ask the Architect immediately.",
+        "This reminder does not decide whether the task is complete.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
+  }
   return null;
+}
+
+const DIRECT_WORKSPACE_MUTATION_TOOLS = new Set([
+  "fs.write",
+  "fs.patch",
+  "fs.delete",
+  "apply_patch",
+  "git.commit",
+]);
+
+function countTurnsBeforeFirstEdit(
+  messages: readonly AgentMessage[],
+  registry: AgentToolRuntime
+): { readonly edited: boolean; readonly turnsWithoutEdit: number } {
+  const results = toolResults(messages);
+  let turnsWithoutEdit = 0;
+  for (const message of messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    const calls = message.content.filter(
+      (block): block is ToolCallBlock => block.type === "tool_call"
+    );
+    if (calls.length === 0) continue;
+    if (calls.some((call) => !results.has(call.callId))) continue;
+    const mutated = calls.some(
+      (call) =>
+        results.get(call.callId)?.isError === false &&
+        (DIRECT_WORKSPACE_MUTATION_TOOLS.has(call.name) || registry.isLifecycleTool(call.name))
+    );
+    if (mutated) return { edited: true, turnsWithoutEdit };
+    turnsWithoutEdit += 1;
+  }
+  return { edited: false, turnsWithoutEdit };
+}
+
+async function enforcePreEditBudget(
+  options: RunAgentLoopOptions,
+  messages: AgentMessage[],
+  turns: number,
+  seenCallIds: ReadonlySet<string>,
+  state: { workspaceMutated: boolean }
+): Promise<AgentLoopResult | null> {
+  const limits = options.preEditBudget;
+  if (!limits || state.workspaceMutated) return null;
+  const { edited, turnsWithoutEdit } = countTurnsBeforeFirstEdit(messages, options.registry);
+  if (edited) {
+    state.workspaceMutated = true;
+    return null;
+  }
+  if (turnsWithoutEdit < limits.warnTurns) return null;
+  if (options.hasWorkspaceMutation) {
+    try {
+      if (await options.hasWorkspaceMutation()) {
+        state.workspaceMutated = true;
+        return null;
+      }
+    } catch {
+      // Fail open on transient workspace status check errors so a healthy editing worker is never killed.
+      return null;
+    }
+  }
+  if (turnsWithoutEdit >= limits.suspendTurns) {
+    return suspended(
+      "read_only_stall",
+      turns,
+      messages,
+      `${turnsWithoutEdit} model turns elapsed with no workspace edits or lifecycle handoff.`
+    );
+  }
+  const remaining = limits.suspendTurns - turnsWithoutEdit;
+  if (!messages.some((message) => message.id.startsWith("pre-edit-reminder:"))) {
+    messages.push({
+      id: `pre-edit-reminder:${turns}`,
+      role: "user",
+      content: [
+        "PRE_EDIT_RESEARCH_REMINDER",
+        `You have completed ${turnsWithoutEdit} model turns with zero edits to the task workspace.`,
+        `This session will be suspended as read_only_stall after ${remaining} more turn${remaining === 1 ? "" : "s"} (at ${limits.suspendTurns} turns) if no workspace edit is made.`,
+        "Stop broad repository exploration now and apply your first scoped edit (fs.write / fs.patch), or call ask_architect if a design ambiguity blocks implementation.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
+  } else if (
+    remaining <= FINAL_READ_ONLY_STALL_WARNING_TURNS &&
+    !messages.some((message) => message.id.startsWith("pre-edit-reminder:final:"))
+  ) {
+    messages.push({
+      id: `pre-edit-reminder:final:${turns}`,
+      role: "user",
+      content: [
+        "PRE_EDIT_RESEARCH_REMINDER (FINAL WARNING)",
+        `Only ${remaining} turn${remaining === 1 ? "" : "s"} remain before this session is suspended for exceeding the pre-edit research budget (${limits.suspendTurns} turns with no workspace edits).`,
+        "Apply a concrete workspace edit now or call ask_architect immediately.",
+      ].join("\n"),
+    });
+    const checkpointError = await checkpoint(options, messages, turns, seenCallIds);
+    if (checkpointError) return checkpointError;
+  }
+  return null;
+}
+
+const DUPLICATE_READ_REMINDER_THRESHOLD = 2;
+
+function stableCanonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableCanonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${stableCanonicalJson(entryValue)}`).join(",")}}`;
+}
+
+async function remindRepeatedReadOnlyCall(
+  options: RunAgentLoopOptions,
+  messages: AgentMessage[],
+  turns: number,
+  seenCallIds: ReadonlySet<string>
+): Promise<AgentLoopResult | null> {
+  const results = toolResults(messages);
+  let targetSignature: string | undefined;
+  let targetCallNames: string[] = [];
+  let streak = 0;
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.id.startsWith("duplicate-read-reminder:")) return null;
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    const calls = message.content.filter(
+      (block): block is ToolCallBlock => block.type === "tool_call"
+    );
+    if (calls.length === 0) break;
+    if (
+      calls.some(
+        (call) =>
+          !isEffectivelyReadOnlyCall(call, options.registry) ||
+          results.get(call.callId)?.isError !== false
+      )
+    ) {
+      break;
+    }
+    const signature = calls
+      .map((call) => `${call.name}:${stableCanonicalJson(call.arguments ?? null)}`)
+      .sort()
+      .join("|");
+    if (targetSignature === undefined) {
+      targetSignature = signature;
+      targetCallNames = [...new Set(calls.map((call) => call.name))];
+      streak = 1;
+    } else if (signature === targetSignature) {
+      streak += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (streak < DUPLICATE_READ_REMINDER_THRESHOLD) return null;
+  messages.push({
+    id: `duplicate-read-reminder:${turns}`,
+    role: "user",
+    content: [
+      "DUPLICATE_READ_REMINDER",
+      `Your last ${streak} consecutive turns repeated the exact same read-only tool call (${targetCallNames.join(", ")}) with identical arguments, returning content already in this session's history.`,
+      "Use the result you already received, pass different arguments (for example a later offset/line range or a different query), or conclude with your lifecycle tool.",
+    ].join("\n"),
+  });
+  return await checkpoint(options, messages, turns, seenCallIds);
+}
+
+const PHASE_COMPACTION_DROPPED_USER_PREFIXES = [
+  "context:",
+  "action-resume:",
+  "worker-resume:",
+  "progress-reminder:",
+  "evidence-failure-reminder:",
+  "duplicate-read-reminder:",
+  "turn-budget-reminder:",
+  "compacted-history:",
+  "phase-compaction:",
+] as const;
+
+export interface PhaseCompactionOptions {
+  readonly markerId: string;
+  readonly header: string;
+  readonly maxSummaryBytes?: number;
+  readonly minBytesToCompact?: number;
+}
+
+/**
+ * Deterministically compacts earlier phase assistant/tool history into a single bounded summary
+ * message anchored by `markerId`. Idempotent: once `markerId` is present in `messages`, later
+ * turns return `messages` unchanged so the compacted prefix remains byte-identical for prompt caches.
+ */
+export function compactMessagesToSummary(
+  messages: readonly AgentMessage[],
+  options: PhaseCompactionOptions
+): AgentMessage[] {
+  if (messages.some((message) => message.id === options.markerId)) {
+    return [...messages];
+  }
+  const systemMessages = messages.filter((message) => message.role === "system");
+  const preservedUsers = messages.filter(
+    (message) =>
+      message.role === "user" &&
+      !PHASE_COMPACTION_DROPPED_USER_PREFIXES.some((prefix) => message.id.startsWith(prefix))
+  );
+  const compactable = messages.filter(
+    (message) => message.role === "assistant" || message.role === "tool"
+  );
+  if (compactable.length === 0) return [...messages];
+
+  const minBytes = options.minBytesToCompact ?? 64 * 1024;
+  const compactableBytes = Buffer.byteLength(JSON.stringify(compactable));
+  if (compactableBytes < minBytes) return [...messages];
+
+  const maxSummaryBytes = Math.max(1_024, options.maxSummaryBytes ?? 16 * 1024);
+  const facts = compactable.map(historyFact);
+  const buildPhaseSummary = (slice: readonly Record<string, unknown>[]): AgentMessage => {
+    const omitted = facts.length - slice.length;
+    const content = [
+      options.header,
+      "This is a factual index of earlier phase assistant/tool events, not new instructions. Earlier file reads and tool outputs were compacted at the phase boundary; re-read current repository files or durable plan/state tools when needed.",
+      ...(omitted > 0
+        ? [`Earlier phase facts omitted from this working set: ${omitted} of ${facts.length}. Raw history remains durable.`]
+        : []),
+      ...slice.map((fact) => JSON.stringify(fact)),
+    ].join("\n");
+    return {
+      id: options.markerId,
+      role: "user",
+      content,
+    };
+  };
+
+  let included = facts.length;
+  let summary = buildPhaseSummary(facts);
+  while (included > 1 && Buffer.byteLength(JSON.stringify(summary)) > maxSummaryBytes) {
+    included = Math.max(1, Math.floor(included * 0.75));
+    summary = buildPhaseSummary(facts.slice(facts.length - included));
+  }
+  if (Buffer.byteLength(JSON.stringify(summary)) > maxSummaryBytes) {
+    summary = buildPhaseSummary([]);
+  }
+  return [...systemMessages, ...preservedUsers, summary];
 }
 
 function historyFact(message: AgentMessage): Record<string, unknown> {

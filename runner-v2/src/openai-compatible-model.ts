@@ -182,13 +182,14 @@ export class OpenAICompatibleModel implements AgentModel {
     if (choice?.message?.content) {
       blocks.push({ type: "text", text: choice.message.content });
     }
+    const truncatedAtMaxTokens = choice?.finish_reason === "length";
     for (const [index, call] of (choice?.message?.tool_calls ?? []).entries()) {
       if (!call.function?.name) continue;
       blocks.push({
         type: "tool_call",
         callId: call.id ?? `tool_${index + 1}`,
         name: toolNames.nativeFor(call.function.name),
-        arguments: safeToolArguments(call.function.arguments),
+        arguments: safeToolArguments(call.function.arguments, { truncatedAtMaxTokens }),
       });
     }
     return {
@@ -304,7 +305,9 @@ export class OpenAICompatibleModel implements AgentModel {
           type: "tool_call",
           callId: output.call_id ?? `tool_${index + 1}`,
           name: toolNames.nativeFor(output.name),
-          arguments: safeToolArguments(output.arguments),
+          arguments: safeToolArguments(output.arguments, {
+            truncatedAtMaxTokens: response.incomplete_details?.reason === "max_output_tokens",
+          }),
         });
       } else if (output.type === "reasoning") {
         const text = (output.content ?? []).map((part) => part.text ?? "").join("");

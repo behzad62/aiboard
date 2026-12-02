@@ -889,6 +889,8 @@ export interface NativeBuildProjection {
   answerReviews?: Readonly<Record<string, import("../../runner-v2/src/planning-view-contracts").NativeAnswerReview>>;
   answerReviewUnavailable?: { reason: string };
   runId: string;
+  /** Optional for event-log compatibility with runs created before P3.1. */
+  initialObjective?: string;
   status: "running" | "paused" | "completed" | "failed" | "stopped";
   failureReason?: string;
   pauseReason?: {
@@ -1266,6 +1268,37 @@ export interface NativeProcessRecoveryRecord {
   observation?: "running" | "exited" | "identity_mismatch" | "outcome_unknown";
   cleanupState?: "not_required" | "pending" | "verified_empty" | "failed";
 }
+export interface NativeOwnerProcessRecoveryBlocker {
+  processId: string;
+  backendProcessId?: string;
+  streamingSessionId?: string;
+  runId: string;
+  agentSessionId: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  startedAt: string;
+  pid: number | null;
+  supervisorPid: number | null;
+  supervisorAlive: boolean;
+  childAlive: boolean;
+  recoverableByOwner: boolean;
+  blockReason?: string;
+  fingerprint: string;
+}
+export interface NativeOwnerProcessRecoverySnapshot {
+  runId: string;
+  quarantined: boolean;
+  blockers: NativeOwnerProcessRecoveryBlocker[];
+  reason?: string;
+}
+export interface NativeOwnerProcessRecoveryAcknowledgeResult {
+  runId: string;
+  acknowledgedProcessIds: string[];
+  remaining: NativeOwnerProcessRecoveryBlocker[];
+  recovered: boolean;
+  resumed: boolean;
+}
 export type NativeBuildExecutionSafetyObservability =
   | {
       availability: "live";
@@ -1346,6 +1379,10 @@ export interface NativeBuildObservability {
     occurredAt: string;
     isError?: boolean;
     errorCode?: string;
+    errorMessage?: string;
+    errorDetail?: string;
+    targetPath?: string;
+    durationMs?: number;
   }>;
   evidence: Array<{
     id: string;
@@ -1406,6 +1443,123 @@ export interface NativeBuildObservability {
   finalVerification?: NativeFinalVerificationObservability;
   independentVerifier?: NativeIndependentVerifierObservability;
   contextManifestCount?: number;
+  performance?: NativeBuildPerformanceObservability;
+}
+
+export interface NativeLiveEvidenceCommandState {
+  callId: string;
+  sessionId: string;
+  taskId?: string;
+  actor: { role: string; id: string };
+  label: string;
+  startedAt: string;
+  tail: string;
+  totalBytes: number;
+  hangDetected: boolean;
+}
+
+export interface NativeBuildPerformanceTaskBreakdown {
+  taskId: string;
+  status: string;
+  attempts: number;
+  modelCalls: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+  toolErrors: number;
+  toolUnionDurationMs: number;
+  evidenceCommands: number;
+  reusedCommands: number;
+  evidenceDurationMs: number;
+  timedOutCommands: number;
+  reviewCount: number;
+  rejectionCount: number;
+  rejectionReasons: string[];
+  boundaryRuns: number;
+  boundaryDurationMs: number;
+  stallCount: number;
+  pauseMs: number;
+}
+
+export interface NativeBuildPerformanceObservability {
+  wallClock: {
+    startedAt?: string;
+    latestEventAt?: string;
+    totalWallMs: number;
+    pausedMs: number;
+    activeMs: number;
+  };
+  evidence: {
+    totalCommands: number;
+    reusedCommands: number;
+    reuseRate: number;
+    timedOutCommands: number;
+    totalCommandDurationMs: number;
+    timedOutDurationMs: number;
+    slowestCommands: Array<{
+      id: string;
+      taskId: string;
+      label: string;
+      command: string;
+      durationMs: number;
+      timedOut: boolean;
+      reused: boolean;
+    }>;
+  };
+  model: {
+    modelCalls: number;
+    estimatedCostUsd: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+    modelActiveMs: number;
+  };
+  tools: {
+    totalCalls: number;
+    errorCalls: number;
+    totalUnionDurationMs: number;
+    topTools: Array<{ toolName: string; count: number; errorCount: number }>;
+  };
+  perTask: NativeBuildPerformanceTaskBreakdown[];
+  capacity: {
+    configuredMaxConcurrency?: number;
+    configuredWorkerRuntimes?: number;
+    activeWorkersCount: number;
+    readyTasksCount: number;
+    healthyProvidersCount: number;
+    cooledDownProviders: Array<{
+      providerId: string;
+      status: "cooldown";
+      consecutiveFailures: number;
+      failureKind?: string;
+      failureMessage?: string;
+      cooldownUntil?: number;
+      recoveryHint: string;
+    }>;
+    blockedTasksCount: number;
+    blockedTasks: Array<{ taskId: string; reason: string }>;
+  };
+  stalls: {
+    readOnlyStallCount: number;
+    preEditBudgetSuspensionCount: number;
+    postTestHangCount: number;
+    providerCooldownEventCount: number;
+  };
+  parallelism?: {
+    totalTasks: number;
+    maxWidth: number;
+    averageWidth: number;
+    serialChainTasks: string[];
+    broadWildcardTasks: string[];
+    concurrentClaimConflicts?: Array<{ leftTaskId: string; rightTaskId: string; overlap: string }>;
+    hints: string[];
+    configuredMaxConcurrency?: number;
+    configuredWorkerRuntimes?: number;
+  };
+  liveEvidence: NativeLiveEvidenceCommandState[];
 }
 
 export interface NativeContextManifestSection {
@@ -1765,6 +1919,20 @@ export async function getNativeBuild(
   );
 }
 
+export async function listNativeBuilds(
+  connection: NativeRunnerConnection,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<NativeBuildReference[]> {
+  const result = await request<{ builds: NativeBuildReference[] }>(
+    connection,
+    "/v2/builds",
+    { signal },
+    fetchImpl
+  );
+  return Array.isArray(result.builds) ? result.builds : [];
+}
+
 export async function getNativeBuildReferences(
   connection: NativeRunnerConnection,
   projectId: string,
@@ -1979,6 +2147,39 @@ export async function executeNativeProcessRecovery(
     connection,
     `/v2/runs/${encodeURIComponent(runId)}/build/recovery/${encodeURIComponent(proposalId)}/execute`,
     { method: "POST", body: JSON.stringify({ fingerprint }), signal },
+    fetchImpl,
+  );
+}
+
+export async function getNativeOwnerRecovery(
+  connection: NativeRunnerConnection,
+  runId: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<NativeOwnerProcessRecoverySnapshot> {
+  return await request<NativeOwnerProcessRecoverySnapshot>(
+    connection,
+    `/v2/runs/${encodeURIComponent(runId)}/build/owner-recovery`,
+    { signal },
+    fetchImpl,
+  );
+}
+
+export async function acknowledgeNativeOwnerRecovery(
+  connection: NativeRunnerConnection,
+  runId: string,
+  input: {
+    items: Array<{ processId: string; fingerprint: string }>;
+    reason?: string;
+    resume?: boolean;
+  },
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<NativeOwnerProcessRecoveryAcknowledgeResult> {
+  return await request<NativeOwnerProcessRecoveryAcknowledgeResult>(
+    connection,
+    `/v2/runs/${encodeURIComponent(runId)}/build/owner-recovery/acknowledge`,
+    { method: "POST", body: JSON.stringify(input), signal },
     fetchImpl,
   );
 }

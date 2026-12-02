@@ -160,6 +160,21 @@ test("E5 kernel requires exact trusted capture bindings and reviewer rationale t
   const verdict={...event("delivery.review_recorded",{summary:"Confirmed",satisfied:true,claimVerdicts:[{claimId:"claim:c1",status:"verified",rationale:"Read",citations:[{path:"src/value.ts",line:2}]}]}),sequence:3};
   assert.throws(()=>reduceSchedulerEvent(captured,verdict),/unsatisfied exactly/);
   for(const dispositions of [[{findingId:"mutation-survivor:0",disposition:"not_a_real_gap",rationale:""}],[{findingId:"unknown",disposition:"not_a_real_gap",rationale:"Because"}]]) assert.throws(()=>reduceSchedulerEvent(captured,{...verdict,payload:{...verdict.payload,survivorDispositions:dispositions}}));
+  assert.throws(
+    ()=>reduceSchedulerEvent(captured,{...verdict,payload:{...verdict.payload,survivorDispositions:[{findingId:"budget-equality-mutant-survives",disposition:"not_a_real_gap",rationale:"Equivalent."}]}}),
+    /Invalid survivor disposition for "budget-equality-mutant-survives".*reserved mutation-survivor IDs.*Valid reserved survivor IDs in this review: mutation-survivor:0/,
+  );
+  assert.throws(
+    ()=>reduceSchedulerEvent(captured,{...verdict,payload:{...verdict.payload,survivorDispositions:[{findingId:"mutation-survivor:99",disposition:"not_a_real_gap",rationale:"Missing."}]}}),
+    /Invalid survivor disposition for "mutation-survivor:99".*Valid reserved survivor IDs in this review: mutation-survivor:0/,
+  );
+  assert.throws(
+    ()=>reduceSchedulerEvent(captured,{...verdict,payload:{...verdict.payload,survivorDispositions:[
+      {findingId:"mutation-survivor:0",disposition:"not_a_real_gap",rationale:"First."},
+      {findingId:"mutation-survivor:0",disposition:"not_a_real_gap",rationale:"Second."},
+    ]}}),
+    /Duplicate survivor disposition for "mutation-survivor:0"/,
+  );
   const released=reduceSchedulerEvent(captured,{...verdict,payload:{...verdict.payload,survivorDispositions:[{findingId:"mutation-survivor:0",disposition:"not_a_real_gap",rationale:"The mutated branch is outside this criterion."}]}});
   assert.equal(released.delivery!.reviews.T1!.satisfied,true);
   assert.deepEqual(openBlockingFindings(released.delivery!.reviews.T1),[]);

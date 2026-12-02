@@ -7,7 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { ToolExecutionContext, ToolResult } from "./agent-contracts.js";
 import { AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS } from "./cleanup-timeouts.js";
 import type { PermissionProfile } from "./contracts.js";
-import type { ExecutionHost, ExecutionHostRunBinding } from "./execution-host.js";
+import { DEFAULT_STREAMING_RECOVERY_MAX_RECORDS, type ExecutionHost, type ExecutionHostRunBinding } from "./execution-host.js";
 import { createFilesystemTools } from "./filesystem-tools.js";
 import { createGitTools } from "./git-tools.js";
 import { IMAGE_LIMITS } from "./image-inspection.js";
@@ -388,7 +388,7 @@ async function createGovernedBinding(
     ...(localMcpDepth !== undefined ? { localMcpDepth } : {}) });
   let ledger: SqliteToolLedger | undefined;
   try {
-    const recovery = await binding.recover({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
+    const recovery = await binding.recover({ maxRecords: DEFAULT_STREAMING_RECOVERY_MAX_RECORDS, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
     if (recovery.subprocess.some((entry) => entry.state !== "cleaned") ||
       recovery.streaming.outcomes.some((entry) => entry.disposition !== "cleaned") ||
       recovery.streaming.sessionOutcomes.some((entry) => !["reattached", "cleanup_released"].includes(entry.disposition)) ||

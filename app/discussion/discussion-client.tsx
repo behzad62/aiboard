@@ -40,7 +40,8 @@ import {
   buildBuildTranscriptMarkdown,
 } from "@/components/BuildTranscriptPanel";
 import { BuildTranscriptFeed } from "@/components/build/BuildTranscriptFeed";
-import { BuildEventCenter, alertsFromDiagnostics, type BuildAlert } from "@/components/build/BuildEventCenter";
+import { BuildEventCenter, type BuildAlert } from "@/components/build/BuildEventCenter";
+import { buildNativeBuildAlerts } from "@/lib/client/build-alerts";
 import { FinalAnswerCard } from "@/components/FinalAnswerCard";
 import { BuildResultCard } from "@/components/BuildResultCard";
 import { ArtifactPanel } from "@/components/ArtifactPanel";
@@ -57,7 +58,7 @@ import {
   withResolvedRunnerToken,
 } from "@/lib/client/local-runner-handoff";
 import type { ExtractedFile } from "@/lib/artifacts/extract";
-import { getBuildCheckpoint, getBuildFiles, insertMessage, updateDiscussion } from "@/lib/client/store";
+import { getBuildCheckpoint, getBuildFiles, getDiscussionById, insertMessage, updateDiscussion } from "@/lib/client/store";
 import {
   DiscussionDiagnostics,
   type DiagnosticEntry,
@@ -70,6 +71,7 @@ import {
   Bell,
   Download,
   Gavel,
+  Loader2,
   ArrowUp,
   Paperclip,
   Play,
@@ -173,6 +175,7 @@ import {
   registerNativePlanningSource,
   getNativeBuildTranscript,
   getNativeBuildUsage,
+  getNativeOwnerRecovery,
   getNativeRun,
   getNativeRunnerHealth,
   resolveNativeBuildRunId,
@@ -187,12 +190,22 @@ import {
   type NativeVerificationKnownDefect,
   type NativeBuildObservability,
   type NativeBuildActivity,
+  type NativeBuildEvent,
   type NativeBuildProjection,
+  type NativeBuildUsageProjection,
+  type NativeOwnerProcessRecoverySnapshot,
   type NativeRunProjection,
 } from "@/lib/client/runner-v2";
 import { nativeBuildActivityEntries } from "@/lib/client/native-build-activity";
+import { discoverAndAttachRunnerBuilds } from "@/lib/client/native-build-discovery";
+import { getLauncherConnection } from "@/lib/client/local-runner-handoff";
 import { followNativeLiveModelOutput, type NativeLiveModelEvent } from "@/lib/client/native-model-output";
-import { applyLiveModelEvent, type LiveModelTurn } from "@/lib/client/live-model-feed";
+import {
+  applyLiveModelEvent,
+  retainActiveLiveModelTurns,
+  visibleLiveModelTurns,
+  type LiveModelTurn,
+} from "@/lib/client/live-model-feed";
 import {
   BuildTaskBoard,
   type BuildTaskView,
@@ -200,13 +213,19 @@ import {
   type WrittenFileView,
 } from "@/components/BuildTaskBoard";
 import { NativePlanningPanel, NativePlanStartCard } from "@/components/NativePlanningPanel";
+import { OwnerProcessRecoveryCard } from "@/components/build/OwnerProcessRecoveryCard";
+import { BuildPlanView } from "@/components/build/BuildPlanView";
 import { LoadingNotice } from "@/components/build/LoadingNotice";
 import { EnvironmentInventoryPanel } from "@/components/build/EnvironmentInventoryPanel";
 import { CliAttemptsPanel, type CliRunningTail } from "@/components/build/CliAttemptsPanel";
 import { cliAttemptViews, cliLiveTails, type CliAttemptView } from "@/lib/client/cli-workers";
 import { VerificationSummary } from "@/components/build/VerificationSummary";
 import { buildCrewFromDiscussion, selectBuildCrewRuntimes } from "@/lib/client/build-crew";
-import { requestSpecificationSource } from "@/lib/client/native-planning-view";
+import {
+  planRevisionSummary,
+  requestSpecificationSource,
+  taskPlanContext,
+} from "@/lib/client/native-planning-view";
 import {
   RepoWorkflowPanel,
   type RepoStatusView,
@@ -317,6 +336,8 @@ function DiscussionPageInner() {
   const [maxRounds, setMaxRounds] = useState(4);
   const [convergenceScore, setConvergenceScore] = useState<number | null>(null);
   const [status, setStatus] = useState("loading");
+  const [notFoundRunnerBuilds, setNotFoundRunnerBuilds] = useState<Discussion[]>([]);
+  const [notFoundRunnerConnected, setNotFoundRunnerConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticEntry[]>([]);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -326,17 +347,22 @@ function DiscussionPageInner() {
   );
   const [, setBuildSkillEvents] = useState<BuildSkillEvent[]>([]);
   const [buildUsage, setBuildUsage] = useState<BuildUsageWindow | null>(null);
+  const [nativeUsage, setNativeUsage] =
+    useState<NativeBuildUsageProjection | null>(null);
   const [nativeObservability, setNativeObservability] =
     useState<NativeBuildObservability | null>(null);
   const [nativeActivity, setNativeActivity] = useState<NativeBuildActivity[]>([]);
+  const [nativeEvents, setNativeEvents] = useState<NativeBuildEvent[]>([]);
   const [nativeCliAttempts, setNativeCliAttempts] = useState<CliAttemptView[]>([]);
   const [nativeProjection, setNativeProjection] =
     useState<NativeBuildProjection | null>(null);
   const [nativeRunState, setNativeRunState] = useState<NativeRunProjection["state"] | undefined>(undefined);
+  const [ownerRecovery, setOwnerRecovery] = useState<NativeOwnerProcessRecoverySnapshot | null>(null);
   /** The run's own access, fixed when it was made: session settings check a CLI crew against it (CW9). */
   const [nativeRunPermissionProfile, setNativeRunPermissionProfile] = useState<NativeRunProjection["permissionProfile"] | null>(null);
   const [specificationBusy, setSpecificationBusy] = useState(false);
   const [repairIssueBusy, setRepairIssueBusy] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
   const [repairIssueError, setRepairIssueError] = useState<string | null>(null);
   const [nativeAttach, setNativeAttach] = useState<{ since: number; error?: string } | null>(null);
   const [nativeFilesLoad, setNativeFilesLoad] = useState<{ since: number; error?: string } | null>(null);
@@ -493,6 +519,34 @@ function DiscussionPageInner() {
   }, [discussion?.id, discussion?.mode, discussion?.nativeBuildRunId,
     discussion?.runnerUrl, discussion?.runnerToken,
     nativeRunTerminal]);
+
+  useEffect(() => {
+    const runId = discussion?.nativeBuildRunId;
+    const url = discussion?.runnerUrl;
+    const token = discussion?.runnerToken;
+    if (discussion?.mode !== "build" || !runId || !url || !token || nativeRunState === "running") {
+      setOwnerRecovery(null);
+      return;
+    }
+    const controller = new AbortController();
+    void getNativeOwnerRecovery({ url, token }, runId, fetch, controller.signal)
+      .then((snapshot) => {
+        if (!controller.signal.aborted) {
+          setOwnerRecovery(snapshot.quarantined ? snapshot : null);
+        }
+      })
+      .catch(() => {
+        // Older runners without the owner-recovery endpoint fall back gracefully.
+      });
+    return () => controller.abort();
+  }, [
+    discussion?.mode,
+    discussion?.nativeBuildRunId,
+    discussion?.runnerUrl,
+    discussion?.runnerToken,
+    nativeRunState,
+    nativeProjection?.status,
+  ]);
 
   const noteDeliveryMode = useMemo(
     () => discussion
@@ -907,23 +961,51 @@ function DiscussionPageInner() {
   );
 
   useEffect(() => {
+    let cancelled = false;
+    const discoveryController = new AbortController();
     requestNotificationPermission();
     nativeTranscriptRef.current = null;
+    setDiscussion(null);
+    setStatus("loading");
+    setNotFoundRunnerBuilds([]);
+    setNotFoundRunnerConnected(false);
     setNativeTranscript(null);
     setNativeFiles(null);
 
     void (async () => {
       const { needsPassphrase } = await ensureReady();
+      if (cancelled) return;
       if (needsPassphrase) {
         setStatus("locked");
         return;
       }
       interruptOrphanedRunningBuild(id);
-      const data = getDiscussionData(id);
+      let data = getDiscussionData(id);
       if (!data) {
-        setStatus("not_found");
-        return;
+        const launcher = getLauncherConnection();
+        if (launcher) {
+          const discovered = await discoverAndAttachRunnerBuilds(launcher, {
+            signal: discoveryController.signal,
+          }).catch(() => ({
+            attached: [] as Discussion[],
+            allRunnerBuilds: [] as Discussion[],
+          }));
+          if (cancelled) return;
+          data = getDiscussionData(id);
+          if (!data) {
+            setNotFoundRunnerConnected(true);
+            setNotFoundRunnerBuilds(discovered.allRunnerBuilds);
+            setStatus("not_found");
+            return;
+          }
+        } else {
+          setNotFoundRunnerConnected(false);
+          setNotFoundRunnerBuilds([]);
+          setStatus("not_found");
+          return;
+        }
       }
+      if (cancelled) return;
       setEnabledModels(loadDashboard().enabledModels);
       setDiscussion(data.discussion);
       const checkpoint =
@@ -971,6 +1053,7 @@ function DiscussionPageInner() {
         notifyComplete(data.discussion.topic);
       }
     })().catch((loadError) => {
+      if (cancelled) return;
       setError(
         loadError instanceof Error
           ? loadError.message
@@ -978,6 +1061,10 @@ function DiscussionPageInner() {
       );
       setStatus("failed");
     });
+    return () => {
+      cancelled = true;
+      discoveryController.abort();
+    };
   }, [id, requestNotificationPermission, notifyComplete]);
 
   useEffect(() => {
@@ -1059,6 +1146,46 @@ function DiscussionPageInner() {
     [discussion]
   );
 
+  // When `aiboard` restarts on a new ephemeral loopback port and the user re-pairs via /connect,
+  // reattach automatically on Overview if the paired launcher owns this discussion's nativeBuildRunId.
+  useEffect(() => {
+    if (
+      discussion?.mode !== "build" ||
+      !discussion.nativeBuildRunId ||
+      (discussion.runnerUrl && discussion.runnerToken)
+    ) {
+      return;
+    }
+    const launcher = getLauncherConnection();
+    if (!launcher) return;
+    let cancelled = false;
+    const runId = discussion.nativeBuildRunId;
+    const access = discussion.runnerAccess ?? "ask";
+    void getNativeRun({ url: launcher.url, token: launcher.token }, runId)
+      .then(() => {
+        if (cancelled) return;
+        handleRunnerChange({
+          url: launcher.url,
+          token: launcher.token,
+          access,
+        });
+      })
+      .catch(() => {
+        // Different project's Runner or unreachable — keep the existing Runner URL untouched.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    discussion?.id,
+    discussion?.mode,
+    discussion?.nativeBuildRunId,
+    discussion?.runnerUrl,
+    discussion?.runnerToken,
+    discussion?.runnerAccess,
+    handleRunnerChange,
+  ]);
+
   const handleSessionSettingsSave = useCallback(
     (value: DiscussionSessionSettingsValue) => {
       if (!discussion) return false;
@@ -1069,14 +1196,13 @@ function DiscussionPageInner() {
         setModelNames(fresh?.modelNames ?? {});
         setError(null);
         // A paused native Build takes the new models at once; a running one gets them on Resume.
-        if (updated.mode === "build" && updated.runnerUrl && updated.runnerToken && updated.nativeBuildRunId) {
-          const connection = { url: updated.runnerUrl, token: updated.runnerToken };
-          const runId = updated.nativeBuildRunId;
+        // Resolve the tab's launcher token: updateDiscussionConfig returns the persisted record,
+        // which intentionally strips launcher session tokens to null.
+        if (updated.mode === "build" && updated.nativeBuildRunId) {
           void (async () => {
-            if ((await getNativeRun(connection, runId)).state !== "paused") return;
-            const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
-            await applyNativeBuildCrew(connection, updated, runId);
-            nativeAttachmentControllerRef.current?.wake();
+            const { syncSavedBuildCrewIfPaused } = await import("@/lib/client/native-build-engine");
+            const applied = await syncSavedBuildCrewIfPaused(updated);
+            if (applied) nativeAttachmentControllerRef.current?.wake();
           })().catch((crewError) => {
             setError(`Saved, but the Build kept its models: ${crewError instanceof Error ? crewError.message : String(crewError)}`);
           });
@@ -1117,15 +1243,32 @@ function DiscussionPageInner() {
   const startedRef = useRef(false);
 
   useEffect(() => {
-    if (!id || !discussion || startedRef.current) return;
+    startedRef.current = false;
+  }, [id]);
+
+  useEffect(() => {
+    if (!id || !discussion || discussion.id !== id || startedRef.current) return;
     if (
       status === "completed" ||
       status === "failed" ||
       status === "stopped" ||
-      status === "locked"
+      status === "locked" ||
+      status === "loading" ||
+      status === "not_found"
     )
       return;
     if (folderGrant !== "ready") return;
+    // Wait for the automatic launcher reattach effect when a paired Runner is present
+    // on a different port than the persisted runnerUrl.
+    if (
+      discussion.mode === "build" &&
+      discussion.nativeBuildRunId &&
+      discussion.runnerUrl &&
+      !discussion.runnerToken &&
+      Boolean(getLauncherConnection())
+    ) {
+      return;
+    }
 
     // The engine runs entirely in this tab; events update state directly.
     startedRef.current = true;
@@ -1153,6 +1296,7 @@ function DiscussionPageInner() {
     let persistedStatus = discussion.status;
     let persistedPolicy = discussion.buildRunPolicy;
     let cachedObservability: { runId: string; at: number; value: NativeBuildObservability } | undefined;
+    let observabilityInFlight: string | null = null;
     setNativeAttach({ since: Date.now() });
     const fileLoader = createNativeBuildFileLoader({
       load: async (runId) => await getNativeBuildFiles(connection, runId),
@@ -1186,21 +1330,34 @@ function DiscussionPageInner() {
         const cursor = nativeTranscriptRef.current?.runId === runId
           ? nativeTranscriptRef.current.cursor
           : 0;
-        // Observability is a large safety/audit snapshot; it does not need the 2s status cadence.
-        const reuseObservability = cachedObservability?.runId === runId &&
-          Date.now() - cachedObservability.at < OBSERVABILITY_REFRESH_MS;
-        const [projection, usage, run, events, observability, transcript, activity] =
+        // Observability is a large safety/audit snapshot (scanning durable process records on long builds);
+        // like files, it loads in the background so it never holds back initial run status, tasks, or model badges.
+        const observability = cachedObservability?.runId === runId ? cachedObservability.value : null;
+        const needsObservabilityRefresh =
+          !cachedObservability ||
+          cachedObservability.runId !== runId ||
+          Date.now() - cachedObservability.at >= OBSERVABILITY_REFRESH_MS;
+        if (needsObservabilityRefresh && observabilityInFlight !== runId) {
+          observabilityInFlight = runId;
+          void getNativeBuildObservability(connection, runId)
+            .then((value) => {
+              cachedObservability = { runId, at: Date.now(), value };
+              if (nativeAttachmentControllerRef.current !== controller) return;
+              setNativeObservability(value);
+            })
+            .catch(() => {
+              // Non-blocking background refresh; retried on the next poll window.
+            })
+            .finally(() => {
+              if (observabilityInFlight === runId) observabilityInFlight = null;
+            });
+        }
+        const [projection, usage, run, events, transcript, activity] =
           await Promise.all([
             getNativeBuild(connection, runId),
             getNativeBuildUsage(connection, runId),
             getNativeRun(connection, runId),
             getNativeBuildEvents(connection, runId, 0),
-            reuseObservability
-              ? Promise.resolve(cachedObservability!.value)
-              : getNativeBuildObservability(connection, runId).then((value) => {
-                  cachedObservability = { runId, at: Date.now(), value };
-                  return value;
-                }),
             getNativeBuildTranscript(connection, runId, cursor),
             // Checkouts, installs and checks run for minutes with no event; show them as they run.
             getNativeBuildActivity(connection, runId).catch(() => [] as NativeBuildActivity[]),
@@ -1290,14 +1447,16 @@ function DiscussionPageInner() {
 
         const handoffs = durableBuildHandoffPanels(projection, run.state);
         setNativeProjection(projection);
+        setNativeUsage(usage);
         setNativeRunState(run.state);
         setNativeRunPermissionProfile(run.permissionProfile);
-        setNativeObservability(observability);
+        if (observability) setNativeObservability(observability);
         setNativeActivity(activity);
+        setNativeEvents(events);
         // CLI workers (CW9): each recorded CLI run, with the Runner's re-runs of the checks it reported.
         setNativeCliAttempts(cliAttemptViews(events, {
           taskTitles: Object.fromEntries(Object.values(projection.tasks).map((task) => [task.id, task.objective])),
-          evidence: observability.evidence,
+          evidence: observability?.evidence,
         }));
         setArchitectHandoff(handoffs.architect);
         setVerifierSelection(handoffs.verifier);
@@ -1350,7 +1509,20 @@ function DiscussionPageInner() {
             }),
           }))
         );
-        setBuildUsage(nativeBuildUsageWindow(usage, run.createdAt));
+        setBuildUsage(
+          nativeBuildUsageWindow(usage, run.createdAt, (modelId) => {
+            try {
+              const settings = loadDashboard().settings;
+              return getModelPricing(
+                modelId,
+                settings.modelPricingOverrides,
+                settings.discoveredModelMetadata,
+              );
+            } catch {
+              return null;
+            }
+          })
+        );
         const durableActivity = nativeBuildActivityEntries(
           runId,
           events,
@@ -1369,8 +1541,23 @@ function DiscussionPageInner() {
         nativeTranscriptRef.current = nextTranscript;
         streamingRef.current.clear();
         setNativeTranscript(nextTranscript);
-        // The checkpoint is authoritative; replace provisional completed output.
-        setLiveModelTurns((current) => current.filter((turn) => turn.streaming));
+        // The checkpoint is authoritative for finalized text turns; keep streaming turns and the
+        // latest reasoning/tool turn of still-working sessions so the active card doesn't flicker.
+        const activeWorkingSessions = new Set(
+          run.state === "running"
+            ? observability
+              ? (observability.agents ?? [])
+                  .filter((agent) => agent.status === "active" &&
+                    nativeSessionIsWorking(observability.budget, agent.sessionId))
+                  .map((agent) => agent.sessionId)
+              : Object.entries(usage.activeSegments ?? {}).flatMap(([segmentId, segment]) => {
+                  if ((segment as { durationMs?: unknown } | null)?.durationMs !== undefined) return [];
+                  const match = /^active:(?:model|tool):(.+):[^:]+$/.exec(segmentId);
+                  return match ? [match[1]!] : [];
+                })
+            : []
+        );
+        setLiveModelTurns((current) => retainActiveLiveModelTurns(current, activeWorkingSessions));
         if (files) setNativeFiles((current) => reconcileNativeBuildFiles(current, runId, files));
       },
       schedule: (callback, delayMs) =>
@@ -1499,6 +1686,7 @@ function DiscussionPageInner() {
     setBuildStopReport(null);
     setBuildToolReviewReport(null);
     setNativePermissions([]);
+    setNativeUsage(null);
     setNativeObservability(null);
     setNativeProjection(null);
     setNativeRunPermissionProfile(null);
@@ -1525,33 +1713,47 @@ function DiscussionPageInner() {
   // (so a judge-stage network error resumes straight at the judge); a build
   // re-plans over the kept transcript and the files already on disk.
   const handleResume = async () => {
+    if (resumeBusy) return;
+    const latestDiscussion = withResolvedRunnerToken(getDiscussionById(id) ?? discussionRef.current ?? discussion) ?? discussion;
     if (
-      discussion?.mode === "build" &&
-      discussion.runnerUrl &&
-      discussion.runnerToken &&
-      discussion.nativeBuildRunId
+      latestDiscussion?.mode === "build" &&
+      latestDiscussion.runnerUrl &&
+      latestDiscussion.runnerToken &&
+      latestDiscussion.nativeBuildRunId
     ) {
+      setResumeBusy(true);
+      setError(null);
       try {
         const connection = {
-          url: discussion.runnerUrl,
-          token: discussion.runnerToken,
+          url: latestDiscussion.runnerUrl,
+          token: latestDiscussion.runnerToken,
         };
         const nativeRun = await getNativeRun(
           connection,
-          discussion.nativeBuildRunId
+          latestDiscussion.nativeBuildRunId
         );
         if (nativeRun.state === "paused") {
           // Models changed while the Build was running apply now, before it continues.
           const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
-          await applyNativeBuildCrew(connection, discussion, discussion.nativeBuildRunId);
+          await applyNativeBuildCrew(connection, latestDiscussion, latestDiscussion.nativeBuildRunId);
           await commandNativeRun(
             connection,
-            discussion.nativeBuildRunId,
+            latestDiscussion.nativeBuildRunId,
             "resume",
             `resume:explicit:${nativeRun.lastSequence + 1}`
           );
-          nativeAttachmentControllerRef.current?.wake();
         }
+        const continued = continueDiscussion(id);
+        if (continued) setDiscussion(continued);
+        notifiedRef.current = false;
+        setError(null);
+        setFinalResult(null);
+        setBuildStopReport(null);
+        setBuildToolReviewReport(null);
+        setNativeRunState("running");
+        setStatus("running");
+        nativeAttachmentControllerRef.current?.wake();
+        return;
       } catch (resumeError) {
         setError(
           resumeError instanceof Error
@@ -1559,6 +1761,8 @@ function DiscussionPageInner() {
             : "Could not resume the native Build."
         );
         return;
+      } finally {
+        setResumeBusy(false);
       }
     }
     const continued = continueDiscussion(id);
@@ -1569,6 +1773,7 @@ function DiscussionPageInner() {
     setBuildStopReport(null);
     setBuildToolReviewReport(null);
     setBuildContextState(EMPTY_BUILD_CONTEXT_PANEL_STATE);
+    setNativeUsage(null);
     setNativeObservability(null);
     setNativeProjection(null);
     setNativeRunPermissionProfile(null);
@@ -1580,10 +1785,11 @@ function DiscussionPageInner() {
   };
 
   const handleArchitectHandoff = async (runtimeId: string) => {
+    const latestDiscussion = withResolvedRunnerToken(getDiscussionById(id) ?? discussionRef.current ?? discussion) ?? discussion;
     if (
-      !discussion?.runnerUrl ||
-      !discussion.runnerToken ||
-      !discussion.nativeBuildRunId
+      !latestDiscussion?.runnerUrl ||
+      !latestDiscussion.runnerToken ||
+      !latestDiscussion.nativeBuildRunId
     ) {
       setArchitectHandoffError("This session has no runner connection; reconnect the runner and try again.");
       return;
@@ -1595,15 +1801,15 @@ function DiscussionPageInner() {
       // handoff back to a provider whose token was just fixed runs on the new one.
       const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
       await applyNativeBuildCrew(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion,
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion,
+        latestDiscussion.nativeBuildRunId,
       );
       await selectNativeArchitectHandoff(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion.nativeBuildRunId,
         runtimeId,
-        `architect-handoff:${discussion.nativeBuildRunId}:${runtimeId}`,
+        `architect-handoff:${latestDiscussion.nativeBuildRunId}:${runtimeId}`,
         fetch, undefined, architectHandoff?.requiredSequence
       );
       setArchitectHandoff(null);
@@ -1620,10 +1826,11 @@ function DiscussionPageInner() {
   };
 
   const handleVerifierSelection = async (runtimeId: string) => {
+    const latestDiscussion = withResolvedRunnerToken(getDiscussionById(id) ?? discussionRef.current ?? discussion) ?? discussion;
     if (
-      !discussion?.runnerUrl ||
-      !discussion.runnerToken ||
-      !discussion.nativeBuildRunId
+      !latestDiscussion?.runnerUrl ||
+      !latestDiscussion.runnerToken ||
+      !latestDiscussion.nativeBuildRunId
     ) {
       // Never a silent no-op: the owner clicked and must see why nothing happened (tunnel run).
       setVerifierSelectionError("This session has no runner connection; reconnect the runner and try again.");
@@ -1635,16 +1842,16 @@ function DiscussionPageInner() {
       // Same as the Architect handoff: credentials and models saved since the pause reach the run first.
       const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
       await applyNativeBuildCrew(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion,
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion,
+        latestDiscussion.nativeBuildRunId,
       );
       // A busy runner must not leave the button hanging; the answer is idempotent, so a retry is safe.
       const projection = await selectNativeVerifierRuntime(
-        { url: discussion.runnerUrl, token: discussion.runnerToken },
-        discussion.nativeBuildRunId,
+        { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
+        latestDiscussion.nativeBuildRunId,
         runtimeId,
-        `verifier-handoff:${discussion.nativeBuildRunId}:${runtimeId}`,
+        `verifier-handoff:${latestDiscussion.nativeBuildRunId}:${runtimeId}`,
         fetch, AbortSignal.timeout(VERIFIER_SELECTION_TIMEOUT_MS), verifierSelection?.requiredSequence,
       );
       setNativeProjection(projection);
@@ -1947,6 +2154,7 @@ function DiscussionPageInner() {
         setBuildStopReport(null);
         setBuildToolReviewReport(null);
         setBuildContextState(EMPTY_BUILD_CONTEXT_PANEL_STATE);
+        setNativeUsage(null);
         setNativeObservability(null);
         setNativeProjection(null);
         startedRef.current = false;
@@ -2127,22 +2335,33 @@ function DiscussionPageInner() {
         !buildAttachmentView.messages.some((nativeMessage) => nativeMessage.id === message.id))]
     : messages;
   const hasNativeAttachment = buildAttachmentView.nativeAttached;
-  const nativeLiveTranscriptMessages = liveModelTurns
-    .filter((turn) => turn.streaming || turn.content)
+  const effectiveNativeUsage = nativeObservability?.budget ?? nativeUsage;
+  const fallbackModelName = nativeProjection ? "Model unavailable" : "Loading model…";
+  const activeNativeAgents = status === "running" || status === "pending"
+    ? (nativeObservability?.agents ?? []).filter(
+        (agent) =>
+          agent.status === "active" &&
+          nativeSessionIsWorking(effectiveNativeUsage, agent.sessionId)
+      )
+    : [];
+  const activeWorkingSessionIds = new Set(activeNativeAgents.map((agent) => agent.sessionId));
+  const nativeLiveTranscriptMessages = visibleLiveModelTurns(liveModelTurns, activeWorkingSessionIds)
     .map((turn, index) => {
       const identity = nativeActorModelIdentity(
-        turn.actor, turn.sessionId, nativeProjection, nativeObservability?.budget
+        turn.actor, turn.sessionId, nativeProjection, effectiveNativeUsage
       );
       const role = `${turn.actor.role[0].toUpperCase()}${turn.actor.role.slice(1)}`;
       return {
         id: turn.id,
+        sessionId: turn.sessionId,
         modelId: identity?.runtimeId ?? `native:${turn.actor.role}:${turn.actor.id}`,
-        modelName: `${role} · ${identity?.modelName ?? "Model unavailable"}`,
+        modelName: `${role} · ${identity?.modelName ?? fallbackModelName}`,
         ...(identity?.taskId ? { taskId: identity.taskId } : {}),
         ...(identity?.taskTitle ? { taskTitle: identity.taskTitle } : {}),
         content: turn.content,
         segments: turn.segments,
         streaming: turn.streaming,
+        liveActive: turn.streaming || (!turn.content && activeWorkingSessionIds.has(turn.sessionId)),
         round: (buildTranscriptMessages.at(-1)?.round ?? 0) + index + 1,
         ordinal: index,
       };
@@ -2177,32 +2396,120 @@ function DiscussionPageInner() {
   const activeModelNames = buildTranscriptMessages
     .filter((m) => m.streaming)
     .map((m) => m.modelName);
-  const workspaceTasks = useMemo<WorkspaceTask[]>(
-    () =>
-      buildTasks.map((task) => {
-        const native = nativeProjection?.tasks[task.id];
-        const runtimeId = task.worker
-          ? nativeProjection?.runtime.workerAssignments[task.worker]?.runtimeId
+  const workspaceTasks = useMemo<WorkspaceTask[]>(() => {
+    const revisionSummary = planRevisionSummary(nativeProjection);
+    const addedIds = new Set(revisionSummary.addedTaskIds);
+    const modifiedIds = new Set(revisionSummary.modifiedTaskIds);
+    const evidenceById = new Map(
+      (nativeObservability?.evidence ?? []).map((entry) => [entry.id, entry])
+    );
+    return buildTasks.map((task) => {
+      const native = nativeProjection?.tasks[task.id];
+      const runtimeId = task.worker
+        ? nativeProjection?.runtime.workerAssignments[task.worker]?.runtimeId
+        : undefined;
+      const planCtx = taskPlanContext(nativeProjection, task.id);
+      const revisionTag: WorkspaceTask["revisionTag"] = revisionSummary.isMidRunRevision
+        ? addedIds.has(task.id)
+          ? "added"
+          : modifiedIds.has(task.id)
+            ? "modified"
+            : undefined
+        : undefined;
+      const latestReview = planCtx.latestReview
+        ? {
+            ...planCtx.latestReview,
+            reviewer: planCtx.latestReview.reviewer
+              ? getModelDisplayName(planCtx.latestReview.reviewer)
+              : undefined,
+          }
+        : undefined;
+      const criteria = (task.acceptanceCriteria ?? []).map((criterion) => {
+        const record = criterion.evidence
+          ? evidenceById.get(criterion.evidence.evidenceId)
           : undefined;
+        if (!record) return criterion;
+        const { fact } = record;
+        if (fact.kind === "command") {
+          const commandText = [fact.command, ...fact.args].filter(Boolean).join(" ");
+          const statusText = fact.timedOut
+            ? "Timed out"
+            : fact.cancelled
+              ? "Cancelled"
+              : fact.exitCode === 0
+                ? "exit 0"
+                : fact.exitCode !== null
+                  ? `exit ${fact.exitCode}`
+                  : fact.signal
+                    ? `signal ${fact.signal}`
+                    : undefined;
+          return {
+            ...criterion,
+            evidenceMeta: {
+              kind: fact.kind,
+              label: fact.label,
+              command: commandText,
+              exitCode: fact.exitCode,
+              summary: statusText,
+            },
+          };
+        }
+        if (fact.kind === "browser_snapshot") {
+          return {
+            ...criterion,
+            evidenceMeta: {
+              kind: fact.kind,
+              label: fact.label,
+              summary: `Snapshot: ${fact.title || fact.url}`,
+            },
+          };
+        }
+        if (fact.kind === "browser_screenshot") {
+          return {
+            ...criterion,
+            evidenceMeta: {
+              kind: fact.kind,
+              label: fact.label,
+              summary: `Screenshot (${Math.max(1, Math.round(fact.byteLength / 1024))} KB)`,
+            },
+          };
+        }
         return {
-          id: task.id,
-          title: task.title,
-          status: task.status,
-          // Worker ids are runner-internal; show only the model behind one.
-          worker: runtimeId ? getModelDisplayName(runtimeId) : undefined,
-          kind: task.kind ?? native?.kind,
-          retired: native && nativeProjection ? nativeTaskRetirement(nativeProjection, native) : undefined,
-          dependencies: native?.dependencies ?? [],
-          attempt: native?.attempt,
-          failureReason: cliTaskFailureText(native?.failureReason),
-          conflictPaths: native?.conflictPaths,
-          changeSetId: native?.changeSetId,
-          integrationRevision: native?.integrationRevision,
-          criteria: task.acceptanceCriteria ?? [],
+          ...criterion,
+          evidenceMeta: {
+            kind: fact.kind,
+            label: fact.label,
+            summary: `${fact.consoleErrorCount} console error${fact.consoleErrorCount === 1 ? "" : "s"}, ${fact.networkFailureCount} network failure${fact.networkFailureCount === 1 ? "" : "s"}`,
+          },
         };
-      }),
-    [buildTasks, nativeProjection]
-  );
+      });
+      return {
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        // Worker ids are runner-internal; show only the model behind one.
+        worker: runtimeId ? getModelDisplayName(runtimeId) : undefined,
+        kind: task.kind ?? native?.kind,
+        retired: native && nativeProjection ? nativeTaskRetirement(nativeProjection, native) : undefined,
+        dependencies: native?.dependencies ?? [],
+        attempt: native?.attempt,
+        failureReason: cliTaskFailureText(native?.failureReason),
+        conflictPaths: native?.conflictPaths,
+        changeSetId: native?.changeSetId,
+        integrationRevision: native?.integrationRevision,
+        criteria,
+        phaseId: planCtx.phaseId,
+        phasePurpose: planCtx.phasePurpose,
+        requirementIds: planCtx.requirementIds,
+        definitionOfDone: planCtx.definitionOfDone,
+        writableSurfaces: planCtx.writableSurfaces,
+        forbiddenSurfaces: planCtx.forbiddenSurfaces,
+        unblocks: planCtx.unblocksTaskIds,
+        revisionTag,
+        latestReview,
+      };
+    });
+  }, [buildTasks, nativeProjection, nativeObservability]);
   const latestDiagnostic = diagnostics[0];
   const isActive = !ACTIVE_STATUSES.has(status);
   const liveActivity =
@@ -2229,16 +2536,73 @@ function DiscussionPageInner() {
 
   if (status === "not_found") {
     return (
-      <div className="mx-auto max-w-md rounded-xl border bg-card p-6 text-center shadow-sm">
-        <h2 className="font-display text-xl font-semibold">Discussion unavailable</h2>
-        <p className="mt-2 text-sm text-muted-foreground">
-          This discussion is not present in the currently available storage. If
-          you use a local folder, open{" "}
-          <a href="/settings?tab=storage" className="underline">
-            Settings → Storage
-          </a>{" "}
-          and grant folder access, then return here.
-        </p>
+      <div className="mx-auto max-w-lg rounded-xl border bg-card p-6 shadow-sm">
+        <div className="text-center">
+          <h2 className="font-display text-xl font-semibold">Discussion unavailable</h2>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {notFoundRunnerConnected
+              ? notFoundRunnerBuilds.length > 0
+                ? "This discussion is not in this browser's storage. Your connected Runner has these Builds ready to open:"
+                : "This discussion is not in this browser's storage, and the connected Runner has no recorded Builds."
+              : "This discussion is not in this browser's storage. Open your Workspace or connect a local Runner to load active Builds."}
+          </p>
+        </div>
+        {notFoundRunnerBuilds.length > 0 && (
+          <div className="mt-4 space-y-2 text-left">
+            {notFoundRunnerBuilds.map((build) => {
+              const badgeClass =
+                build.status === "completed"
+                  ? "bg-success/15 text-success"
+                  : build.status === "failed"
+                    ? "bg-destructive/15 text-destructive"
+                    : build.status === "stopped"
+                      ? "bg-warning/15 text-warning"
+                      : "bg-primary/15 text-primary";
+              const badgeLabel =
+                build.status === "completed"
+                  ? "Done"
+                  : build.status === "failed"
+                    ? "Failed"
+                    : build.status === "stopped"
+                      ? "Stopped"
+                      : "Running";
+              return (
+                <Link
+                  key={build.id}
+                  href={`/discussion?id=${encodeURIComponent(build.id)}`}
+                  className="flex items-start justify-between gap-3 rounded-lg border px-3 py-2.5 transition-colors hover:bg-accent"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="line-clamp-2 block text-sm font-medium leading-snug text-foreground">
+                      {build.topic}
+                    </span>
+                    <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                      Build · {build.nativeBuildRunId ?? build.id}
+                    </span>
+                  </span>
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+                  >
+                    {badgeLabel}
+                  </span>
+                </Link>
+              );
+            })}
+          </div>
+        )}
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-3 text-sm">
+          <Link href="/" className="font-medium text-foreground underline underline-offset-4">
+            Open Workspace
+          </Link>
+          {!notFoundRunnerConnected && (
+            <>
+              <span aria-hidden="true" className="text-muted-foreground">·</span>
+              <Link href="/connect" className="font-medium text-foreground underline underline-offset-4">
+                Connect Runner
+              </Link>
+            </>
+          )}
+        </div>
       </div>
     );
   }
@@ -2274,6 +2638,7 @@ function DiscussionPageInner() {
         nativeRunId: discussion.nativeBuildRunId,
         nativeRunnerConfigured: Boolean(discussion.runnerUrl && discussion.runnerToken),
         nativeStatus: nativeProjection?.status,
+        nativeRunState,
       }) && (
         <Button
           variant={discussion?.nativeBuildRunId ? "outline" : "destructive"}
@@ -2291,19 +2656,24 @@ function DiscussionPageInner() {
       {(status === "stopped" || status === "failed") && !streamConnected &&
         !(discussion?.nativeBuildRunId && !nativeProjection) && (
         <>
-          {/* An owner gate (plan/spec approval) is resolved in "Needs you"; Resume cannot pass it. */}
-          {!nativeBuildPauseDescription(nativeProjection, nativeRunState)?.waitingForOwner && <Button
+          {/* An owner gate (plan/spec approval or process recovery) is resolved in "Needs you"; Resume cannot pass it. */}
+          {!nativeBuildPauseDescription(nativeProjection, nativeRunState)?.waitingForOwner && !ownerRecovery?.quarantined && <Button
             size="sm"
             onClick={handleResume}
             disabled={
+              resumeBusy ||
               projectHandoff !== null ||
               architectHandoff !== null ||
               verifierSelection !== null
             }
             title="Continue from where the run stopped — already-generated work is kept"
           >
-            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-            Resume
+            {resumeBusy ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {resumeBusy ? "Resuming…" : "Resume"}
           </Button>}
           <Button
             size="sm"
@@ -2359,6 +2729,26 @@ function DiscussionPageInner() {
           : updated
       );
     const decisions: WorkspaceDecision[] = [];
+    if (ownerRecovery?.quarantined) {
+      decisions.push({
+        id: "owner-process-recovery",
+        node: (
+          <OwnerProcessRecoveryCard
+            snapshot={ownerRecovery}
+            connection={nativeConnection}
+            onSnapshot={(updated) => setOwnerRecovery(updated.quarantined ? updated : null)}
+            onRecovered={(resumed) => {
+              setOwnerRecovery(null);
+              if (resumed) {
+                setNativeRunState("running");
+                setStatus("running");
+              }
+              nativeAttachmentControllerRef.current?.wake();
+            }}
+          />
+        ),
+      });
+    }
     if (nativeProjection && pause && nativeProjection.pauseReason?.reason === "plan_start_required") {
       decisions.push({
         id: "plan-start",
@@ -2370,6 +2760,8 @@ function DiscussionPageInner() {
               acceptProjection(updated);
               nativeAttachmentControllerRef.current?.wake();
             }}
+            onOpenPlan={() => setBuildView({ kind: "plan" })}
+            onSelectTask={(taskId) => setBuildView({ kind: "task", taskId })}
           />
         ),
       });
@@ -2857,18 +3249,16 @@ function DiscussionPageInner() {
           messages={[...buildTranscriptMessages, ...nativeLiveTranscriptMessages]}
           active={isActive}
           runtimeEfforts={buildRuntimeEfforts}
-          activeActors={isActive ? (nativeObservability?.agents ?? [])
-            .filter((agent) => agent.status === "active" &&
-              nativeSessionIsWorking(nativeObservability?.budget, agent.sessionId))
+          activeActors={isActive ? activeNativeAgents
             .slice(0, 8)
             .map((agent) => {
               const identity = nativeActorModelIdentity(
-                agent.actor, agent.sessionId, nativeProjection, nativeObservability?.budget
+                agent.actor, agent.sessionId, nativeProjection, effectiveNativeUsage
               );
               return {
                 id: agent.sessionId,
                 role: agent.actor.role,
-                name: identity?.modelName ?? "Model unavailable",
+                name: identity?.modelName ?? fallbackModelName,
                 ...(identity?.runtimeId ? { modelId: identity.runtimeId } : {}),
                 ...(identity?.taskId ? { taskId: identity.taskId } : {}),
                 ...(identity?.taskTitle ? { taskTitle: identity.taskTitle } : {}),
@@ -2943,31 +3333,20 @@ function DiscussionPageInner() {
       </div>
     );
 
-    const buildAlerts: BuildAlert[] = [
-      ...alertsFromDiagnostics(diagnostics),
-      ...(error ? [{ id: `ui-error:${error}`, kind: "error" as const, message: error }] : []),
-      ...(nativeAttach?.error ? [{ id: `attach:${nativeAttach.error}`, kind: "error" as const, message: nativeAttach.error }] : []),
-      ...(nativeObservability?.tools ?? [])
-        .filter((tool) => tool.isError)
-        .map((tool) => ({
-          id: `tool:${discussion.nativeBuildRunId}:${tool.callId}`,
-          kind: "error" as const,
-          message: `${tool.toolName}: ${tool.errorCode ?? "Tool call failed"}`,
-          at: new Date(tool.occurredAt).toLocaleTimeString(),
-        })),
-      ...(nativeObservability?.agents ?? [])
-        .filter((agent) => Boolean(agent.error))
-        .map((agent) => ({
-          id: `agent:${discussion.nativeBuildRunId}:${agent.sessionId}:${agent.error}`,
-          kind: "error" as const,
-          message: `${agent.actor.role} ${agent.actor.id}: ${agent.error}`,
-        })),
-    ];
+    const buildAlerts: BuildAlert[] = buildNativeBuildAlerts({
+      runId: discussion.nativeBuildRunId,
+      diagnostics,
+      uiError: error,
+      attachError: nativeAttach?.error,
+      events: nativeEvents,
+      projection: nativeProjection,
+      observability: nativeObservability,
+    });
 
     const crew = buildCrewFromDiscussion(discussion);
     const cliRunningTails: CliRunningTail[] = cliLiveTails(liveModelTurns).map((tail) => {
       const turn = liveModelTurns.find((candidate) => candidate.sessionId === tail.sessionId && candidate.actor.id === tail.workerId);
-      const identity = turn ? nativeActorModelIdentity(turn.actor, turn.sessionId, nativeProjection, nativeObservability?.budget) : null;
+      const identity = turn ? nativeActorModelIdentity(turn.actor, turn.sessionId, nativeProjection, effectiveNativeUsage) : null;
       return {
         ...tail,
         name: identity?.modelName ?? "CLI worker",
@@ -2985,6 +3364,7 @@ function DiscussionPageInner() {
     return (
       <BuildWorkspace
         topic={discussion.topic}
+        runPaused={Boolean(pause)}
         statusPill={
           <StatusPill
             status={
@@ -3025,6 +3405,20 @@ function DiscussionPageInner() {
         view={buildView}
         onViewChange={setBuildView}
         overview={overview}
+        plan={
+          <BuildPlanView
+            projection={nativeProjection}
+            usage={effectiveNativeUsage ?? undefined}
+            connection={discussion.runnerUrl && discussion.runnerToken
+              ? { url: discussion.runnerUrl, token: discussion.runnerToken }
+              : undefined}
+            onProjection={(updated) => setNativeProjection((current) =>
+              current?.runId === updated.runId && current.lastSequence > updated.lastSequence
+                ? current : updated)}
+            onSelectTask={(taskId) => setBuildView({ kind: "task", taskId })}
+          />
+        }
+        planBadge={nativeProjection?.planning?.plan?.currentRevisionId}
         files={filesView}
         fileCount={fileCount}
         transcript={
@@ -3048,7 +3442,7 @@ function DiscussionPageInner() {
             {discussion.nativeBuildRunId && <RunnerV2SteeringPanel projection={nativeProjection} section="ledger" />}
             <NativePlanningPanel
               projection={nativeProjection}
-              usage={nativeObservability?.budget}
+              usage={effectiveNativeUsage ?? undefined}
               connection={discussion.runnerUrl && discussion.runnerToken
                 ? { url: discussion.runnerUrl, token: discussion.runnerToken }
                 : undefined}
@@ -3059,6 +3453,9 @@ function DiscussionPageInner() {
             <RunnerV2ObservabilityPanel
               snapshot={nativeObservability}
               projection={nativeProjection}
+              connection={discussion.runnerUrl && discussion.runnerToken
+                ? { url: discussion.runnerUrl, token: discussion.runnerToken }
+                : undefined}
               onDownloadAudit={discussion.nativeBuildRunId ? () => void downloadNativeAudit() : undefined}
               onExtendRepairCycles={discussion.nativeBuildRunId ? handleExtendRepairCycles : undefined}
             />
@@ -3138,6 +3535,7 @@ function DiscussionPageInner() {
               prUrl={repoWorkflow?.prUrl ?? null}
               usage={buildUsage}
               projectHandoffRequested={Boolean(projectHandoff)}
+              compact
             />
             <RepoWorkflowPanel status={repoStatus} diff={repoDiff} workflow={repoWorkflow} />
             {discussion.nativeBuildRunId && (

@@ -6,6 +6,7 @@ import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/pro
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -14,7 +15,16 @@ import {
   projectDataDirectory, projectIdentity, readControlKey, readInstance, remoteDeviceDirectory, removeOwnedControlKey, tryAcquireLock, writeInstance,
   type LauncherIdentity, type LauncherInstance,
 } from "./launcher-instance.js";
-import { openLauncherMcpSession, requestLauncherApproval, requestLauncherControl, requestLauncherRemote, type LauncherHandshake } from "./launcher-ipc.js";
+import {
+  openLauncherMcpSession,
+  requestLauncherApproval,
+  requestLauncherControl,
+  requestLauncherOwnerRecovery,
+  requestLauncherRemote,
+  type LauncherHandshake,
+} from "./launcher-ipc.js";
+import type { OwnerProcessRecoverySummary } from "./owner-process-recovery-contracts.js";
+import { redactSensitiveText } from "./sensitive-redaction.js";
 import { REMOTE_IN_PLACE_LEASE_MS, type RemoteEnableSettings } from "./remote-in-place.js";
 import { LOCAL_MCP_DEPTH_LIMIT, parseMcpDepth } from "./child-environment.js";
 import { serveLocalStdioMcp } from "./local-stdio-mcp.js";
@@ -43,7 +53,7 @@ const peerEntries: Record<Exclude<RunnerKind, "runner">, string> = {
   bench: fileURLToPath(new URL("../../scripts/bench-runner.mjs", import.meta.url)),
 };
 
-type Command = "start" | "status" | "stop" | "version" | "help" | "remote" | "mcp" | HomeCommandName;
+type Command = "start" | "status" | "stop" | "recover" | "version" | "help" | "remote" | "mcp" | HomeCommandName;
 export interface LauncherArguments {
   command: Command;
   runners: RunnerKind[];
@@ -60,6 +70,9 @@ export interface LauncherArguments {
   audit?: boolean;
   auditLimit?: number;
   policyFlags?: boolean;
+  recoverRunId?: string;
+  recoverYes?: boolean;
+  recoverNoResume?: boolean;
   /** `aiboard config|keys|models` (§6.6): the AIBoard home from a terminal; starts no Runner. */
   home?: HomeCommand;
 }
@@ -100,6 +113,12 @@ export function parseLauncherArguments(raw: string[]): LauncherArguments {
       command = "remote";
       break;
     }
+    if (name === "recover") {
+      if (selected.length > 0) throw new Error("invalid_arguments: Unknown aiboard command. See --help.");
+      args.shift();
+      command = "recover";
+      break;
+    }
     if (name === "status" || name === "stop" || name === "version") {
       if (selected.length > 0) throw new Error("invalid_arguments: Unknown aiboard command. See --help.");
       args.shift();
@@ -122,9 +141,22 @@ export function parseLauncherArguments(raw: string[]): LauncherArguments {
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index]!;
     if (flag === "--help" || flag === "-h") { result.command = "help"; continue; }
-    if (["--no-open", "--stdio", "--logout", "--acknowledge-remote-access", "--policy", "--audit"].includes(flag) || Object.hasOwn(POLICY_FLAGS, flag)) {
+    if (["--no-open", "--stdio", "--logout", "--acknowledge-remote-access", "--policy", "--audit", "--yes", "--no-resume"].includes(flag) || Object.hasOwn(POLICY_FLAGS, flag)) {
       if (seen.has(flag)) throw new Error(`invalid_arguments: Duplicate option ${flag}.`);
       seen.add(flag);
+    }
+    if (flag === "--yes") {
+      if (result.command !== "recover") throw new Error("invalid_arguments: --yes applies only to aiboard recover.");
+      result.recoverYes = true; continue;
+    }
+    if (flag === "--no-resume") {
+      if (result.command !== "recover") throw new Error("invalid_arguments: --no-resume applies only to aiboard recover.");
+      result.recoverNoResume = true; continue;
+    }
+    if (result.command === "recover" && !flag.startsWith("-")) {
+      if (result.recoverRunId) throw new Error(`invalid_arguments: Unexpected argument ${flag}.`);
+      if (!/^[A-Za-z0-9._:-]{1,160}$/.test(flag)) throw new Error(`invalid_arguments: Invalid run ID ${flag}.`);
+      result.recoverRunId = flag; continue;
     }
     if (flag === "--no-open") { result.noOpen = true; continue; }
     if (flag === "--stdio") {
@@ -197,11 +229,14 @@ interface LauncherRuntime {
   /** Color for an injected `write` (tests); the default stdout writer decides from the terminal. */
   color?: boolean;
   confirmNotice?: () => Promise<boolean>;
+  confirmRecover?: (prompt: string) => Promise<boolean>;
   spawnRunner?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
   spawnPeer?: (kind: RunnerKind, command: string, args: string[], options: SpawnOptions) => ChildProcess;
   openUrl?: (url: string) => void;
   /** Tests: aborting acts as Ctrl+C for a Remote session enabled in a reused Runner. */
   interrupt?: AbortSignal;
+  /** Refresh freshly started non-anchor peer pairing tickets if anchor startup exceeds this delay (default 10s). */
+  peerTicketRefreshAfterMs?: number;
 }
 
 export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}): Promise<void> {
@@ -361,18 +396,123 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
             throw new Error("instance_unverified: The recorded Runner cannot be verified; no process was stopped.");
           });
           lines.push(describe(recorded, status.healthy ? "running" : "unhealthy", "runner", style));
+          if (status.quarantinedBuilds && status.quarantinedBuilds.length > 0) {
+            lines.push(formatQuarantinedBuildsWarning(status.quarantinedBuilds, style));
+          }
         }
         for (const peer of peerRecords) {
-          const key = await readPeerControlKey(stateDirectory, peer.kind);
+          const key = await readPeerControlKey(stateDirectory, peer.kind).catch(() => undefined);
+          if (!key) {
+            if (pidAlive(peer.pid)) {
+              throw new Error("instance_unverified: A recorded Runner cannot be verified; no process was stopped.");
+            }
+            continue;
+          }
           ownedKeys.push(key);
-          const status = await requestLauncherControl(peer, key, "status").catch(() => {
-            throw new Error("instance_unverified: A recorded Runner cannot be verified; no process was stopped.");
-          });
+          const status = await requestLauncherControl(peer, key, "status").catch(() => undefined);
+          if (!status) {
+            if (pidAlive(peer.pid)) {
+              throw new Error("instance_unverified: A recorded Runner cannot be verified; no process was stopped.");
+            }
+            continue;
+          }
           lines.push(describe(peer, status.healthy ? "running" : "unhealthy", peer.kind, style));
         }
         const remoteLine = await remoteStatusLine(stateDirectory);
         if (remoteLine) lines.push(remoteLine);
         write(lines.length > 0 ? lines.join("") : "No Runner is running for this project.\n");
+        return;
+      }
+      if (args.command === "recover") {
+        if (!recorded || v2Stale) {
+          throw new Error("instance_not_running: No Runner is running for this project. Start `aiboard` first, then run `aiboard recover` (or recover directly in the AI Board UI).");
+        }
+        const key = await readControlKey(stateDirectory);
+        ownedKeys.push(key);
+        let targetRunId = args.recoverRunId;
+        if (!targetRunId) {
+          const listed = await requestLauncherOwnerRecovery(recorded, key, { action: "owner_recovery_list" });
+          const runs = listed.quarantinedBuilds ?? [];
+          if (runs.length === 0) {
+            write("No paused Builds require owner process recovery.\n");
+            return;
+          }
+          if (runs.length > 1) {
+            write("Multiple paused Builds require owner process recovery. Specify one:\n");
+            for (const entry of runs) {
+              write(`  aiboard recover ${entry.runId}  (${entry.processCount} unverified process${entry.processCount === 1 ? "" : "es"})\n`);
+            }
+            return;
+          }
+          targetRunId = runs[0]!.runId;
+        }
+        const inspected = await requestLauncherOwnerRecovery(recorded, key, {
+          action: "owner_recovery_inspect",
+          runId: targetRunId,
+        });
+        const snapshot = inspected.ownerRecovery;
+        if (!snapshot || (!snapshot.quarantined && snapshot.blockers.length === 0)) {
+          write(`Build ${targetRunId} does not require owner process recovery.\n`);
+          return;
+        }
+        write(`${style.yellow("Process Recovery Required:")} Build ${targetRunId}\n`);
+        if (snapshot.reason) write(`${snapshot.reason}\n`);
+        for (const blocker of snapshot.blockers) {
+          const cmd = redactSensitiveText([blocker.command, ...blocker.args].join(" "), 300)
+            .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ");
+          const stateLabel = blocker.recoverableByOwner
+            ? style.green("not running")
+            : style.yellow("STILL RUNNING");
+          write(`  - ${blocker.processId}: ${cmd}\n`);
+          write(`    PID: ${blocker.pid ?? "n/a"} | Supervisor PID: ${blocker.supervisorPid ?? "n/a"} | Status: ${stateLabel}\n`);
+          if (blocker.blockReason) {
+            const safeReason = redactSensitiveText(blocker.blockReason, 300)
+              .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ");
+            write(`    Blocker: ${safeReason}\n`);
+          }
+        }
+        const stillAlive = snapshot.blockers.filter((item) => !item.recoverableByOwner);
+        if (stillAlive.length > 0) {
+          throw new Error(
+            `process_still_alive: ${stillAlive.length} process${stillAlive.length === 1 ? " is" : "es are"} still running on this machine. Stop ${stillAlive.map((item) => `PID ${item.supervisorAlive ? (item.supervisorPid ?? "unknown") : (item.pid ?? "unknown")}`).join(", ")} and rerun \`aiboard recover ${targetRunId}\`.`,
+          );
+        }
+        const resumeAfter = args.recoverNoResume !== true;
+        if (!args.recoverYes) {
+          const prompt = `Confirm ${snapshot.blockers.length === 1 ? "this process is" : "these processes are"} stopped and ${resumeAfter ? "resume" : "unlock"} Build ${targetRunId}? [y/N] `;
+          let confirmed = false;
+          if (runtime.confirmRecover) {
+            confirmed = await runtime.confirmRecover(prompt);
+          } else if (process.stdin.isTTY) {
+            const rl = createInterface({ input: process.stdin, output: process.stdout });
+            try {
+              const answer = (await rl.question(prompt)).trim().toLowerCase();
+              confirmed = answer === "y" || answer === "yes";
+            } finally {
+              rl.close();
+            }
+          } else {
+            throw new Error(`recovery_confirmation_required: Interactive confirmation is required, or rerun with: aiboard recover ${targetRunId} --yes${resumeAfter ? "" : " --no-resume"}`);
+          }
+          if (!confirmed) {
+            write("Recovery cancelled. Build remains paused.\n");
+            return;
+          }
+        }
+        const ack = await requestLauncherOwnerRecovery(recorded, key, {
+          action: "owner_recovery_acknowledge",
+          runId: targetRunId,
+          items: snapshot.blockers.map((item) => ({ processId: item.processId, fingerprint: item.fingerprint })),
+          reason: "Owner confirmed dead supervisor process via aiboard recover CLI.",
+          resume: resumeAfter,
+        });
+        const result = ack.ownerRecoveryResult;
+        if (!result || !result.recovered) {
+          throw new Error(`process_cleanup_unverified: Build ${targetRunId} still has ${result?.remaining.length ?? "unverified"} remaining process blocker(s).`);
+        }
+        write(
+          `${style.green("Recovered:")} Build ${targetRunId} (${result.acknowledgedProcessIds.length} process${result.acknowledgedProcessIds.length === 1 ? "" : "es"} settled)${result.resumed ? " and resumed." : " (kept paused)."}\n`,
+        );
         return;
       }
       // stop: verify every recorded runner before stopping any of them.
@@ -420,14 +560,32 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
     const anchorKind: RunnerKind = selected.includes("runner") ? "runner" : selected[0]!;
     const instances = new Map<RunnerKind, LauncherInstance>();
     const tickets = new Map<RunnerKind, { code: string; digest: string }>();
+    const freshPeerReadyAt = new Map<RunnerKind, number>();
     const reused = new Set<RunnerKind>();
     const diagnostics: string[] = [];
     let diagnosticBytes = 0;
+    let diagnosticLineBuffer = "";
+    let v2Token = "";
     const captureDiagnostics = (chunk: Buffer) => {
-      if (diagnosticBytes >= 262_144) return;
-      const text = chunk.toString("utf8").slice(0, 262_144 - diagnosticBytes);
-      diagnosticBytes += text.length;
-      diagnostics.push(text);
+      const rawText = chunk.toString("utf8");
+      if (diagnosticBytes < 262_144) {
+        const text = rawText.slice(0, 262_144 - diagnosticBytes);
+        diagnosticBytes += text.length;
+        diagnostics.push(text);
+      }
+      // Surface live Runner 5xx diagnostics immediately (redacted) instead of hiding them until exit.
+      diagnosticLineBuffer += rawText;
+      const lines = diagnosticLineBuffer.split(/\r?\n/);
+      diagnosticLineBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (/^\[runner\] /.test(line) || /^  +- /.test(line)) {
+          const safe = redact(line, [
+            v2Token,
+            ...[...tickets.values()].flatMap((ticket) => [ticket.code, ticket.digest]),
+          ]);
+          if (safe) process.stderr.write(`${safe}\n`);
+        }
+      }
     };
 
     // Non-V2 runners first (anchor last), so the anchor learns every peer.
@@ -494,16 +652,17 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
         throw new Error("instance_unverified: Runner startup identity does not match its child handle.");
       }
       instances.set(kind, { ...instance, controlKeyHash: controlKeyHash(key) });
+      freshPeerReadyAt.set(kind, Date.now());
     }
 
     let v2Child: ChildProcess | undefined;
     let v2Closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
-    let v2Token = "";
     /** Set when `aiboard remote` reuses a healthy Runner whose Remote is off: turn it on in that Runner. */
     let inPlaceRemote: RemoteEnableSettings | undefined;
     /** Reported by a freshly started Runner V2 that found no usable Git (Build and ToolBench are off). */
     let gitUnavailable: { code: GitUnavailableCode; reason?: string } | undefined;
     let buildPathProblem: string | undefined;
+    let quarantinedBuilds: readonly OwnerProcessRecoverySummary[] = [];
     if (selected.includes("runner")) {
       let reuseV2 = false;
       const freeLifetime = tryAcquireLock(stateDirectory, "lifetime");
@@ -536,6 +695,9 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
               };
             }
             reuseV2 = true;
+            if (status.quarantinedBuilds && status.quarantinedBuilds.length > 0) {
+              quarantinedBuilds = status.quarantinedBuilds;
+            }
             instances.set("runner", recorded);
             if (args.command !== "mcp") tickets.set("runner", createLocalPairTicket(recorded.instanceId));
             reused.add("runner");
@@ -594,10 +756,15 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
           });
         }
         const ready = childReady(v2Child, handshake, (message) => showRemoteMessage(message, write, args.noOpen ? undefined : remoteUrlOpener(runtime), style),
-          (code, reason) => { gitUnavailable = { code, ...(reason ? { reason } : {}) }; }, (problem) => { buildPathProblem = problem; });
+          (code, reason) => { gitUnavailable = { code, ...(reason ? { reason } : {}) }; }, (problem) => { buildPathProblem = problem; },
+          (quarantined) => { quarantinedBuilds = quarantined; });
         void ready.then(() => { childReadyDetached = true; }, () => undefined);
         const instance = await Promise.race([
-          ready,
+          ready.catch((error: unknown) => {
+            const raw = error instanceof Error ? error.message : String(error);
+            const safe = redact(raw, [v2Token, ...[...tickets.values()].flatMap((ticket) => [ticket.code, ticket.digest])]).slice(0, 4_000);
+            throw new Error(safe);
+          }),
           v2Closed.then(() => {
             // The Runner's own error is the only diagnosis of an early exit; show it with launcher secrets redacted.
             const detail = redact(diagnostics.join(""), [v2Token, ...[...tickets.values()].flatMap((ticket) => [ticket.code, ticket.digest])]).slice(-4_000);
@@ -618,18 +785,48 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
     }
 
     // Anchor peers are registered first, then the anchor with its peer list.
-    const anchorPeers = args.command === "mcp" ? [] : peerListFor(anchorKind, selected, instances, tickets);
-    for (const kind of selected) {
-      if (args.command === "mcp") break;
-      if (!reused.has(kind)) continue;
-      const instance = instances.get(kind)!;
-      const key = kind === "runner"
-        ? await readControlKey(stateDirectory)
-        : await readPeerControlKey(stateDirectory, kind);
-      ownedKeys.push(key);
-      try {
-        await requestLauncherControl(instance, key, "pair", tickets.get(kind)!.digest, kind === anchorKind ? anchorPeers : undefined);
-      } finally { key.fill(0); }
+    // On slow starts (e.g. Windows cold boot of runner-v2), freshly spawned non-anchor
+    // peers (like accounts) already began their 120s ticket lifetime before the anchor
+    // finished booting. Refresh any aged fresh peer ticket and push the synchronized
+    // peer list to the anchor so every peer gets a full pairing window from print time.
+    const peerRefreshThresholdMs = runtime.peerTicketRefreshAfterMs ?? 10_000;
+    let refreshedFreshPeer = false;
+    if (args.command !== "mcp") {
+      for (const kind of selected) {
+        if (kind === anchorKind) continue;
+        const freshReadyAt = freshPeerReadyAt.get(kind);
+        const needsFreshRefresh =
+          freshKinds.has(kind) &&
+          freshReadyAt !== undefined &&
+          Date.now() - freshReadyAt >= peerRefreshThresholdMs;
+        if (!reused.has(kind) && !needsFreshRefresh) continue;
+        const instance = instances.get(kind)!;
+        if (needsFreshRefresh) {
+          tickets.set(kind, createLocalPairTicket(instance.instanceId));
+          refreshedFreshPeer = true;
+        }
+        const key = kind === "runner"
+          ? await readControlKey(stateDirectory)
+          : await readPeerControlKey(stateDirectory, kind);
+        ownedKeys.push(key);
+        try {
+          await requestLauncherControl(instance, key, "pair", tickets.get(kind)!.digest);
+        } finally { key.fill(0); }
+      }
+      const anchorPeers = peerListFor(anchorKind, selected, instances, tickets);
+      if (reused.has(anchorKind) || refreshedFreshPeer) {
+        const anchorInstance = instances.get(anchorKind)!;
+        if (refreshedFreshPeer && !reused.has(anchorKind)) {
+          tickets.set(anchorKind, createLocalPairTicket(anchorInstance.instanceId));
+        }
+        const key = anchorKind === "runner"
+          ? await readControlKey(stateDirectory)
+          : await readPeerControlKey(stateDirectory, anchorKind);
+        ownedKeys.push(key);
+        try {
+          await requestLauncherControl(anchorInstance, key, "pair", tickets.get(anchorKind)!.digest, anchorPeers);
+        } finally { key.fill(0); }
+      }
     }
     if (inPlaceRemote) {
       // Still under the discovery lock: a refusal leaves the Runner running exactly as it was, without Remote.
@@ -667,6 +864,7 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
       }
       if (gitUnavailable) write(`${style.yellow("Warning:")} ${gitUnavailableNotice(gitUnavailable.code, runtime.platform ?? process.platform, gitUnavailable.reason)}\n`);
       if (buildPathProblem) write(`${style.yellow("Warning:")} ${buildPathProblem}\n`);
+      if (quarantinedBuilds.length > 0) write(formatQuarantinedBuildsWarning(quarantinedBuilds, style));
       if (args.command === "remote" && remoteOnlyActive) write("Remote-only: Build and Chat are unavailable when started from a folder that contains AIBoard state.\n");
       const orderedPorts = [instances.get(anchorKind)!.port, ...selected.filter((kind) => kind !== anchorKind).map((kind) => instances.get(kind)!.port)];
       // `aiboard remote` is for ChatGPT/Claude: the local web UI link is offered but not opened, so the browser shows only the relay page.
@@ -1073,7 +1271,8 @@ async function waitForControlDown(instance: LauncherInstance): Promise<void> {
 
 function childReady(child: ChildProcess, handshake: LauncherHandshake, onRemoteMessage?: (message: Record<string, unknown>) => void,
   onGitUnavailable?: (code: GitUnavailableCode, reason?: string) => void,
-  onBuildPathProblem?: (problem: string) => void): Promise<LauncherInstance> {
+  onBuildPathProblem?: (problem: string) => void,
+  onQuarantinedBuilds?: (builds: readonly OwnerProcessRecoverySummary[]) => void): Promise<LauncherInstance> {
   return new Promise((resolve, reject) => {
     let initialized = false;
     const onMessage = (message: unknown) => {
@@ -1081,6 +1280,17 @@ function childReady(child: ChildProcess, handshake: LauncherHandshake, onRemoteM
       if (message.type === "aiboard-remote-pairing-error" && "code" in message && "message" in message && typeof message.code === "string" && typeof message.message === "string") {
         child.off("message", onMessage); child.off("error", reject);
         reject(new Error(`${message.code}: ${message.message}`));
+        return;
+      }
+      if (message.type === "aiboard-launcher-startup-error" && "error" in message && typeof message.error === "string") {
+        child.off("message", onMessage); child.off("error", reject);
+        const causes = "causes" in message && Array.isArray(message.causes)
+          ? message.causes.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          : [];
+        const detail = causes.length > 0
+          ? `${message.error}\n${causes.map((cause) => `  - ${cause}`).join("\n")}`
+          : message.error;
+        reject(new Error(`runner_start_failed: ${detail}`));
         return;
       }
       if (typeof message.type === "string" && message.type.startsWith("aiboard-remote-")) {
@@ -1098,6 +1308,9 @@ function childReady(child: ChildProcess, handshake: LauncherHandshake, onRemoteM
         onGitUnavailable?.(message.git, "gitReason" in message && typeof message.gitReason === "string" ? message.gitReason : undefined);
       }
       if ("buildPathProblem" in message && typeof message.buildPathProblem === "string") onBuildPathProblem?.(message.buildPathProblem);
+      if ("quarantinedBuilds" in message && Array.isArray(message.quarantinedBuilds)) {
+        onQuarantinedBuilds?.(message.quarantinedBuilds as readonly OwnerProcessRecoverySummary[]);
+      }
       resolve(message.instance as LauncherInstance);
     };
     child.on("message", onMessage); child.once("error", reject);
@@ -1227,9 +1440,22 @@ export function reportLauncherError(error: unknown, stream: NodeJS.WriteStream =
 function redact(value: string, secrets: (string | undefined)[]): string {
   return secrets.reduce<string>((result, secret) => secret ? result.replaceAll(secret, "[redacted]") : result, value).trim();
 }
+function formatQuarantinedBuildsWarning(builds: readonly OwnerProcessRecoverySummary[], style: TerminalStyle): string {
+  const lines: string[] = [];
+  for (const item of builds) {
+    lines.push(
+      `${style.yellow("Warning:")} Build ${item.runId} is paused: ${item.processCount} earlier background process${item.processCount === 1 ? " lost its supervisor" : "es lost their supervisors"} (e.g. PC restart or abrupt exit).\n` +
+      `  Open AI Board in your browser to review and confirm recovery, or run:\n` +
+      `    aiboard recover ${item.runId}\n`,
+    );
+  }
+  return lines.join("");
+}
+
 function help(): string {
   return [
-    "AIBoard Runner", "", "Usage: aiboard [runner|accounts|legacy|bench|all ...] [options]", "       aiboard [status|stop|version|doctor] [options]",
+    "AIBoard Runner", "", "Usage: aiboard [runner|accounts|legacy|bench|all ...] [options]", "       aiboard [status|stop|recover|version|doctor] [options]",
+    "       aiboard recover [runId] [--yes] [--no-resume]  Inspect and confirm dead-supervisor process recovery for a paused Build.",
     "       aiboard update [--check | --rollback]  Install the newest signed release, or return to the previous one.",
     "       aiboard uninstall [--yes] [--keep-state | --remove-state]",
     "       aiboard config [--json] | config set defaults.reasoningEffort <effort>",

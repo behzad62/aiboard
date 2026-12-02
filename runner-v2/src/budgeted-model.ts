@@ -235,7 +235,7 @@ function resolveTokens(
 }
 
 /** HTTP statuses a provider returns before any generation happens; such requests are not billed. */
-const UNBILLED_REJECTION_STATUSES = new Set([400, 401, 403, 404, 409, 413, 422, 429]);
+const UNBILLED_REJECTION_STATUSES = new Set([400, 401, 402, 403, 404, 409, 413, 422, 429]);
 
 export function isUnbilledProviderRejection(error: unknown): boolean {
   const status = (error as { status?: unknown } | null)?.status;

@@ -54,7 +54,12 @@ import type { McpManager } from "./mcp-tools.js";
 import type { LocalMcpSessions } from "./local-stdio-mcp.js";
 import type { SqlitePermissionStore } from "./permission-store.js";
 import { ProcessRecoveryError, type ProcessRecoveryControlPlane } from "./process-recovery.js";
+import { OwnerProcessRecoveryRequiredError } from "./native-build-manager.js";
+import { WindowsJobHostError } from "./windows-job-process-host.js";
+import { ManagedProcessError } from "./managed-process-contracts.js";
+import type { OwnerProcessRecoveryAcknowledgeRequest } from "./owner-process-recovery-contracts.js";
 import { activeLiveModelOutput, recentLiveModelOutput, subscribeLiveModelOutput } from "./live-model-output.js";
+import { activeLiveEvidenceCommands, recentLiveEvidenceOutput, subscribeLiveEvidenceOutput, type LiveEvidenceEvent } from "./live-evidence-output.js";
 import type { LocalPairing } from "./local-pairing.js";
 import { LocalAgentsUnavailableError } from "./local-agents-availability.js";
 import { assertCliCrewRules, CLI_RUNTIME_ROLE_REFUSED, CliCrewRuleError } from "./cli-worker-crew.js";
@@ -69,8 +74,10 @@ import { loadStoredProviderConfigs, PushedConfigError, resolvePushedConfig, take
 import { MANUAL_PROXY_PRINCIPAL, type ModelProxy } from "./model-proxy.js";
 import { CliWorkerShutdownError, CliWorkerTestBusyError, CliWorkerTestRefusedError, type CliWorkerDetection } from "./cli-worker-detection.js";
 import { isCliWorkerProviderId } from "./cli-worker-config.js";
+import { WorkspaceStorageError, type WorkspaceStorageStore } from "./workspace-storage-store.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_WORKSPACE_STORAGE_BYTES = 32 * 1024 * 1024;
 
 export interface ControlServerOptions {
   localAgentsUnavailableNestedState?: boolean;
@@ -109,6 +116,8 @@ export interface ControlServerOptions {
   browserInstall?: BrowserInstallService;
   /** CLI workers CW3: `GET /v2/cli-workers` (the free checks) and `POST /v2/cli-workers/<providerId>/test`. */
   cliWorkers?: Pick<CliWorkerDetection, "list" | "test" | "during">;
+  /** Per-user workspace storage (chats, benchmark history, model stats, provider artifacts) under the Runner data root. */
+  workspaceStorage?: WorkspaceStorageStore;
 }
 
 export interface RunBootstrapInput {
@@ -285,6 +294,7 @@ export class ControlServer {
   private readonly modelProxy?: ModelProxy;
   private readonly browserInstall?: BrowserInstallService;
   private readonly cliWorkers?: Pick<CliWorkerDetection, "list" | "test" | "during">;
+  private readonly workspaceStorage?: WorkspaceStorageStore;
   private readonly streams = new Set<ServerResponse>();
   private readonly commandTails = new Map<string, Promise<void>>();
   private server: Server | undefined;
@@ -321,6 +331,7 @@ export class ControlServer {
     this.modelProxy = options.modelProxy;
     this.browserInstall = options.browserInstall;
     this.cliWorkers = options.cliWorkers;
+    this.workspaceStorage = options.workspaceStorage;
     // Revoking a paired session revokes its proxy token (§9 "Proxy token").
     const proxy = this.modelProxy;
     if (proxy) this.localPairing?.onSessionEnded((sessionId) => proxy.endSession(`paired:${sessionId}`));
@@ -393,7 +404,7 @@ export class ControlServer {
       setCommonHeaders(request, response, this.allowedOrigins);
       if (request.method === "OPTIONS") {
         if (url.pathname.startsWith("/v2") && this.isLocalPairOrigin(request) &&
-            validPreflight(request, ["GET", "POST", "PUT"], ["authorization", "content-type"]) &&
+            validPreflight(request, ["GET", "POST", "PUT", "DELETE"], ["authorization", "content-type"]) &&
             request.headers["access-control-request-private-network"] === "true") {
           response.setHeader("Access-Control-Allow-Private-Network", "true");
         }
@@ -579,6 +590,10 @@ export class ControlServer {
       await this.routeHome(request, response, segments);
       return;
     }
+    if (segments[1] === "storage") {
+      await this.routeWorkspaceStorage(request, response, url, segments);
+      return;
+    }
     if (segments[1] === "browser") {
       // VF7b (VD-4): only the owner's button reaches this; nothing in a Build calls it.
       const install = this.browserInstall;
@@ -616,6 +631,7 @@ export class ControlServer {
           browserInstall: Boolean(this.browserInstall),
           // CW3: the `/v2/cli-workers` routes exist. Not `/v2/home`'s `capabilities.cliWorkers` (CW1: the home section).
           cliWorkerChecks: Boolean(this.cliWorkers),
+          workspaceStorage: Boolean(this.workspaceStorage),
         },
         catalogVersion,
         ...(this.localAgentsUnavailableNestedState ? { localAgents: "unavailable_nested_state" } : {}),
@@ -861,6 +877,7 @@ export class ControlServer {
           runId: spec.runId,
           projectId: spec.projectId,
           state: run.state,
+          quarantinedForOwnerRecovery: this.builds?.isQuarantinedForOwnerRecovery?.(spec.runId) ?? false,
           createdAt: run.createdAt,
           updatedAt: run.updatedAt,
         };
@@ -873,6 +890,33 @@ export class ControlServer {
       const runId = segments[2];
       if (segments.length === 3 && request.method === "GET") {
         sendJson(response, 200, this.supervisor.getRun(runId));
+        return;
+      }
+      if (segments.length >= 4 && segments[3] === "build") {
+        await this.builds?.awaitReady?.(runId);
+      }
+      if (segments.length === 5 && segments[3] === "build" && segments[4] === "owner-recovery" && request.method === "GET") {
+        const builds = this.requireBuilds();
+        if (!builds.inspectOwnerRecovery) {
+          sendJson(response, 200, { runId, quarantined: false, blockers: [] });
+          return;
+        }
+        sendJson(response, 200, await builds.inspectOwnerRecovery(runId));
+        return;
+      }
+      if (segments.length === 6 && segments[3] === "build" && segments[4] === "owner-recovery" && segments[5] === "acknowledge" && request.method === "POST") {
+        const body = await readJson<OwnerProcessRecoveryAcknowledgeRequest>(request);
+        assertExactBodyKeys(body, ["items", "reason", "resume"]);
+        if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 64) invalidBody();
+        for (const item of body.items) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) invalidBody();
+          assertExactBodyKeys(item, ["processId", "fingerprint"]);
+          if (!isNonEmptyString(item.processId) || item.processId.length > 160 || typeof item.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(item.fingerprint)) invalidBody();
+        }
+        if (body.reason !== undefined && (!isNonEmptyString(body.reason) || body.reason.length > 500)) invalidBody();
+        if (body.resume !== undefined && typeof body.resume !== "boolean") invalidBody();
+        const result = await this.acknowledgeOwnerRecovery(runId, body);
+        sendJson(response, 200, result);
         return;
       }
       if (segments.length === 5 && segments[3] === "build" && segments[4] === "recovery" && request.method === "GET") {
@@ -1007,6 +1051,9 @@ export class ControlServer {
         segments[4] === "user-message" &&
         request.method === "POST"
       ) {
+        if (this.builds?.isQuarantinedForOwnerRecovery?.(runId)) {
+          throw new OwnerProcessRecoveryRequiredError(runId);
+        }
         const body = await readJson<BuildMessageBody>(request, 17 * 1024 * 1024);
         assertExactBodyKeys(body, ["text", "messageId", "history", "attachments"]);
         if (typeof body.text === "string") this.extensions?.authorizer.recordHumanMessage(runId, body.text);
@@ -1039,7 +1086,16 @@ export class ControlServer {
         const attachments = references.length ? await this.userMedia!.load(runId, body.messageId, references) : [];
         const model = createProviderModel(config);
         // Classification sees real visual inputs; invalid model results fail closed.
-        const intent = await classifyBuildMessage(model, body.text, body.history ?? [], attachments);
+        const intent = await classifyBuildMessage(
+          model,
+          body.text,
+          body.history ?? [],
+          attachments,
+          {
+            status: projection.status,
+            ...(projection.pauseReason?.reason ? { pauseReason: projection.pauseReason.reason } : {}),
+          },
+        );
         if (intent === "change") {
           const description = await describeVisualEvidence(model, body.text, attachments);
           const visualEvidence = description
@@ -1406,6 +1462,15 @@ export class ControlServer {
       if (
         segments.length === 5 &&
         segments[3] === "build" &&
+        segments[4] === "live-evidence" &&
+        request.method === "GET"
+      ) {
+        this.openLiveEvidenceOutputStream(response, request, runId, readAfterSequence(url));
+        return;
+      }
+      if (
+        segments.length === 5 &&
+        segments[3] === "build" &&
         segments[4] === "stream" &&
         request.method === "GET"
       ) {
@@ -1610,6 +1675,117 @@ export class ControlServer {
     throw new HttpError(404, "not_found", "Route not found.");
   }
 
+  /** Per-user workspace storage (chats, benchmark history, model stats, provider artifacts) under the Runner data root. */
+  private async routeWorkspaceStorage(
+    request: IncomingMessage,
+    response: ServerResponse,
+    url: URL,
+    segments: string[]
+  ): Promise<void> {
+    const store = this.workspaceStorage;
+    if (!store) {
+      throw new HttpError(404, "workspace_storage_unavailable", "This Runner does not expose workspace storage; update AI Board.");
+    }
+    if (segments.length === 3 && segments[2] === "info" && request.method === "GET") {
+      sendJson(response, 200, store.info());
+      return;
+    }
+    if (segments.length === 3 && segments[2] === "store") {
+      if (request.method === "GET") {
+        sendJson(response, 200, { blob: await store.loadStore() });
+        return;
+      }
+      if (request.method === "PUT") {
+        const body = await readJson<{ blob?: unknown }>(request, MAX_WORKSPACE_STORAGE_BYTES);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.blob !== "string") invalidBody();
+        assertExactBodyKeys(body, ["blob"]);
+        await store.saveStore(body.blob);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+    }
+    if (segments.length === 3 && segments[2] === "discussions" && request.method === "GET") {
+      sendJson(response, 200, { ids: await store.listDiscussionIds() });
+      return;
+    }
+    if (segments.length === 4 && segments[2] === "discussions" && request.method === "DELETE") {
+      await store.deleteDiscussion(segments[3]!);
+      sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (segments.length === 5 && segments[2] === "discussions" && segments[4] === "files") {
+      const discussionId = segments[3]!;
+      const relativePath = url.searchParams.get("path");
+      if (!relativePath) invalidBody();
+      if (request.method === "GET") {
+        sendJson(response, 200, { blob: await store.loadDiscussionFile(discussionId, relativePath) });
+        return;
+      }
+      if (request.method === "PUT") {
+        const body = await readJson<{ blob?: unknown }>(request, MAX_WORKSPACE_STORAGE_BYTES);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.blob !== "string") invalidBody();
+        assertExactBodyKeys(body, ["blob"]);
+        await store.saveDiscussionFile(discussionId, relativePath, body.blob);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+      if (request.method === "DELETE") {
+        await store.deleteDiscussionFile(discussionId, relativePath);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+    }
+    if (segments.length === 3 && segments[2] === "benchmarks" && request.method === "GET") {
+      sendJson(response, 200, { ids: await store.listBenchmarkRunIds() });
+      return;
+    }
+    if (segments.length === 4 && segments[2] === "benchmarks") {
+      const runId = segments[3]!;
+      if (request.method === "GET") {
+        sendJson(response, 200, { blob: await store.loadBenchmarkRun(runId) });
+        return;
+      }
+      if (request.method === "PUT") {
+        const body = await readJson<{ blob?: unknown }>(request, MAX_WORKSPACE_STORAGE_BYTES);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.blob !== "string") invalidBody();
+        assertExactBodyKeys(body, ["blob"]);
+        await store.saveBenchmarkRun(runId, body.blob);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+      if (request.method === "DELETE") {
+        await store.deleteBenchmarkRun(runId);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+    }
+    if (segments.length === 4 && segments[2] === "provider-artifacts") {
+      const artifactId = segments[3]!;
+      if (request.method === "GET") {
+        const bytes = await store.loadProviderArtifact(artifactId);
+        if (!bytes) {
+          throw new HttpError(404, "artifact_not_found", "Provider artifact not found.");
+        }
+        response.statusCode = 200;
+        response.setHeader("Content-Type", "application/octet-stream");
+        response.end(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+        return;
+      }
+      if (request.method === "PUT") {
+        const bytes = await readRawBytes(request, MAX_WORKSPACE_STORAGE_BYTES);
+        const storageRef = await store.saveProviderArtifact(artifactId, bytes);
+        sendJson(response, 200, { storageRef });
+        return;
+      }
+      if (request.method === "DELETE") {
+        await store.deleteProviderArtifact(artifactId);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+    }
+    throw new HttpError(404, "not_found", "Unknown workspace storage endpoint.");
+  }
+
   /**
    * CWD-4: the web saves a passing API key test as `providers.<id>` with `lastValidationSucceeded: true` (Settings'
    * Test button). Once saved, that provider's cooldowns end in the Runner's running and paused Builds, through the
@@ -1741,7 +1917,38 @@ export class ControlServer {
     );
   }
 
+  /** Serialized owner dead-supervisor recovery shared by HTTP routes and launcher CLI IPC. */
+  async acknowledgeOwnerRecovery(runId: string, body: OwnerProcessRecoveryAcknowledgeRequest) {
+    const builds = this.requireBuilds();
+    if (!builds.acknowledgeOwnerRecovery) {
+      throw new HttpError(503, "owner_recovery_unavailable", "Owner process recovery is unavailable on this Runner.");
+    }
+    return await this.serializeRunCommand(runId, async () => {
+      const ack = await builds.acknowledgeOwnerRecovery!(runId, {
+        items: body.items,
+        ...(body.reason !== undefined ? { reason: body.reason } : {}),
+        resume: body.resume === true,
+      });
+      if (ack.recovered && body.resume === true) {
+        const run = this.supervisor.getRun(runId);
+        if (run.state === "paused") {
+          this.supervisor.resume(runId, `owner-recovery-resume:${run.lastSequence}`);
+        }
+        const build = builds.projection(runId);
+        if (build.status === "paused") {
+          await builds.resume(runId, `owner-recovery-build-resume:${run.lastSequence}`);
+        }
+        builds.activate(runId);
+        return { ...ack, resumed: true };
+      }
+      return ack;
+    });
+  }
+
   private async applyCommandInside(runId: string, body: CommandBody) {
+    if (this.builds?.isQuarantinedForOwnerRecovery?.(runId)) {
+      throw new OwnerProcessRecoveryRequiredError(runId);
+    }
     if (body.command === "continue") {
       const builds = this.requireBuilds();
       const run = this.supervisor.getRun(runId);
@@ -1931,6 +2138,46 @@ export class ControlServer {
     response.once("close", cleanup);
   }
 
+  private openLiveEvidenceOutputStream(
+    response: ServerResponse,
+    request: IncomingMessage,
+    runId: string,
+    afterSequence: number
+  ): void {
+    // Existing bearer authorization and run ownership checks apply before any transient live output.
+    this.requireBuilds().projection(runId);
+    response.statusCode = 200;
+    response.setHeader("Content-Type", "text/event-stream");
+    response.setHeader("Cache-Control", "no-cache");
+    response.setHeader("Connection", "keep-alive");
+    response.setHeader("X-Accel-Buffering", "no");
+    response.flushHeaders();
+    this.streams.add(response);
+    let cursor = afterSequence;
+    const send = (event: LiveEvidenceEvent) => {
+      if (event.sequence <= cursor) return;
+      cursor = event.sequence;
+      response.write(`id: ${event.sequence}\nevent: ${event.phase}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    // Transient, process-local evidence stream only; never alters durable evidence artifacts.
+    const unsubscribe = subscribeLiveEvidenceOutput(runId, send);
+    if (afterSequence > 0) {
+      for (const event of recentLiveEvidenceOutput(runId, cursor)) send(event);
+    }
+    for (const active of activeLiveEvidenceCommands(runId)) {
+      response.write(`event: snapshot\ndata: ${JSON.stringify({ runId, ...active })}\n\n`);
+    }
+    const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), this.heartbeatMs);
+    heartbeat.unref();
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      this.streams.delete(response);
+    };
+    request.once("close", cleanup);
+    response.once("close", cleanup);
+  }
+
   private openBuildEventStream(
     response: ServerResponse,
     request: IncomingMessage,
@@ -2064,7 +2311,7 @@ function setCommonHeaders(
     response.setHeader("Access-Control-Allow-Origin", normalizedOrigin);
     response.setHeader("Vary", "Origin");
   }
-  response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+  response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
 }
 
@@ -2072,6 +2319,32 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
   response.statusCode = status;
   response.setHeader("Content-Type", "application/json; charset=utf-8");
   response.end(JSON.stringify(value));
+}
+
+async function readRawBytes(request: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Uint8Array> {
+  const contentLength = Number(request.headers["content-length"] ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    request.resume();
+    throw new HttpError(413, "body_too_large", "Request body exceeds the permitted size.");
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let tooLarge = false;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.byteLength;
+    if (size > maxBytes) {
+      tooLarge = true;
+      chunks.length = 0;
+      continue;
+    }
+    chunks.push(bytes);
+  }
+  if (tooLarge) {
+    throw new HttpError(413, "body_too_large", "Request body exceeds the permitted size.");
+  }
+  const combined = Buffer.concat(chunks);
+  return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
 }
 
 async function readJson<T>(request: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<T> {
@@ -2088,6 +2361,7 @@ async function readJson<T>(request: IncomingMessage, maxBytes = MAX_BODY_BYTES):
     size += bytes.byteLength;
     if (size > maxBytes) {
       tooLarge = true;
+      chunks.length = 0;
       continue;
     }
     chunks.push(bytes);
@@ -2261,7 +2535,7 @@ function readAfterSequence(url: URL): number {
 /** Operator log text, with an AggregateError's causes so a failed teardown names what failed. */
 function describeInternalError(error: unknown, depth = 0): string {
   const head = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  if (depth > 2) return head;
+  if (depth > 6) return head;
   const causes = error instanceof AggregateError
     ? error.errors
     : error instanceof Error && error.cause !== undefined ? [error.cause] : [];
@@ -2344,7 +2618,25 @@ function toHttpError(error: unknown): HttpError {
   if (error instanceof LocalAgentsUnavailableError) return new HttpError(error.status, error.code, error.message);
   // CW4: a Build start or crew change refused by a CLI crew rule, with its code and reason.
   if (error instanceof CliCrewRuleError) return new HttpError(error.status, error.code, error.message);
-  if (error instanceof ExtensionManagementError || error instanceof ChatSessionError) return new HttpError(error.status, error.code, error.message);
+  if (error instanceof ExtensionManagementError || error instanceof ChatSessionError || error instanceof WorkspaceStorageError) return new HttpError(error.status, error.code, error.message);
+  if (error instanceof OwnerProcessRecoveryRequiredError) {
+    return new HttpError(error.status, error.code, error.message);
+  }
+  if (error instanceof WindowsJobHostError) {
+    if (
+      error.code === "process_still_alive" ||
+      error.code === "process_identity_mismatch" ||
+      error.code === "process_stop_unproven_packaged_descendant" ||
+      error.code === "process_control_unavailable"
+    ) {
+      return new HttpError(409, error.code, error.message);
+    }
+  }
+  if (error instanceof ManagedProcessError) {
+    if (error.code === "process_cleanup_unverified" || error.code === "process_recovery_required") {
+      return new HttpError(409, error.code, error.message);
+    }
+  }
   if (error instanceof ProcessRecoveryError) {
     if (error.code === "invalid_recovery_proposal") return new HttpError(400, error.code, error.message);
     if (error.code === "recovery_not_found") return new HttpError(404, error.code, error.message);
@@ -2373,6 +2665,10 @@ function toHttpError(error: unknown): HttpError {
     /^(Planning source refused:|Source amendment refused:|Plan start refused:|Verifier selection answer|Architect handoff selection answer)/.test(message)
   ) {
     return new HttpError(409, "planning_control_refused", message);
+  }
+  if (/^process_still_alive:|^process_identity_mismatch:|^process_cleanup_unverified:|^process_recovery_required:/i.test(message)) {
+    const code = message.slice(0, message.indexOf(":")).toLowerCase();
+    return new HttpError(409, code, message);
   }
   if (
     /cannot accept|must be the first|Expected event sequence|User guidance version must advance|Architect question .* (?:version is|is not open|is not the active blocking question)|Duplicate user guidance/i.test(message)

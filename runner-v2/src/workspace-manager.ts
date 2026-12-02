@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
-import { relative, resolve } from "node:path";
+import { lstat, mkdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { dirname, relative, resolve } from "node:path";
 
 import { GitCommandError, unavailableGitRunner, type GitCommandOptions } from "./git-command.js";
 import type { GitRunner } from "./git-repository.js";
@@ -51,6 +51,13 @@ interface TaskWorkspaceOwner {
   workspaceId: string;
   active: boolean;
   /**
+   * Set in Runner-private state only after `assertOwnedWorkspace` passes and immediately
+   * before `reclaimTaskWorkspaces` starts deleting the worktree directory. Lets a retry or
+   * run-end `cleanup()` finish an interrupted removal if `.git` was already deleted, without
+   * relaxing fail-closed refusal for an externally replaced directory.
+   */
+  reclaiming?: boolean;
+  /**
    * CW5 (CLI workers plan §3.7): the Runner's own last commit on this worktree's branch, for the baseline it was made
    * on. Kept in the Runner's state, never read from the repository, which a CLI at Full access can rewrite.
    */
@@ -64,6 +71,22 @@ export interface TaskCommit {
   baselineRevision: string;
   commits: string[];
   changedPaths: string[];
+}
+
+export interface ReclaimTaskWorkspacesInput {
+  /** Tasks whose worktrees are all reclaimable (e.g. accepted or cancelled, with no unproven stop or live claim). */
+  readonly reclaimableTaskIds: ReadonlySet<string>;
+  /** Worktree paths that must be retained (e.g. current worktrees of non-accepted tasks or live claim paths). */
+  readonly retainPaths: ReadonlySet<string>;
+  /** Tasks whose worktrees must never be reclaimed (e.g. unproven worker stop, live claim, or running/assigned). */
+  readonly protectedTaskIds?: ReadonlySet<string>;
+  /** Tasks whose non-retained earlier-attempt worktrees may be reclaimed because the task moved on to a newer worktree. */
+  readonly supersededTaskIds?: ReadonlySet<string>;
+}
+
+export interface ReclaimTaskWorkspacesResult {
+  readonly reclaimedPaths: string[];
+  readonly skipped: Array<{ readonly path: string; readonly reason: string }>;
 }
 
 export class NoTaskChangesError extends Error {
@@ -142,7 +165,7 @@ export class WorkspaceManager {
         options.baselineRevision ?? this.baselineRevision
       );
       await this.loadWorkspaceOwners();
-      const ownedBy = this.workspaceOwners.get(descriptor.path);
+      const ownedBy = this.findWorkspaceOwner(descriptor.path)?.owner;
       if (ownedBy && ownedBy.taskId !== taskId) {
         throw new Error(
           `Workspace ${descriptor.path} is already owned by task ${ownedBy.taskId}; ` +
@@ -151,7 +174,10 @@ export class WorkspaceManager {
       }
       await mkdir(this.workspaceRoot, { recursive: true });
       if (await pathExists(descriptor.path)) {
-        await this.assertOwnedWorkspace(descriptor);
+        if (!ownedBy) {
+          await this.advanceUnownedPreAssignmentWorktree(descriptor);
+        }
+        await this.assertOwnedWorkspace(descriptor, !ownedBy);
         await this.setWorkspaceTaskOwner(descriptor, taskId);
         return descriptor;
       }
@@ -163,6 +189,9 @@ export class WorkspaceManager {
       ], true);
       const shortBranch = descriptor.branch.slice("refs/heads/".length);
       if (branchExists.exitCode === 0) {
+        if (!ownedBy) {
+          await this.advanceUnownedPreAssignmentBranch(descriptor);
+        }
         await this.git(this.repositoryRoot, [
           "worktree",
           "add",
@@ -264,7 +293,7 @@ export class WorkspaceManager {
     ]);
     const lines = paths.stdout.split(/\r?\n/).filter((line) => line.length > 0);
     if (lines.length !== names.length + 1) throw new Error(`Path ${workspace.path} could not be inspected as a task worktree.`);
-    if (resolve(lines[0]!) !== workspace.path) throw new Error(`Path ${workspace.path} is not the expected task worktree.`);
+    if (!samePath(lines[0]!, workspace.path)) throw new Error(`Path ${workspace.path} is not the expected task worktree.`);
     for (const [index, name] of names.entries()) {
       if (await pathExists(resolve(workspace.path, lines[index + 1]!))) {
         throw new ForeignHistoryError("unsettled", `The worktree has an unsettled Git operation (${name}).`);
@@ -330,7 +359,7 @@ export class WorkspaceManager {
     if (workspace.runId !== this.runId) throw new Error(`Task workspace ${workspace.workspaceId} belongs to another run.`);
     return await this.serialized(async () => {
       await this.loadWorkspaceOwners();
-      const recorded = this.workspaceOwners.get(workspace.path)?.runnerTip;
+      const recorded = this.findWorkspaceOwner(workspace.path)?.owner.runnerTip;
       return recorded && recorded.baselineRevision === workspace.baselineRevision && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(recorded.revision)
         ? recorded.revision
         : workspace.baselineRevision;
@@ -369,6 +398,220 @@ export class WorkspaceManager {
     };
   }
 
+  /**
+   * Reclaims verified dead task worktree directories mid-run (accepted/cancelled tasks and
+   * superseded earlier attempts) while keeping every task branch ref (`refs/heads/aiboard/...`)
+   * and exclusive ownership entry (`active: false`) intact until run-end `cleanup()`.
+   * Fail-closed per worktree: any unowned, symlinked, detached, or unexpectedly associated
+   * worktree is left untouched and reported in `skipped`.
+   */
+  async reclaimTaskWorkspaces(
+    input: ReclaimTaskWorkspacesInput,
+  ): Promise<ReclaimTaskWorkspacesResult> {
+    return await this.serialized(async () => {
+      await this.loadWorkspaceOwners();
+      const retainKeys = new Set<string>();
+      for (const path of input.retainPaths) {
+        if (!path) continue;
+        retainKeys.add(normalizePathKey(path));
+        const canonical = await realpath(path).catch(() => undefined);
+        if (canonical) retainKeys.add(normalizePathKey(canonical));
+      }
+      const protectedTasks = input.protectedTaskIds ?? new Set<string>();
+      const supersededTasks = input.supersededTaskIds ?? new Set<string>();
+      const retainedOwnerPaths = new Set<string>();
+      const retainedActiveTaskIds = new Set<string>();
+      for (const [ownerPath, owner] of this.workspaceOwners.entries()) {
+        if (owner.runId !== this.runId || owner.active === false) continue;
+        let isRetained = retainKeys.has(normalizePathKey(ownerPath));
+        if (!isRetained && retainKeys.size > 0) {
+          const canonicalOwner = await realpath(ownerPath).catch(() => undefined);
+          if (canonicalOwner && retainKeys.has(normalizePathKey(canonicalOwner))) {
+            isRetained = true;
+          }
+        }
+        if (isRetained) {
+          retainedOwnerPaths.add(ownerPath);
+          retainedActiveTaskIds.add(owner.taskId);
+        }
+      }
+      const candidates: Array<{ readonly ownerPath: string; readonly owner: TaskWorkspaceOwner }> = [];
+      for (const [ownerPath, owner] of this.workspaceOwners.entries()) {
+        if (owner.runId !== this.runId || owner.active === false) continue;
+        if (protectedTasks.has(owner.taskId)) continue;
+        if (retainedOwnerPaths.has(ownerPath)) continue;
+        const reclaimableAll = input.reclaimableTaskIds.has(owner.taskId);
+        // Fail closed for supersededTasks: only reclaim earlier attempts when retainPaths
+        // actually matched at least one active worktree owned by the same task.
+        const reclaimableSuperseded =
+          supersededTasks.has(owner.taskId) && retainedActiveTaskIds.has(owner.taskId);
+        if (!reclaimableAll && !reclaimableSuperseded) {
+          continue;
+        }
+        candidates.push({ ownerPath, owner });
+      }
+      if (candidates.length === 0) {
+        return { reclaimedPaths: [], skipped: [] };
+      }
+
+      const branchPrefix = `refs/heads/aiboard/${this.runSegment}/tasks/`;
+      const [refsResult, listResult] = await Promise.all([
+        this.git(this.repositoryRoot, [
+          "for-each-ref",
+          "--format=%(refname)",
+          branchPrefix,
+        ]),
+        this.git(this.repositoryRoot, [
+          "worktree",
+          "list",
+          "--porcelain",
+          "-z",
+        ]),
+      ]);
+      const branchByPathKey = new Map<string, { readonly branch: string; readonly segment: string; readonly ownedPath: string }>();
+      for (const branch of refsResult.stdout.split(/\r?\n/).filter(Boolean)) {
+        const segment = branch.slice(branchPrefix.length);
+        if (
+          !branch.startsWith(branchPrefix) ||
+          !segment ||
+          segment.includes("/") ||
+          !/^[a-z0-9-]+-[0-9a-f]{10}$/.test(segment)
+        ) {
+          continue;
+        }
+        const ownedPath = this.ownedWorkspacePath(segment);
+        branchByPathKey.set(normalizePathKey(ownedPath), { branch, segment, ownedPath });
+      }
+      const associations = parseWorktreeAssociations(listResult.stdout);
+      const reclaimedPaths: string[] = [];
+      const skipped: Array<{ readonly path: string; readonly reason: string }> = [];
+      const removedRecords: Array<{ readonly ownerPath: string; readonly owner: TaskWorkspaceOwner; readonly branch: string; readonly ownedPath: string }> = [];
+      let ownersDirty = false;
+
+      for (const { ownerPath, owner } of candidates) {
+        const entry = branchByPathKey.get(normalizePathKey(ownerPath));
+        if (!entry || !samePath(ownerPath, entry.ownedPath)) {
+          skipped.push({ path: ownerPath, reason: "Worktree has no matching owned task branch." });
+          continue;
+        }
+        const workspace: TaskWorkspace = {
+          runId: this.runId,
+          taskId: owner.taskId,
+          workspaceId: owner.workspaceId,
+          path: entry.ownedPath,
+          branch: entry.branch,
+          baselineRevision: this.baselineRevision,
+        };
+        try {
+          const branchRevision = (
+            await this.git(this.repositoryRoot, ["rev-parse", "--verify", entry.branch])
+          ).stdout.trim();
+          const ancestry = await this.git(
+            this.repositoryRoot,
+            ["merge-base", "--is-ancestor", this.baselineRevision, branchRevision],
+            true,
+          );
+          if (ancestry.exitCode !== 0) {
+            skipped.push({ path: workspace.path, reason: `Task branch ${entry.branch} escaped its run baseline.` });
+            continue;
+          }
+          const descriptorExists = await pathExists(workspace.path);
+          const associationState = classifyOwnedWorktreeAssociations(
+            associations,
+            entry.branch,
+            workspace.path,
+          );
+          if (!descriptorExists) {
+            if (associationState === "none") {
+              const { reclaiming: _cleared, ...rest } = owner;
+              this.workspaceOwners.set(ownerPath, { ...rest, active: false });
+              ownersDirty = true;
+              reclaimedPaths.push(ownerPath);
+            } else {
+              skipped.push({ path: ownerPath, reason: `Missing task worktree still has association state ${associationState}.` });
+            }
+            continue;
+          }
+          const stats = await lstat(workspace.path);
+          if (stats.isSymbolicLink() || !stats.isDirectory()) {
+            skipped.push({ path: workspace.path, reason: "Task worktree path is not a real directory." });
+            continue;
+          }
+          if (associationState !== "exact") {
+            skipped.push({ path: workspace.path, reason: `Task branch ${entry.branch} has unexpected worktree association (${associationState}).` });
+            continue;
+          }
+          const interruptedReclaim =
+            owner.reclaiming === true &&
+            !(await pathExists(resolve(workspace.path, ".git")));
+          if (interruptedReclaim) {
+            await this.assertWorkspaceTaskOwner(workspace, workspace.taskId);
+            await this.assertCanonicalOwnedWorktreePath(workspace.path, entry.segment);
+            await rm(workspace.path, {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 100,
+            });
+          } else {
+            await this.assertOwnedWorkspace(workspace);
+            if (!owner.reclaiming) {
+              this.workspaceOwners.set(ownerPath, { ...owner, reclaiming: true });
+              await this.saveWorkspaceOwners();
+            }
+            await this.removeOwnedWorktreeDirectory(workspace, entry.segment);
+          }
+          if (await pathExists(workspace.path)) {
+            skipped.push({ path: workspace.path, reason: "Task worktree directory remained on disk after removal." });
+            continue;
+          }
+          removedRecords.push({ ownerPath, owner, branch: entry.branch, ownedPath: workspace.path });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          skipped.push({ path: workspace.path, reason: message });
+        }
+      }
+
+      if (removedRecords.length > 0) {
+        await this.git(this.repositoryRoot, ["worktree", "prune", "--expire", "now"]);
+        const remainingAssociations = parseWorktreeAssociations(
+          (
+            await this.git(this.repositoryRoot, [
+              "worktree",
+              "list",
+              "--porcelain",
+              "-z",
+            ])
+          ).stdout,
+        );
+        for (const record of removedRecords) {
+          if (
+            classifyOwnedWorktreeAssociations(
+              remainingAssociations,
+              record.branch,
+              record.ownedPath,
+            ) === "none"
+          ) {
+            const { reclaiming: _cleared, ...rest } = record.owner;
+            this.workspaceOwners.set(record.ownerPath, { ...rest, active: false });
+            ownersDirty = true;
+            reclaimedPaths.push(record.ownerPath);
+          } else {
+            skipped.push({
+              path: record.ownerPath,
+              reason: `Task branch ${record.branch} still has an unexpected worktree association after removal.`,
+            });
+          }
+        }
+      }
+
+      if (ownersDirty) {
+        await this.saveWorkspaceOwners();
+      }
+      return { reclaimedPaths, skipped };
+    });
+  }
+
   async cleanup(): Promise<void> {
     await this.serialized(async () => {
       const branchPrefix = `refs/heads/aiboard/${this.runSegment}/tasks/`;
@@ -388,7 +631,7 @@ export class WorkspaceManager {
           throw new Error(`Task branch ${branch} has unexpected ownership metadata.`);
         }
         await this.loadWorkspaceOwners();
-        const owner = this.workspaceOwners.get(this.ownedWorkspacePath(workspaceSegment));
+        const owner = this.findWorkspaceOwner(this.ownedWorkspacePath(workspaceSegment))?.owner;
         const workspace: TaskWorkspace = {
           runId: this.runId,
           taskId: owner?.taskId ?? workspaceSegment,
@@ -460,6 +703,31 @@ export class WorkspaceManager {
           ) {
             throw new Error(`Task branch ${branch} still has an unexpected worktree path.`);
           }
+        } else if (
+          descriptorExists &&
+          owner?.reclaiming === true &&
+          associationState === "exact" &&
+          !(await pathExists(resolve(workspace.path, ".git")))
+        ) {
+          // Recover from an interrupted Runner-initiated `reclaimTaskWorkspaces` removal
+          // that already deleted `.git` inside a canonically verified owned worktree while
+          // its exact association remains. Externally replaced directories lack `reclaiming: true`
+          // and continue to fail closed in `assertOwnedWorkspace`.
+          await this.assertWorkspaceTaskOwner(workspace, workspace.taskId);
+          await this.assertCanonicalOwnedWorktreePath(workspace.path, workspaceSegment);
+          await rm(workspace.path, {
+            recursive: true,
+            force: true,
+            maxRetries: 3,
+            retryDelay: 100,
+          });
+          await this.git(this.repositoryRoot, [
+            "worktree",
+            "prune",
+            "--expire",
+            "now",
+          ]);
+          recoveredInvalidWorkspace = true;
         } else if (descriptorExists) {
           await this.assertOwnedWorkspace(workspace);
           if (associationState !== "exact") {
@@ -469,12 +737,7 @@ export class WorkspaceManager {
           throw new Error(`Task branch ${branch} has an unexpected worktree path.`);
         }
         if (descriptorExists && !recoveredInvalidWorkspace) {
-          await this.git(this.repositoryRoot, [
-            "worktree",
-            "remove",
-            "--force",
-            workspace.path,
-          ]);
+          await this.removeOwnedWorktreeDirectory(workspace, workspaceSegment);
         }
         const remainingAssociations = parseWorktreeAssociations(
           (
@@ -525,23 +788,12 @@ export class WorkspaceManager {
           if (await pathExists(resolve(workspace.path, metadata))) throw new Error("Guarded submission requires a settled Git operation.");
         }
       }
-      const status = await this.git(workspace.path, [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-      ]);
-      if (status.stdout.length === 0) {
-        const head = await this.head(workspace.path);
-        await inspectCandidate?.(head);
-        if (inspectCandidate) await this.assertGuardedParent(workspace, head);
-        if (head === workspace.baselineRevision) {
-          throw new NoTaskChangesError(workspace.taskId);
-        }
-        return await this.taskCommit(workspace, head);
-      }
-      const subject = summary.trim();
-      if (!subject) throw new Error("Task commit summary is required.");
+      // Rebuild the worktree index from HEAD under the Runner's isolated Git policy before
+      // checking for changes. Checking `git status` first can miss CRLF files whose `.git/index`
+      // or HEAD blob was created under ambient `core.autocrlf=true` on Windows, causing
+      // `submit_task` to return HEAD while `captureWorkingTreeIdentity` hashes the raw disk bytes
+      // into a different tree (falsely marking fresh evidence stale).
+      await this.git(workspace.path, ["read-tree", "HEAD"]);
       await this.git(workspace.path, ["add", "-A"]);
       const staged = await this.git(
         workspace.path,
@@ -560,6 +812,8 @@ export class WorkspaceManager {
       if (staged.exitCode !== 1) {
         throw new Error(`Could not inspect staged task changes: ${staged.stderr}`);
       }
+      const subject = summary.trim();
+      if (!subject) throw new Error("Task commit summary is required.");
       if (inspectCandidate) {
         // The guard and commit consume the same immutable tree, even if the
         // index changes while the asynchronous inspection is in progress.
@@ -640,8 +894,21 @@ export class WorkspaceManager {
   }
 
   private async loadWorkspaceOwners(): Promise<void> {
-    const serialized = await readFile(this.ownershipPath, "utf8").catch(() => "{}");
-    const value = JSON.parse(serialized) as Record<string, TaskWorkspaceOwner>;
+    let serialized: string;
+    try {
+      serialized = await readFile(this.ownershipPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.workspaceOwners.clear();
+        return;
+      }
+      throw error;
+    }
+    const parsed: unknown = JSON.parse(serialized);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Workspace ownership ledger ${this.ownershipPath} is corrupt.`);
+    }
+    const value = parsed as Record<string, TaskWorkspaceOwner>;
     this.workspaceOwners.clear();
     for (const [path, owner] of Object.entries(value)) {
       this.workspaceOwners.set(path, owner);
@@ -656,18 +923,34 @@ export class WorkspaceManager {
     await rename(temporary, this.ownershipPath);
   }
 
+  private findWorkspaceOwner(
+    workspacePath: string,
+  ): { readonly key: string; readonly owner: TaskWorkspaceOwner } | undefined {
+    const exact = this.workspaceOwners.get(workspacePath);
+    if (exact) return { key: workspacePath, owner: exact };
+    if (process.platform === "win32") {
+      for (const [key, owner] of this.workspaceOwners.entries()) {
+        if (samePath(key, workspacePath)) {
+          return { key, owner };
+        }
+      }
+    }
+    return undefined;
+  }
+
   private async setWorkspaceTaskOwner(
     workspace: TaskWorkspace,
     taskId: string,
   ): Promise<void> {
     await this.loadWorkspaceOwners();
-    const existing = this.workspaceOwners.get(workspace.path);
+    const matched = this.findWorkspaceOwner(workspace.path);
+    const existing = matched?.owner;
     if (existing && existing.taskId !== taskId) {
       throw new Error(
         `Workspace ${workspace.path} is owned by task ${existing.taskId}; no two writers share one worktree.`,
       );
     }
-    this.workspaceOwners.set(workspace.path, {
+    this.workspaceOwners.set(matched?.key ?? workspace.path, {
       runId: this.runId,
       taskId,
       workspaceId: workspace.workspaceId,
@@ -680,19 +963,19 @@ export class WorkspaceManager {
   /** CW5: records a commit the Runner itself made as the worktree's branch tip, for the CLI's next recorded tip. */
   private async recordRunnerTip(workspace: TaskWorkspace, revision: string): Promise<void> {
     await this.loadWorkspaceOwners();
-    const owner = this.workspaceOwners.get(workspace.path);
-    if (!owner) return;
-    this.workspaceOwners.set(workspace.path, { ...owner, runnerTip: { baselineRevision: workspace.baselineRevision, revision } });
+    const matched = this.findWorkspaceOwner(workspace.path);
+    if (!matched) return;
+    this.workspaceOwners.set(matched.key, { ...matched.owner, runnerTip: { baselineRevision: workspace.baselineRevision, revision } });
     await this.saveWorkspaceOwners();
   }
 
   /** CW5: forgets the Runner's tip when the worktree starts on a new branch at its baseline. */
   private async clearRunnerTip(workspace: TaskWorkspace): Promise<void> {
     await this.loadWorkspaceOwners();
-    const owner = this.workspaceOwners.get(workspace.path);
-    if (!owner?.runnerTip) return;
-    const { runnerTip: _dropped, ...rest } = owner;
-    this.workspaceOwners.set(workspace.path, rest);
+    const matched = this.findWorkspaceOwner(workspace.path);
+    if (!matched?.owner.runnerTip) return;
+    const { runnerTip: _dropped, ...rest } = matched.owner;
+    this.workspaceOwners.set(matched.key, rest);
     await this.saveWorkspaceOwners();
   }
 
@@ -701,13 +984,98 @@ export class WorkspaceManager {
     taskId: string,
   ): Promise<void> {
     await this.loadWorkspaceOwners();
-    const owner = this.workspaceOwners.get(workspace.path);
+    const owner = this.findWorkspaceOwner(workspace.path)?.owner;
     if (!owner) return;
     if (owner.taskId !== taskId || owner.runId !== this.runId) {
       throw new Error(
         `Workspace ${workspace.path} is owned by task ${owner.taskId}; no two writers share one worktree.`,
       );
     }
+  }
+
+  /**
+   * Recovers an unowned pre-assignment task worktree left behind by a timed-out or
+   * interrupted `git worktree add` when the run's integration tip advanced before
+   * resume (for example, a pause handoff snapshot committed on top of the old
+   * baseline). Fast-forwards strictly when the worktree is canonical, exact, clean,
+   * settled, within the run's baseline lineage, and a strict ancestor of the new
+   * baseline; otherwise leaves it untouched so `assertOwnedWorkspace` fails closed.
+   */
+  private async advanceUnownedPreAssignmentWorktree(descriptor: TaskWorkspace): Promise<void> {
+    if (!descriptor.baselineRevision || descriptor.baselineRevision.startsWith("-")) return;
+    const workspaceSegment = safeName(descriptor.workspaceId);
+    try {
+      await this.assertCanonicalOwnedWorktreePath(descriptor.path, workspaceSegment);
+    } catch {
+      return;
+    }
+    const unsettledNames = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] as const;
+    const [paths, branch, headResult, targetResult, listResult] = await Promise.all([
+      this.git(descriptor.path, ["rev-parse", "--show-toplevel", ...unsettledNames.flatMap((name) => ["--git-path", name])], true),
+      this.git(descriptor.path, ["symbolic-ref", "--quiet", "HEAD"], true),
+      this.git(descriptor.path, ["rev-parse", "--verify", "HEAD^{commit}"], true),
+      this.git(this.repositoryRoot, ["rev-parse", "--verify", `${descriptor.baselineRevision}^{commit}`], true),
+      this.git(this.repositoryRoot, ["worktree", "list", "--porcelain", "-z"], true),
+    ]);
+    if (paths.exitCode !== 0 || branch.exitCode !== 0 || headResult.exitCode !== 0 || targetResult.exitCode !== 0 || listResult.exitCode !== 0) {
+      return;
+    }
+    const lines = paths.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    if (lines.length !== unsettledNames.length + 1 || !samePath(lines[0]!, descriptor.path)) return;
+    if (branch.stdout.trim() !== descriptor.branch) return;
+    for (let index = 0; index < unsettledNames.length; index += 1) {
+      if (await pathExists(resolve(descriptor.path, lines[index + 1]!))) return;
+    }
+    const associations = parseWorktreeAssociations(listResult.stdout);
+    if (classifyOwnedWorktreeAssociations(associations, descriptor.branch, descriptor.path) !== "exact") return;
+    const head = headResult.stdout.trim();
+    const target = targetResult.stdout.trim();
+    if (!isCommitSha(head) || !isCommitSha(target) || head === target) return;
+    const [alreadyAtOrAhead, withinRunBaseline, strictBehindTarget, status] = await Promise.all([
+      this.git(descriptor.path, ["merge-base", "--is-ancestor", target, head], true),
+      this.git(descriptor.path, ["merge-base", "--is-ancestor", this.baselineRevision, head], true),
+      this.git(descriptor.path, ["merge-base", "--is-ancestor", head, target], true),
+      this.execute({
+        cwd: descriptor.path,
+        args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        allowFailure: true,
+        env: { GIT_OPTIONAL_LOCKS: "0" },
+      }),
+    ]);
+    if (alreadyAtOrAhead.exitCode === 0) return;
+    if (withinRunBaseline.exitCode !== 0 || strictBehindTarget.exitCode !== 0) return;
+    if (status.exitCode !== 0 || status.stdout.length !== 0) return;
+    await this.git(descriptor.path, ["merge", "--ff-only", "--no-edit", target]);
+    await this.clearRunnerTip(descriptor);
+  }
+
+  /**
+   * Counterpart to `advanceUnownedPreAssignmentWorktree` when an interrupted
+   * `git worktree add` created the task branch ref before the worktree directory
+   * existed and the integration tip advanced prior to resume.
+   */
+  private async advanceUnownedPreAssignmentBranch(descriptor: TaskWorkspace): Promise<void> {
+    if (!descriptor.baselineRevision || descriptor.baselineRevision.startsWith("-")) return;
+    const [branchHeadResult, targetResult, listResult] = await Promise.all([
+      this.git(this.repositoryRoot, ["rev-parse", "--verify", `${descriptor.branch}^{commit}`], true),
+      this.git(this.repositoryRoot, ["rev-parse", "--verify", `${descriptor.baselineRevision}^{commit}`], true),
+      this.git(this.repositoryRoot, ["worktree", "list", "--porcelain", "-z"], true),
+    ]);
+    if (branchHeadResult.exitCode !== 0 || targetResult.exitCode !== 0 || listResult.exitCode !== 0) return;
+    const associations = parseWorktreeAssociations(listResult.stdout);
+    if (classifyOwnedWorktreeAssociations(associations, descriptor.branch, descriptor.path) !== "none") return;
+    const branchHead = branchHeadResult.stdout.trim();
+    const target = targetResult.stdout.trim();
+    if (!isCommitSha(branchHead) || !isCommitSha(target) || branchHead === target) return;
+    const [alreadyAtOrAhead, withinRunBaseline, strictBehindTarget] = await Promise.all([
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", target, branchHead], true),
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", this.baselineRevision, branchHead], true),
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", branchHead, target], true),
+    ]);
+    if (alreadyAtOrAhead.exitCode === 0) return;
+    if (withinRunBaseline.exitCode !== 0 || strictBehindTarget.exitCode !== 0) return;
+    await this.git(this.repositoryRoot, ["update-ref", descriptor.branch, target, branchHead]);
+    await this.clearRunnerTip(descriptor);
   }
 
   private async assertOwnedWorkspace(
@@ -726,7 +1094,7 @@ export class WorkspaceManager {
     if (!allowUnownedCreation) {
       await this.assertWorkspaceTaskOwner(workspace, workspace.taskId);
     }
-    if (resolve(root.stdout.trim()) !== workspace.path) {
+    if (!samePath(root.stdout.trim(), workspace.path)) {
       throw new Error(`Path ${workspace.path} is not the expected task worktree.`);
     }
     // Refused as before, typed so the CLI worker's driver can give the coded cli_history_rewritten:<kind> (§3.7) when
@@ -775,6 +1143,104 @@ export class WorkspaceManager {
     };
   }
 
+  private async assertCanonicalOwnedWorktreePath(
+    workspacePath: string,
+    workspaceSegment: string,
+  ): Promise<string> {
+    const expectedPath = this.ownedWorkspacePath(workspaceSegment);
+    if (!samePath(workspacePath, expectedPath)) {
+      throw new Error(`Workspace path ${workspacePath} is outside the run workspace root.`);
+    }
+    const [rootStats, stats] = await Promise.all([
+      lstat(this.workspaceRoot),
+      lstat(workspacePath),
+    ]);
+    if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+      throw new Error(`Workspace root ${this.workspaceRoot} is not a real directory.`);
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new Error(`Workspace path ${workspacePath} is not a real directory.`);
+    }
+    const [canonicalRoot, canonicalParent, canonicalTarget] = await Promise.all([
+      realpath(this.workspaceRoot),
+      realpath(dirname(workspacePath)),
+      realpath(workspacePath),
+    ]);
+    if (
+      !samePath(canonicalParent, canonicalRoot) ||
+      !samePath(canonicalTarget, resolve(canonicalRoot, workspaceSegment))
+    ) {
+      throw new Error(`Workspace path ${workspacePath} escaped its canonical workspace root.`);
+    }
+    return canonicalTarget;
+  }
+
+  /**
+   * Removes an already-verified owned task worktree directory while leaving its branch ref intact.
+   * Pre-removes top-level `node_modules` inside the verified worktree so large Windows dependency
+   * trees do not hit Git's subprocess timeout or Windows junction `Directory not empty` errors.
+   */
+  private async removeOwnedWorktreeDirectory(
+    workspace: TaskWorkspace,
+    workspaceSegment: string,
+  ): Promise<void> {
+    const canonicalWorkspace = await this.assertCanonicalOwnedWorktreePath(
+      workspace.path,
+      workspaceSegment,
+    );
+    const nodeModulesPath = resolve(workspace.path, "node_modules");
+    const nmStats = await lstat(nodeModulesPath).catch(() => undefined);
+    if (nmStats) {
+      if (nmStats.isSymbolicLink()) {
+        await unlink(nodeModulesPath);
+      } else if (nmStats.isDirectory()) {
+        const [canonicalNmParent, canonicalNmTarget] = await Promise.all([
+          realpath(dirname(nodeModulesPath)),
+          realpath(nodeModulesPath),
+        ]);
+        if (
+          samePath(canonicalNmParent, canonicalWorkspace) &&
+          samePath(canonicalNmTarget, resolve(canonicalWorkspace, "node_modules"))
+        ) {
+          await rm(nodeModulesPath, {
+            recursive: true,
+            force: true,
+            maxRetries: 3,
+            retryDelay: 100,
+          });
+        }
+      }
+    }
+    try {
+      await this.git(this.repositoryRoot, [
+        "worktree",
+        "remove",
+        "--force",
+        workspace.path,
+      ]);
+    } catch (error) {
+      const partialRemoval = !(await pathExists(resolve(workspace.path, ".git")));
+      if (
+        !partialRemoval &&
+        (!(error instanceof Error) || !/failed to delete/i.test(error.message))
+      ) {
+        throw error;
+      }
+      // Recover when Git failed mid-removal (e.g. Windows junction-backed nested node_modules
+      // or transient file locks after `.git` was already removed) on the canonically verified worktree.
+      if (await pathExists(workspace.path)) {
+        await this.assertCanonicalOwnedWorktreePath(workspace.path, workspaceSegment);
+        await rm(workspace.path, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 100,
+        });
+      }
+      await this.git(this.repositoryRoot, ["worktree", "prune", "--expire", "now"]);
+    }
+  }
+
   private async head(cwd: string): Promise<string> {
     return (await this.git(cwd, ["rev-parse", "HEAD"])).stdout.trim();
   }
@@ -810,6 +1276,19 @@ async function pathExists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function normalizePathKey(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isCommitSha(value: string): boolean {
+  return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+}
+
+function samePath(left: string, right: string): boolean {
+  return normalizePathKey(left) === normalizePathKey(right);
 }
 
 function safeName(value: string): string {

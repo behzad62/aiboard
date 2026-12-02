@@ -328,10 +328,19 @@ export function nativeBuildPauseDescription(
       detail: "Resume starts a fresh budget window from the saved checkpoint.",
     };
   }
+  if (reason.startsWith("cancelled:")) {
+    const detail = reason.slice("cancelled:".length).trim().replace(/\.+$/, "");
+    return {
+      waitingForOwner: false,
+      title: "Paused",
+      detail: `${detail ? `${detail}. ` : ""}Resume continues from the saved checkpoint (task graph, files, and refs).`,
+    };
+  }
+  const formattedReason = reason ? reason.replaceAll("_", " ").trim().replace(/\.+$/, "") : "";
   return {
     waitingForOwner: false,
     title: "Paused",
-    detail: `${reason ? `Reason: ${reason.replaceAll("_", " ")}. ` : ""}Resume continues from the saved checkpoint (task graph, files, and refs).`,
+    detail: `${formattedReason ? `Reason: ${formattedReason}. ` : ""}Resume continues from the saved checkpoint (task graph, files, and refs).`,
   };
 }
 
@@ -391,6 +400,7 @@ export function shouldShowBuildPauseAction(input: {
   nativeRunId?: string | null;
   nativeRunnerConfigured: boolean;
   nativeStatus?: NativeBuildProjection["status"] | null;
+  nativeRunState?: string | null;
 }): boolean {
   if (!input.nativeRunId) {
     return input.streamConnected &&
@@ -399,6 +409,14 @@ export function shouldShowBuildPauseAction(input: {
       input.status !== "stopped";
   }
   if (!input.nativeRunnerConfigured) return false;
+  if (
+    input.nativeRunState === "paused" ||
+    input.nativeRunState === "completed" ||
+    input.nativeRunState === "failed" ||
+    input.nativeRunState === "cancelled"
+  ) {
+    return false;
+  }
   // Once loaded, the Runner's projection takes precedence over stale browser state.
   if (input.nativeStatus) return input.nativeStatus === "running";
   return input.status === "running";

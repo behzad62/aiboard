@@ -126,6 +126,13 @@ function spawnSubagentTool(
       effect: readOnly ? "none" : "workspace",
     },
     validate: validateSpawn,
+    // A subagent runs up to `input.maxTurns` (1..20) nested model + tool turns; do not clamp
+    // the entire loop to ToolBroker's 120 s single-tool default (parent `context.signal` still aborts immediately).
+    timeoutMs: (input) =>
+      Math.min(
+        Math.max(input.maxTurns, 1) * 90_000,
+        readOnly ? 10 * 60_000 : 20 * 60_000,
+      ),
     assessAccess: () => readOnly
       ? { capability: "coordination.subagent.read" }
       : {

@@ -6,6 +6,8 @@ import {
   realpath,
   rename,
   rm,
+  symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
@@ -106,7 +108,7 @@ export class VerificationWorkspaceManager {
     this.runId = options.runId;
     const suffix = options.workspaceSuffix;
     this.workspaceId = suffix
-      ? `${safeName(options.runId)}-${safeName(suffix)}`
+      ? suffixedVerificationWorkspaceId(options.runId, suffix)
       : safeName(options.runId);
     this.workspacePath = resolve(this.workspaceRoot, this.workspaceId);
     this.metadataFilePath = resolve(
@@ -286,6 +288,7 @@ export class VerificationWorkspaceManager {
         requireCleanWorkspace: false,
         requireCanonicalState: false,
       });
+      await this.unlinkCachedNodeModules();
       try {
         await this.git(this.repositoryRoot, [
           "worktree",
@@ -312,6 +315,162 @@ export class VerificationWorkspaceManager {
         "now",
       ]);
     });
+  }
+
+  /**
+   * Link a cached lockfile-keyed `node_modules` tree from `<state>/dep-cache/<key>/node_modules`
+   * into this disposable verification workspace when `package.json` + lockfile match exactly
+   * and have no relative/workspace links (`workspaces`, `file:`, `link:`).
+   */
+  async tryLinkCachedDependencies(provisioning: {
+    readonly manager: string;
+    readonly lockfile: string;
+  }): Promise<{ linked: boolean; key?: string }> {
+    const key = await this.dependencyCacheKey(provisioning);
+    if (!key) return { linked: false };
+    const cacheNodeModules = resolve(this.stateDirectory, "dep-cache", key, "node_modules");
+    const cacheStats = await lstat(cacheNodeModules).catch(() => undefined);
+    if (!cacheStats || cacheStats.isSymbolicLink() || !cacheStats.isDirectory()) {
+      return { linked: false, key };
+    }
+    const workspaceNodeModules = resolve(this.workspacePath, "node_modules");
+    const existing = await lstat(workspaceNodeModules).catch(() => undefined);
+    if (existing) {
+      if (existing.isSymbolicLink()) {
+        const [workspaceReal, cacheReal] = await Promise.all([
+          realpath(workspaceNodeModules).catch(() => undefined),
+          realpath(cacheNodeModules).catch(() => undefined),
+        ]);
+        if (workspaceReal && cacheReal && samePath(workspaceReal, cacheReal)) {
+          return { linked: true, key };
+        }
+      }
+      return { linked: false, key };
+    }
+    try {
+      await symlink(
+        cacheNodeModules,
+        workspaceNodeModules,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      return { linked: true, key };
+    } catch {
+      return { linked: false, key };
+    }
+  }
+
+  /**
+   * Probe standard JS lockfiles in this disposable workspace and link any already-warm
+   * `<state>/dep-cache/<key>/node_modules` entry (used by Architect command copies).
+   */
+  async tryLinkAnyCachedDependencies(): Promise<boolean> {
+    const candidates: readonly { manager: string; lockfile: string }[] = [
+      { manager: "npm", lockfile: "npm-shrinkwrap.json" },
+      { manager: "npm", lockfile: "package-lock.json" },
+      { manager: "pnpm", lockfile: "pnpm-lock.yaml" },
+      { manager: "yarn", lockfile: "yarn.lock" },
+    ];
+    for (const candidate of candidates) {
+      const result = await this.tryLinkCachedDependencies(candidate);
+      if (result.linked) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Move a freshly provisioned `<workspace>/node_modules` tree into `<state>/dep-cache/<key>/node_modules`
+   * (atomic same-volume rename) and replace it with a directory junction/symlink so subsequent
+   * verification and boundary checkouts for the same lockfile skip `npm ci`.
+   */
+  async captureDependenciesToCache(key: string): Promise<void> {
+    if (!/^[a-f0-9]{64}$/.test(key)) return;
+    const workspaceNodeModules = resolve(this.workspacePath, "node_modules");
+    const workspaceStats = await lstat(workspaceNodeModules).catch(() => undefined);
+    if (!workspaceStats || workspaceStats.isSymbolicLink() || !workspaceStats.isDirectory()) return;
+    const cacheEntryDir = resolve(this.stateDirectory, "dep-cache", key);
+    const cacheNodeModules = resolve(cacheEntryDir, "node_modules");
+    if (await pathExists(cacheNodeModules)) return;
+    await mkdir(cacheEntryDir, { recursive: true });
+    let moved = false;
+    try {
+      await rename(workspaceNodeModules, cacheNodeModules);
+      moved = true;
+      await symlink(
+        cacheNodeModules,
+        workspaceNodeModules,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch {
+      if (moved && !(await pathExists(workspaceNodeModules))) {
+        await rename(cacheNodeModules, workspaceNodeModules).catch(() => undefined);
+      }
+    }
+  }
+
+  private async unlinkCachedNodeModules(): Promise<void> {
+    const workspaceNodeModules = resolve(this.workspacePath, "node_modules");
+    const stats = await lstat(workspaceNodeModules).catch(() => undefined);
+    if (!stats?.isSymbolicLink()) return;
+    try {
+      await unlink(workspaceNodeModules);
+    } catch {
+      await rm(workspaceNodeModules, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  private async dependencyCacheKey(provisioning: {
+    readonly manager: string;
+    readonly lockfile: string;
+  }): Promise<string | undefined> {
+    const lockfileName = provisioning.lockfile.trim();
+    if (!lockfileName || lockfileName.includes("/") || lockfileName.includes("\\") || lockfileName.includes("..")) {
+      return undefined;
+    }
+    const pkgPath = resolve(this.workspacePath, "package.json");
+    const lockPath = resolve(this.workspacePath, lockfileName);
+    const [pkgStat, lockStat] = await Promise.all([
+      lstat(pkgPath).catch(() => undefined),
+      lstat(lockPath).catch(() => undefined),
+    ]);
+    if (
+      !pkgStat || !pkgStat.isFile() || pkgStat.isSymbolicLink() ||
+      !lockStat || !lockStat.isFile() || lockStat.isSymbolicLink()
+    ) {
+      return undefined;
+    }
+    const [pkgBytes, lockBytes] = await Promise.all([
+      readFile(pkgPath).catch(() => undefined),
+      readFile(lockPath).catch(() => undefined),
+    ]);
+    if (!pkgBytes || !lockBytes) return undefined;
+    try {
+      const parsed = JSON.parse(pkgBytes.toString("utf8")) as Record<string, unknown>;
+      if (parsed.workspaces !== undefined) return undefined;
+      for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] as const) {
+        const deps = parsed[field];
+        if (!deps || typeof deps !== "object" || Array.isArray(deps)) continue;
+        for (const spec of Object.values(deps as Record<string, unknown>)) {
+          if (typeof spec === "string" && /^(?:file:|link:|portal:|workspace:)/i.test(spec.trim())) {
+            return undefined;
+          }
+        }
+      }
+    } catch {
+      return undefined;
+    }
+    return createHash("sha256")
+      .update(provisioning.manager)
+      .update("\0")
+      .update(process.versions.node)
+      .update("\0")
+      .update(process.platform)
+      .update("\0")
+      .update(process.arch)
+      .update("\0")
+      .update(pkgBytes)
+      .update("\0")
+      .update(lockBytes)
+      .digest("hex");
   }
 
   private resolveTargetRevision(override?: string): string {
@@ -687,6 +846,16 @@ function samePath(left: string, right: string): boolean {
   return process.platform === "win32"
     ? leftResolved.toLowerCase() === rightResolved.toLowerCase()
     : leftResolved === rightResolved;
+}
+
+/**
+ * Compact deterministic leaf directory for suffixed verifier workspaces (`v-<12-hex>`, 14 chars
+ * instead of 47 chars) to preserve Windows MAX_PATH headroom for deep build outputs (e.g. Next.js
+ * Turbopack `.next` chunks) under AppData state directories.
+ */
+export function suffixedVerificationWorkspaceId(runId: string, suffix: string): string {
+  const hash = createHash("sha256").update(`${runId}\0${suffix}`).digest("hex").slice(0, 12);
+  return `v-${hash}`;
 }
 
 function safeName(value: string): string {

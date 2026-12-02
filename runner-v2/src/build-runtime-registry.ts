@@ -49,6 +49,17 @@ export interface BuildControlPlane {
   providerCredentialsChanged?(changes: readonly { runtimeId: string; providerId: string }[]): Promise<string[]>;
   /** A Settings test of this provider passed: its cooldowns end in running and paused Builds (CLI workers §3.4, CWD-4). */
   providerTestPassed?(providerId: string): Promise<string[]>;
+  /** Wait for any in-flight per-run runtime rebuild (e.g. crew/credential refresh) before reading the handle. */
+  awaitReady?(runId: string): Promise<void>;
+  /** Whether a Build was quarantined on startup pending explicit owner dead-supervisor recovery. */
+  isQuarantinedForOwnerRecovery?(runId: string): boolean;
+  /** Live read-only probe of unverified/dead-supervisor processes blocking a Build. */
+  inspectOwnerRecovery?(runId: string): Promise<import("./owner-process-recovery-contracts.js").OwnerProcessRecoverySnapshot>;
+  /** Audited owner confirmation releasing dead-supervisor records and re-verifying quiescence. */
+  acknowledgeOwnerRecovery?(
+    runId: string,
+    request: import("./owner-process-recovery-contracts.js").OwnerProcessRecoveryAcknowledgeRequest,
+  ): Promise<import("./owner-process-recovery-contracts.js").OwnerProcessRecoveryAcknowledgeResult>;
   selectVerifierRuntime(
     runId: string,
     runtimeId: string,

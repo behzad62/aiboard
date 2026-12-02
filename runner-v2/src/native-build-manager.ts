@@ -48,6 +48,14 @@ import type {
 } from "./integration-manager.js";
 import type { FinalVerificationCleanupController } from "./final-verification-cleanup.js";
 import type { ProcessRecoveryCoordinator, RecoveryAuditRecord } from "./process-recovery.js";
+import type {
+  OwnerProcessRecoveryAcknowledgeItem,
+  OwnerProcessRecoveryAcknowledgeRequest,
+  OwnerProcessRecoveryAcknowledgeResult,
+  OwnerProcessRecoveryBlocker,
+  OwnerProcessRecoverySnapshot,
+  OwnerProcessRecoverySummary,
+} from "./owner-process-recovery-contracts.js";
 import { assertLocalAgentsAvailable } from "./local-agents-availability.js";
 
 export interface NativeBuildRuntimeHandle {
@@ -68,6 +76,18 @@ export interface NativeBuildRuntimeHandle {
   projectHandoff(choice: ProjectHandoffChoice): Promise<ProjectHandoffResult>;
   /** Exceptional process recovery exists only on live handles, never historical readers. */
   processRecovery?: ProcessRecoveryCoordinator;
+  /** Audited owner dead-supervisor recovery (present only on live execution-host handles). */
+  ownerRecovery?: {
+    inspect(): Promise<readonly OwnerProcessRecoveryBlocker[]>;
+    acknowledge(input: {
+      readonly items: readonly OwnerProcessRecoveryAcknowledgeItem[];
+      readonly reason: string;
+    }): Promise<{
+      readonly acknowledgedProcessIds: readonly string[];
+      readonly remaining: readonly OwnerProcessRecoveryBlocker[];
+    }>;
+    setQuarantined(next: boolean): void;
+  };
   /** Constructed cleanup primitive; lifecycle wiring is owned by the P2.6 manager packet. */
   finalVerificationCleanup?: FinalVerificationCleanupController;
   retireInvalidatedFinalVerification?(
@@ -132,6 +152,8 @@ export interface NativeBuildManagerOptions {
   ): HistoricalTerminalState | undefined | Promise<HistoricalTerminalState | undefined>;
   /** Records a durable recovery validation failure without starting the rejected Build. */
   onRecoverySpecError?(runId: string, error: unknown): void;
+  /** Called whenever startup recovery quarantines a run due to unverified dead-supervisor processes. */
+  onOwnerRecoveryQuarantined?(runId: string, reason: string): void;
   shouldAutoRun?(runId: string): boolean;
   onPumpResult?(runId: string, result: BuildStepResult): void;
   onBuildFailed?(runId: string, reason: string): void;
@@ -161,19 +183,41 @@ function readExistingBuildSpec(specs: BuildSpecStore, runId: string): NativeBuil
   }
 }
 
+export class OwnerProcessRecoveryRequiredError extends Error {
+  readonly code = "process_recovery_required";
+  readonly status = 409;
+  constructor(readonly runId: string, message?: string) {
+    super(
+      message ??
+        `Build ${runId} is paused because an earlier background process lost its supervisor and requires owner confirmation before resuming.`,
+    );
+    this.name = "OwnerProcessRecoveryRequiredError";
+  }
+}
+
 export class NativeBuildManager implements BuildControlPlane {
   private readonly handles = new Map<string, NativeBuildRuntimeHandle>();
   private readonly handleShutdown = new Map<string, NativeBuildHandleShutdownState>();
   private readonly pumps = new Map<string, Promise<void>>();
   private readonly settledRuns = new Set<string>();
+  private readonly quarantinedRuns = new Map<string, { readonly reason: string; readonly error: unknown }>();
   private operationQueue = Promise.resolve();
   private activityGateClosed = false;
   private activeRuntimeOperations = 0;
   private readonly activityWaiters: Array<{
+    runId?: string;
     resolve(release: () => void): void;
     reject(error: Error): void;
   }> = [];
   private readonly activityIdleWaiters: Array<() => void> = [];
+  private readonly closedRunGates = new Set<string>();
+  private readonly activeRunOperations = new Map<string, number>();
+  private readonly runActivityWaiters = new Map<
+    string,
+    Array<{ resolve(release: () => void): void; reject(error: Error): void }>
+  >();
+  private readonly runIdleWaiters = new Map<string, Array<() => void>>();
+  private readonly runExclusiveQueues = new Map<string, Promise<void>>();
   private liveCompaction: Promise<void> | undefined;
   private closePromise: Promise<void> | undefined;
   private closing = false;
@@ -266,8 +310,19 @@ export class NativeBuildManager implements BuildControlPlane {
           }
         } catch (error) {
           quiesceFailed.add(spec.runId);
-          failures.push({ runId: spec.runId, stage: "quiescence", error });
-          this.options.onPumpError?.(spec.runId, error);
+          const blockers = (await handle.ownerRecovery?.inspect().catch(() => [])) ?? [];
+          if (blockers.length > 0 && handle.ownerRecovery && blockers.every((item) => item.supportedForOwnerRecovery)) {
+            const reason =
+              `Build ${spec.runId} is paused: ${blockers.length} earlier background process${blockers.length === 1 ? " lost its supervisor" : "es lost their supervisors"} ` +
+              "(e.g. PC restart or abrupt shutdown) and require owner recovery before resuming.";
+            handle.ownerRecovery.setQuarantined(true);
+            this.quarantinedRuns.set(spec.runId, { reason, error });
+            this.options.onOwnerRecoveryQuarantined?.(spec.runId, reason);
+            this.options.onPumpError?.(spec.runId, error);
+          } else {
+            failures.push({ runId: spec.runId, stage: "quiescence", error });
+            this.options.onPumpError?.(spec.runId, error);
+          }
         }
         const status = handle.runtime.projection().status;
         if (status === "failed" && !quiesceFailed.has(spec.runId)) {
@@ -380,7 +435,7 @@ export class NativeBuildManager implements BuildControlPlane {
 
   async observability(runId: string): Promise<BuildObservabilitySnapshot> {
     await this.retireSettledRuntime(runId);
-    return await this.withRuntimeActivity(async () => await this.require(runId).observability());
+    return await this.withRuntimeActivity(async () => await this.require(runId).observability(), runId);
   }
 
   contextManifests(runId: string): import("./context-manifest-store.js").ContextManifest[] {
@@ -393,12 +448,12 @@ export class NativeBuildManager implements BuildControlPlane {
 
   async transcript(runId: string, afterSequence = 0): Promise<BuildTranscriptPage> {
     await this.retireSettledRuntime(runId);
-    return await this.withRuntimeActivity(async () => await this.require(runId).transcript(afterSequence));
+    return await this.withRuntimeActivity(async () => await this.require(runId).transcript(afterSequence), runId);
   }
 
   async files(runId: string): Promise<IntegrationFileSnapshot> {
     await this.retireSettledRuntime(runId);
-    return await this.withRuntimeActivity(async () => await this.require(runId).files());
+    return await this.withRuntimeActivity(async () => await this.require(runId).files(), runId);
   }
 
   events(runId: string, afterSequence = 0): SchedulerEvent[] {
@@ -411,15 +466,93 @@ export class NativeBuildManager implements BuildControlPlane {
   }
 
   async generateProcessRecovery(runId: string, invocationId: string, proposalId: string): Promise<RecoveryAuditRecord> {
-    return await this.withRuntimeActivity(() => this.requireRecovery(runId).generate(invocationId, proposalId));
+    return await this.withRuntimeActivity(() => this.requireRecovery(runId).generate(invocationId, proposalId), runId);
   }
 
   async decideProcessRecovery(runId: string, proposalId: string, fingerprint: string, decision: "approve" | "reject"): Promise<RecoveryAuditRecord> {
-    return await this.withRuntimeActivity(() => this.requireRecovery(runId).decide(proposalId, fingerprint, decision));
+    return await this.withRuntimeActivity(() => this.requireRecovery(runId).decide(proposalId, fingerprint, decision), runId);
   }
 
   async executeProcessRecovery(runId: string, proposalId: string, fingerprint: string): Promise<RecoveryAuditRecord> {
-    return await this.withRuntimeActivity(() => this.requireRecovery(runId).execute(proposalId, fingerprint));
+    return await this.withRuntimeActivity(() => this.requireRecovery(runId).execute(proposalId, fingerprint), runId);
+  }
+
+  isQuarantinedForOwnerRecovery(runId: string): boolean {
+    return this.quarantinedRuns.has(runId);
+  }
+
+  hasUnverifiedRecovery(): boolean {
+    return this.quarantinedRuns.size > 0;
+  }
+
+  async listQuarantinedRuns(): Promise<readonly OwnerProcessRecoverySummary[]> {
+    const summaries: OwnerProcessRecoverySummary[] = [];
+    for (const [runId, state] of this.quarantinedRuns.entries()) {
+      const handle = this.handles.get(runId);
+      const blockers = (await handle?.ownerRecovery?.inspect().catch(() => [])) ?? [];
+      summaries.push(Object.freeze({
+        runId,
+        processCount: blockers.length,
+        recoverableCount: blockers.filter((item) => item.recoverableByOwner).length,
+        reason: state.reason,
+      }));
+    }
+    return Object.freeze(summaries);
+  }
+
+  async inspectOwnerRecovery(runId: string): Promise<OwnerProcessRecoverySnapshot> {
+    const handle = this.require(runId);
+    const quarantinedState = this.quarantinedRuns.get(runId);
+    if (!quarantinedState || handle.historical || !handle.ownerRecovery) {
+      return Object.freeze({
+        runId,
+        quarantined: Boolean(quarantinedState),
+        blockers: Object.freeze([]),
+        ...(quarantinedState ? { reason: quarantinedState.reason } : {}),
+      });
+    }
+    const blockers = await handle.ownerRecovery.inspect();
+    return Object.freeze({
+      runId,
+      quarantined: true,
+      blockers,
+      reason: quarantinedState.reason,
+    });
+  }
+
+  async acknowledgeOwnerRecovery(
+    runId: string,
+    request: OwnerProcessRecoveryAcknowledgeRequest,
+  ): Promise<OwnerProcessRecoveryAcknowledgeResult> {
+    return await this.withExclusiveRunActivity(runId, () =>
+      this.serialized(async () => {
+        const handle = this.require(runId);
+        if (handle.historical) throw historicalReadOnlyError(runId);
+        if (!handle.ownerRecovery) {
+          throw new Error(`Owner process recovery is unavailable for build ${runId}.`);
+        }
+        const reason = (request.reason ?? "Owner confirmed dead supervisor process after unexpected shutdown.").trim();
+        const ack = await handle.ownerRecovery.acknowledge({
+          items: request.items,
+          reason,
+        });
+        let recovered = false;
+        if (ack.remaining.length === 0) {
+          // Re-verify full run quiescence before clearing quarantine.
+          await handle.finalVerificationCleanup?.quiesceRun();
+          handle.ownerRecovery.setQuarantined(false);
+          this.quarantinedRuns.delete(runId);
+          recovered = true;
+        }
+        return Object.freeze({
+          runId,
+          acknowledgedProcessIds: ack.acknowledgedProcessIds,
+          remaining: ack.remaining,
+          recovered,
+          resumed: false,
+        });
+      }),
+    );
   }
 
   async step(runId: string): Promise<BuildStepResult> {
@@ -501,7 +634,8 @@ export class NativeBuildManager implements BuildControlPlane {
             )
           : submitted;
         return { projection, shouldWake: true };
-      })
+      }),
+      runId
     );
     if (result.shouldWake) this.wake(runId);
     return result.projection;
@@ -511,9 +645,9 @@ export class NativeBuildManager implements BuildControlPlane {
     runId: string,
     input: ArchitectQuestionAnswerControlInput
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.answerArchitectQuestion(input)
+      this.requireMutable(runId).runtime.answerArchitectQuestion(input),
+      runId
     );
     this.wake(runId);
     return projection;
@@ -528,13 +662,18 @@ export class NativeBuildManager implements BuildControlPlane {
     await Promise.all([...this.pumps.values()]);
   }
 
+  async awaitReady(runId: string): Promise<void> {
+    const exclusive = this.runExclusiveQueues.get(runId);
+    if (exclusive) await exclusive;
+  }
+
   async pause(
     runId: string,
     reason: string,
     idempotencyKey: string
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     return await this.withRuntimeActivity(async () => {
+      const handle = this.requireMutable(runId);
       // C3a repair cycle 2 (R2-1a): record the owner pause/cancel,
       // then quiesce FIRST -- quiesceRun() stops the run's running
       // command and browser, which is what ends an in-flight step.
@@ -547,23 +686,23 @@ export class NativeBuildManager implements BuildControlPlane {
       await handle.finalVerificationCleanup?.quiesceRun();
       await handle.runtime.commitStopSnapshotIfStopped?.();
       return handle.runtime.projection();
-    });
+    }, runId);
   }
 
   async resume(runId: string, idempotencyKey: string): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     return await this.withRuntimeActivity(async () =>
-      handle.runtime.resume(idempotencyKey)
+      this.requireMutable(runId).runtime.resume(idempotencyKey),
+      runId
     );
   }
 
   async continue(runId: string, idempotencyKey: string): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     if (!this.options.specs.get(runId).benchmark) {
       throw new Error("Non-renewing continuation is restricted to benchmark Builds.");
     }
     return await this.withRuntimeActivity(async () =>
-      handle.runtime.continue(idempotencyKey)
+      this.requireMutable(runId).runtime.continue(idempotencyKey),
+      runId
     );
   }
 
@@ -574,23 +713,32 @@ export class NativeBuildManager implements BuildControlPlane {
    * changing models in the session settings silently did nothing for the running Build.
    */
   async changeCrew(runId: string, crew: NativeBuildCrew, idempotencyKey: string): Promise<SchedulerProjection> {
-    return await this.serialized(async () => {
-      const handle = this.requireMutable(runId);
-      const spec = this.options.specs.get(runId);
-      if (sameBuildCrew(buildSpecCrew(spec), crew)) return handle.runtime.projection();
-      if (!this.options.specs.replace) throw new Error("This runner cannot change a Build's models.");
-      const next = withBuildCrew(spec, crew);
-      await this.options.validateCrewSpec?.(next);
-      if (this.pumps.has(runId) || handle.runtime.projection().status !== "paused") {
-        throw new Error("Pause the Build and let its current step stop before changing its models.");
-      }
-      await this.withRuntimeActivity(async () => {
+    // Fast pre-check before taking the per-run exclusive gate so a running Build refuses
+    // immediately instead of waiting on its active pump.
+    const initialHandle = this.requireMutable(runId);
+    const initialSpec = this.options.specs.get(runId);
+    if (sameBuildCrew(buildSpecCrew(initialSpec), crew)) return initialHandle.runtime.projection();
+    if (!this.options.specs.replace) throw new Error("This runner cannot change a Build's models.");
+    if (this.pumps.has(runId) || initialHandle.runtime.projection().status !== "paused") {
+      throw new Error("Pause the Build and let its current step stop before changing its models.");
+    }
+    return await this.withExclusiveRunActivity(runId, () =>
+      this.serialized(async () => {
+        const handle = this.requireMutable(runId);
+        const spec = this.options.specs.get(runId);
+        if (sameBuildCrew(buildSpecCrew(spec), crew)) return handle.runtime.projection();
+        if (!this.options.specs.replace) throw new Error("This runner cannot change a Build's models.");
+        const next = withBuildCrew(spec, crew);
+        await this.options.validateCrewSpec?.(next);
+        if (this.pumps.has(runId) || handle.runtime.projection().status !== "paused") {
+          throw new Error("Pause the Build and let its current step stop before changing its models.");
+        }
         handle.runtime.recordCrewChange(crew, idempotencyKey);
-      });
-      this.options.specs.replace(next);
-      const rebuilt = await this.rebuildRuntime(runId, handle, next, "The new models are saved");
-      return rebuilt.runtime.projection();
-    });
+        this.options.specs.replace(next);
+        const rebuilt = await this.rebuildRuntime(runId, handle, next, "The new models are saved");
+        return rebuilt.runtime.projection();
+      })
+    );
   }
 
   /**
@@ -601,25 +749,39 @@ export class NativeBuildManager implements BuildControlPlane {
    */
   async providerCredentialsChanged(changes: readonly { runtimeId: string; providerId: string }[]): Promise<string[]> {
     if (changes.length === 0) return [];
-    return await this.serialized(async () => {
-      const refreshed: string[] = [];
-      for (const [runId, handle] of [...this.handles.entries()]) {
-        if (handle.historical || this.pumps.has(runId)) continue;
-        if (handle.runtime.projection().status !== "paused") continue;
-        const spec = this.options.specs.get(runId);
-        const used = new Set([
-          spec.architectRuntimeId, ...spec.workerRuntimeIds, ...spec.verifierRuntimeIds, ...(spec.retiredRuntimeIds ?? []),
-        ]);
-        const providerIds = [...new Set(changes.filter((change) => used.has(change.runtimeId)).map((change) => change.providerId))];
-        if (providerIds.length === 0) continue;
-        await this.withRuntimeActivity(async () => {
-          handle.runtime.clearProviderCooldowns(providerIds, `provider-credentials:${Date.now()}`);
-        });
-        await this.rebuildRuntime(runId, handle, spec, "The new credentials are saved");
-        refreshed.push(runId);
+    // Snapshot candidate paused runs before gating per-run so running Builds never block.
+    const candidateRunIds: string[] = [];
+    for (const [runId, handle] of [...this.handles.entries()]) {
+      if (handle.historical || this.pumps.has(runId) || this.quarantinedRuns.has(runId)) continue;
+      if (handle.runtime.projection().status !== "paused") continue;
+      const spec = this.options.specs.get(runId);
+      const used = new Set([
+        spec.architectRuntimeId, ...spec.workerRuntimeIds, ...spec.verifierRuntimeIds, ...(spec.retiredRuntimeIds ?? []),
+      ]);
+      if (changes.some((change) => used.has(change.runtimeId))) {
+        candidateRunIds.push(runId);
       }
-      return refreshed;
-    });
+    }
+    const refreshed: string[] = [];
+    for (const runId of candidateRunIds) {
+      await this.withExclusiveRunActivity(runId, () =>
+        this.serialized(async () => {
+          const handle = this.handles.get(runId);
+          if (!handle || handle.historical || this.pumps.has(runId) || this.quarantinedRuns.has(runId)) return;
+          if (handle.runtime.projection().status !== "paused") return;
+          const spec = this.options.specs.get(runId);
+          const used = new Set([
+            spec.architectRuntimeId, ...spec.workerRuntimeIds, ...spec.verifierRuntimeIds, ...(spec.retiredRuntimeIds ?? []),
+          ]);
+          const providerIds = [...new Set(changes.filter((change) => used.has(change.runtimeId)).map((change) => change.providerId))];
+          if (providerIds.length === 0) return;
+          handle.runtime.clearProviderCooldowns(providerIds, `provider-credentials:${Date.now()}`);
+          await this.rebuildRuntime(runId, handle, spec, "The new credentials are saved");
+          refreshed.push(runId);
+        })
+      );
+    }
+    return refreshed;
   }
 
   /**
@@ -635,14 +797,14 @@ export class NativeBuildManager implements BuildControlPlane {
       const ended: string[] = [];
       const source = `provider-test:${Date.now()}`;
       for (const [runId, handle] of [...this.handles.entries()]) {
-        if (handle.historical || !handle.endProviderCooldown) continue;
+        if (handle.historical || !handle.endProviderCooldown || this.quarantinedRuns.has(runId)) continue;
         const status = handle.runtime.projection().status;
         if (status !== "running" && status !== "paused") continue;
         // One Build whose store refuses the event (closing under it, say) keeps its cooldown; the others still end theirs.
         try {
           await this.withRuntimeActivity(async () => {
             if (handle.endProviderCooldown!(providerId, source)) ended.push(runId);
-          });
+          }, runId);
         } catch (error) {
           console.warn(`[runner] a passing ${providerId} test could not end Build ${runId}'s cooldown: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -679,9 +841,9 @@ export class NativeBuildManager implements BuildControlPlane {
     idempotencyKey: string,
     requiredSequence?: number
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     return await this.withRuntimeActivity(async () =>
-      handle.runtime.selectArchitectHandoff(runtimeId, idempotencyKey, requiredSequence)
+      this.requireMutable(runId).runtime.selectArchitectHandoff(runtimeId, idempotencyKey, requiredSequence),
+      runId
     );
   }
 
@@ -691,9 +853,9 @@ export class NativeBuildManager implements BuildControlPlane {
     idempotencyKey: string,
     requiredSequence?: number,
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.selectVerifierRuntime(runtimeId, idempotencyKey, requiredSequence)
+      this.requireMutable(runId).runtime.selectVerifierRuntime(runtimeId, idempotencyKey, requiredSequence),
+      runId
     );
     this.wake(runId);
     return projection;
@@ -708,9 +870,9 @@ export class NativeBuildManager implements BuildControlPlane {
     runId: string,
     input: { approvedSource: ApprovedSourceInputV1; idempotencyKey: string },
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.registerPlanningSource(input)
+      this.requireMutable(runId).runtime.registerPlanningSource(input),
+      runId
     );
     // Semantic planning controls do not start a never-activated supervisor pump.
     if (this.activatedRuns.has(runId)) this.wake(runId);
@@ -726,9 +888,9 @@ export class NativeBuildManager implements BuildControlPlane {
     runId: string,
     request: ValidatedSourceAmendmentRequest,
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.amendPlanningSource(request)
+      this.requireMutable(runId).runtime.amendPlanningSource(request),
+      runId
     );
     // Semantic planning controls do not start a never-activated supervisor pump.
     if (this.activatedRuns.has(runId)) this.wake(runId);
@@ -744,9 +906,9 @@ export class NativeBuildManager implements BuildControlPlane {
     runId: string,
     request: ExplicitStartRequestV1,
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.authorizeExplicitPlanStart(request)
+      this.requireMutable(runId).runtime.authorizeExplicitPlanStart(request),
+      runId
     );
     // Semantic planning controls do not start a never-activated supervisor pump.
     if (this.activatedRuns.has(runId)) this.wake(runId);
@@ -758,8 +920,10 @@ export class NativeBuildManager implements BuildControlPlane {
    * terminals, appends nothing, dispatches nothing.
    */
   async setAnswerReview(runId: string, optedIn: boolean, idempotencyKey: string): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
-    const projection = await this.withRuntimeActivity(() => handle.runtime.setAnswerReview(optedIn, idempotencyKey));
+    const projection = await this.withRuntimeActivity(
+      () => this.requireMutable(runId).runtime.setAnswerReview(optedIn, idempotencyKey),
+      runId
+    );
     if (this.activatedRuns.has(runId)) this.wake(runId);
     return projection;
   }
@@ -783,18 +947,18 @@ export class NativeBuildManager implements BuildControlPlane {
   }
 
   async extendRepairIssueBudget(runId: string, issueId: string, additionalCycles: number, idempotencyKey: string): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.extendRepairIssueBudget(issueId, additionalCycles, idempotencyKey)
+      this.requireMutable(runId).runtime.extendRepairIssueBudget(issueId, additionalCycles, idempotencyKey),
+      runId
     );
     this.wake(runId);
     return projection;
   }
 
   async clearRepairExternalBlocker(runId: string, issueId: string, idempotencyKey: string): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.clearRepairExternalBlocker(issueId, idempotencyKey)
+      this.requireMutable(runId).runtime.clearRepairExternalBlocker(issueId, idempotencyKey),
+      runId
     );
     this.wake(runId);
     return projection;
@@ -805,9 +969,9 @@ export class NativeBuildManager implements BuildControlPlane {
     additionalRepairPlans: number,
     idempotencyKey: string,
   ): Promise<SchedulerProjection> {
-    const handle = this.requireMutable(runId);
     const projection = await this.withRuntimeActivity(async () =>
-      handle.runtime.extendRepairCycles(additionalRepairPlans, idempotencyKey)
+      this.requireMutable(runId).runtime.extendRepairCycles(additionalRepairPlans, idempotencyKey),
+      runId
     );
     this.wake(runId);
     return projection;
@@ -834,7 +998,7 @@ export class NativeBuildManager implements BuildControlPlane {
     actor: SchedulerActor
   ): Promise<SchedulerProjection> {
     this.requireMutable(runId);
-    const releaseActivity = await this.acquireRuntimeActivity();
+    const releaseActivity = await this.acquireRuntimeActivity(runId);
     const compaction = this.requestLiveCompaction();
     let selected: SchedulerProjection;
     try {
@@ -950,7 +1114,7 @@ export class NativeBuildManager implements BuildControlPlane {
     this.handleShutdown.set(runId, shutdown);
     if (shutdown.phase === "status_pending") {
       try {
-        shutdown.phase = !handle.historical && handle.runtime.projection().status === "completed"
+        shutdown.phase = !handle.historical && !this.quarantinedRuns.has(runId) && handle.runtime.projection().status === "completed"
           ? "settled_cleanup_pending"
           : "ready_for_teardown";
       } catch (error) {
@@ -1020,7 +1184,7 @@ export class NativeBuildManager implements BuildControlPlane {
     if (handle.historical) throw historicalReadOnlyError(runId);
     let releaseActivity: (() => void) | undefined;
     try {
-      releaseActivity = await this.acquireRuntimeActivity();
+      releaseActivity = await this.acquireRuntimeActivity(runId);
     } catch (error) {
       if (this.closing) return;
       throw error;
@@ -1141,7 +1305,7 @@ export class NativeBuildManager implements BuildControlPlane {
     handle: NativeBuildRuntimeHandle,
     execute: () => Promise<BuildStepResult>
   ): Promise<BuildStepResult> {
-    const releaseActivity = await this.acquireRuntimeActivity();
+    const releaseActivity = await this.acquireRuntimeActivity(runId);
     let result!: BuildStepResult;
     let compaction: Promise<void> | undefined;
     try {
@@ -1262,8 +1426,8 @@ export class NativeBuildManager implements BuildControlPlane {
     return generation;
   }
 
-  private async withRuntimeActivity<T>(operation: () => Promise<T>): Promise<T> {
-    const release = await this.acquireRuntimeActivity();
+  private async withRuntimeActivity<T>(operation: () => Promise<T>, runId?: string): Promise<T> {
+    const release = await this.acquireRuntimeActivity(runId);
     try {
       return await operation();
     } finally {
@@ -1271,27 +1435,94 @@ export class NativeBuildManager implements BuildControlPlane {
     }
   }
 
-  private acquireRuntimeActivity(): Promise<() => void> {
+  /**
+   * Serializes per-run runtime teardown/rebuild against in-flight activity on that run (such as
+   * `GET /build/files` running `git show`) without blocking unrelated running Builds.
+   */
+  private async withExclusiveRunActivity<T>(
+    runId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.runExclusiveQueues.get(runId) ?? Promise.resolve();
+    let releaseQueue!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    this.runExclusiveQueues.set(runId, current);
+    await previous;
+    try {
+      this.assertOpen();
+      this.closedRunGates.add(runId);
+      try {
+        await this.waitForRunActivityIdle(runId);
+        return await operation();
+      } finally {
+        this.openRunActivityGate(runId);
+      }
+    } finally {
+      if (this.runExclusiveQueues.get(runId) === current) {
+        this.runExclusiveQueues.delete(runId);
+      }
+      releaseQueue();
+    }
+  }
+
+  private acquireRuntimeActivity(runId?: string): Promise<() => void> {
     this.assertOpen();
-    if (!this.activityGateClosed) {
-      this.activeRuntimeOperations += 1;
-      return Promise.resolve(this.runtimeActivityRelease());
+    if (!this.activityGateClosed && !(runId && this.closedRunGates.has(runId))) {
+      return Promise.resolve(this.grantRuntimeActivity(runId));
     }
     return new Promise((resolve, reject) => {
-      this.activityWaiters.push({ resolve, reject });
+      if (this.activityGateClosed) {
+        this.activityWaiters.push({ runId, resolve, reject });
+        return;
+      }
+      const list = this.runActivityWaiters.get(runId!) ?? [];
+      list.push({ resolve, reject });
+      this.runActivityWaiters.set(runId!, list);
     });
   }
 
-  private runtimeActivityRelease(): () => void {
+  private grantRuntimeActivity(runId?: string): () => void {
+    this.activeRuntimeOperations += 1;
+    if (runId) {
+      this.activeRunOperations.set(runId, (this.activeRunOperations.get(runId) ?? 0) + 1);
+    }
+    return this.runtimeActivityRelease(runId);
+  }
+
+  private runtimeActivityRelease(runId?: string): () => void {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.activeRuntimeOperations -= 1;
+      if (runId) {
+        const next = (this.activeRunOperations.get(runId) ?? 1) - 1;
+        if (next <= 0) {
+          this.activeRunOperations.delete(runId);
+          const waiters = this.runIdleWaiters.get(runId);
+          if (waiters) {
+            this.runIdleWaiters.delete(runId);
+            for (const resolve of waiters) resolve();
+          }
+        } else {
+          this.activeRunOperations.set(runId, next);
+        }
+      }
       if (this.activeRuntimeOperations === 0) {
         for (const resolve of this.activityIdleWaiters.splice(0)) resolve();
       }
     };
+  }
+
+  private waitForRunActivityIdle(runId: string): Promise<void> {
+    if ((this.activeRunOperations.get(runId) ?? 0) === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const list = this.runIdleWaiters.get(runId) ?? [];
+      list.push(resolve);
+      this.runIdleWaiters.set(runId, list);
+    });
   }
 
   private waitForRuntimeActivityIdle(): Promise<void> {
@@ -1301,6 +1532,27 @@ export class NativeBuildManager implements BuildControlPlane {
     });
   }
 
+  private openRunActivityGate(runId: string): void {
+    this.closedRunGates.delete(runId);
+    const waiters = this.runActivityWaiters.get(runId);
+    if (!waiters) return;
+    this.runActivityWaiters.delete(runId);
+    if (this.closing) {
+      const error = new Error("Native Build manager is closing.");
+      for (const { reject } of waiters) reject(error);
+      return;
+    }
+    if (this.activityGateClosed) {
+      for (const waiter of waiters) {
+        this.activityWaiters.push({ runId, ...waiter });
+      }
+      return;
+    }
+    for (const { resolve } of waiters) {
+      resolve(this.grantRuntimeActivity(runId));
+    }
+  }
+
   private openRuntimeActivityGate(): void {
     if (this.closing) {
       this.activityGateClosed = true;
@@ -1308,15 +1560,24 @@ export class NativeBuildManager implements BuildControlPlane {
       return;
     }
     this.activityGateClosed = false;
-    for (const { resolve } of this.activityWaiters.splice(0)) {
-      this.activeRuntimeOperations += 1;
-      resolve(this.runtimeActivityRelease());
+    for (const waiter of this.activityWaiters.splice(0)) {
+      if (waiter.runId && this.closedRunGates.has(waiter.runId)) {
+        const list = this.runActivityWaiters.get(waiter.runId) ?? [];
+        list.push({ resolve: waiter.resolve, reject: waiter.reject });
+        this.runActivityWaiters.set(waiter.runId, list);
+      } else {
+        waiter.resolve(this.grantRuntimeActivity(waiter.runId));
+      }
     }
   }
 
   private rejectActivityWaiters(): void {
     const error = new Error("Native Build manager is closing.");
     for (const { reject } of this.activityWaiters.splice(0)) reject(error);
+    for (const waiters of this.runActivityWaiters.values()) {
+      for (const { reject } of waiters) reject(error);
+    }
+    this.runActivityWaiters.clear();
   }
 
   private async cleanupSettledRun(
@@ -1346,7 +1607,7 @@ export class NativeBuildManager implements BuildControlPlane {
 
   private compactionEligibleRuns(): Array<[string, NativeBuildRuntimeHandle]> {
     return [...this.handles.entries()].filter(
-      ([, handle]) => !handle.historical && handle.runtime.projection().status !== "running"
+      ([runId, handle]) => !handle.historical && !this.quarantinedRuns.has(runId) && handle.runtime.projection().status !== "running"
     );
   }
 
@@ -1429,6 +1690,8 @@ export class NativeBuildManager implements BuildControlPlane {
   private requireMutable(runId: string): NativeBuildRuntimeHandle {
     const handle = this.require(runId);
     if (handle.historical) throw historicalReadOnlyError(runId);
+    const quarantined = this.quarantinedRuns.get(runId);
+    if (quarantined) throw new OwnerProcessRecoveryRequiredError(runId, quarantined.reason);
     return handle;
   }
 
@@ -1437,6 +1700,8 @@ export class NativeBuildManager implements BuildControlPlane {
     const handle = this.handles.get(runId);
     if (!handle) throw new Error(`Unknown build runtime ${runId}.`);
     if (handle.historical) throw historicalReadOnlyError(runId);
+    const quarantined = this.quarantinedRuns.get(runId);
+    if (quarantined) throw new OwnerProcessRecoveryRequiredError(runId, quarantined.reason);
     return handle;
   }
 

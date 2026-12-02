@@ -225,6 +225,25 @@ class V2JourneyArchitect implements AgentModel {
       return this.call("request_coverage_review", { reviewId: "coverage_v2" });
     }
     const task = projection.tasks.T1!;
+    if (task.status === "waiting_guidance" && task.guidanceRequestId) {
+      const openGuidance = projection.guidance[task.guidanceRequestId];
+      if (openGuidance && openGuidance.status === "open") {
+        const match = /evidenceId=([^\s;]+)/.exec(openGuidance.question);
+        const evidenceId = match?.[1] ?? "";
+        return this.call("answer_guidance", {
+          requestId: openGuidance.requestId,
+          expectedVersion: openGuidance.version,
+          answer: "Approved scoped stale-evidence submission exemption for c1 after notes-only post-evidence edit.",
+          staleEvidenceExemptions: [
+            {
+              criterionId: "c1",
+              evidenceId,
+              rationale: "Post-evidence edit touched only src/notes.txt outside c1 scope; submit stale link for independent review and explicit Architect override.",
+            },
+          ],
+        });
+      }
+    }
     if (task.status === "submitted" || task.status === "architect_review") {
       const text = v2ArchRequestText(request);
       assert.ok(text.includes('"dispositionPrefill"'), "the Architect context carries the runner-owned prefill");
@@ -314,6 +333,13 @@ class V2JourneyWorker implements AgentModel {
     if (count === 9) {this.reportWitness!.changedMtimeNs = statSync(join(this.reportWitness!.cwd,V2_REPORT),{bigint:true}).mtimeNs; assert.notEqual(this.reportWitness!.changedMtimeNs,this.reportWitness!.mtimeNs); return journeyCall("fs.read", {path:"src/notes.txt"}, "post-command-read");}
     if (count === 10) return journeyCall("fs.patch", {path:"src/notes.txt", search:"after", replace:"later", expectedSha256:journeyLastToolValue(request)!.sha256}, "post-command-edit");
     const record = this.evidence!;
+    if (count === 11) {
+      return journeyCall("ask_architect", {
+        requestId: "g-stale-c1",
+        question: `Post-evidence edit touched only src/notes.txt; please authorize stale-evidence exemption for c1 evidenceId=${String(record.id)}`,
+        blocking: true,
+      }, "ask-stale-exemption");
+    }
     const fact = record.fact as { stdoutArtifactHash: string };
     return journeyCall("submit_task", {
       summary: "Product value and real tests pass.",
