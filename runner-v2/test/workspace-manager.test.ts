@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
 
 import { captureGitBaseline } from "./support/git-fixture.js";
@@ -1248,6 +1248,258 @@ test("BuildRuntime retries mid-run worktree reclamation after skipped entries an
     assert.equal(calls, 2);
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("createTaskWorkspace fast-forwards an unowned clean pre-assignment worktree or branch after baseline advances", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-ff-unowned-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_ff_unowned",
+    });
+    // Advance repository with a handoff snapshot commit (child of baseline).
+    writeFileSync(join(project, "STATE.md"), "paused snapshot\n");
+    await runGit({ cwd: project, args: ["add", "STATE.md"] });
+    await runGit({
+      cwd: project,
+      args: ["commit", "-m", "pause handoff snapshot"],
+      env: {
+        GIT_AUTHOR_NAME: "AIBoard",
+        GIT_AUTHOR_EMAIL: "aiboard@local",
+        GIT_COMMITTER_NAME: "AIBoard",
+        GIT_COMMITTER_EMAIL: "aiboard@local",
+      },
+    });
+    const advancedBaseline = await gitText(project, ["rev-parse", "HEAD"]);
+    assert.notEqual(advancedBaseline, baseline.revision);
+
+    // Case A: simulate `git worktree add` timing out after creating the worktree + branch at old baseline, before ownership is persisted.
+    const timedOutWorktree = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_ff_unowned",
+      baselineRevision: baseline.revision,
+      execute: async (options) => {
+        const result = await runGit(options);
+        if (options.args[0] === "worktree" && options.args[1] === "add") {
+          throw new Error("Git runtime did not finish with verified cleanup (timed_out/verified_empty) for git worktree.");
+        }
+        return result;
+      },
+    });
+    await assert.rejects(
+      timedOutWorktree.createTaskWorkspace("T-DX2R", {
+        workspaceId: "T-DX2R:attempt:1",
+        baselineRevision: baseline.revision,
+      }),
+      /timed_out\/verified_empty/,
+    );
+
+    // Resume calls createTaskWorkspace with the advanced baseline (e.g. post-pause handoff snapshot).
+    const resumed = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_ff_unowned",
+      baselineRevision: baseline.revision,
+    });
+    const recovered = await resumed.createTaskWorkspace("T-DX2R", {
+      workspaceId: "T-DX2R:attempt:1",
+      baselineRevision: advancedBaseline,
+    });
+    assert.equal(await gitText(recovered.path, ["rev-parse", "HEAD"]), advancedBaseline);
+    assert.equal(existsSync(join(recovered.path, "STATE.md")), true);
+
+    // Case B: simulate an unowned branch left behind at old baseline without a worktree directory.
+    const timedOutBranch = await resumed.createTaskWorkspace("T-BRANCH-ONLY", {
+      workspaceId: "T-BRANCH-ONLY:attempt:1",
+      baselineRevision: advancedBaseline,
+    });
+    const branchName = timedOutBranch.branch;
+    const branchPath = timedOutBranch.path;
+    await runGit({ cwd: project, args: ["worktree", "remove", "--force", branchPath] });
+    await runGit({ cwd: project, args: ["update-ref", branchName, baseline.revision] });
+    // Clear ownership for T-BRANCH-ONLY to simulate pre-assignment state.
+    const ownersPath = join(state, "workspace-owners", `${basename(dirname(branchPath))}.json`);
+    const owners = JSON.parse(readFileSync(ownersPath, "utf8")) as Record<string, unknown>;
+    delete owners[branchPath];
+    writeFileSync(ownersPath, `${JSON.stringify(owners, null, 2)}\n`, "utf8");
+
+    const branchRecovered = await resumed.createTaskWorkspace("T-BRANCH-ONLY", {
+      workspaceId: "T-BRANCH-ONLY:attempt:1",
+      baselineRevision: advancedBaseline,
+    });
+    assert.equal(await gitText(branchRecovered.path, ["rev-parse", "HEAD"]), advancedBaseline);
+    assert.equal(existsSync(join(branchRecovered.path, "STATE.md")), true);
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("createTaskWorkspace refuses to fast-forward owned, dirty, diverged, or unsettled worktrees when baseline advances", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-workspace-ff-refuse-"));
+  const project = join(root, "project");
+  const state = join(root, "state");
+  mkdirSync(project);
+  mkdirSync(state);
+  writeFileSync(join(project, "file.txt"), "baseline\n");
+  try {
+    const baseline = await captureGitBaseline({
+      projectPath: project,
+      stateDirectory: state,
+      runId: "run_ff_refuse",
+    });
+    writeFileSync(join(project, "STATE.md"), "snapshot\n");
+    await runGit({ cwd: project, args: ["add", "STATE.md"] });
+    await runGit({
+      cwd: project,
+      args: ["commit", "-m", "advance baseline"],
+      env: {
+        GIT_AUTHOR_NAME: "AIBoard",
+        GIT_AUTHOR_EMAIL: "aiboard@local",
+        GIT_COMMITTER_NAME: "AIBoard",
+        GIT_COMMITTER_EMAIL: "aiboard@local",
+      },
+    });
+    const advancedBaseline = await gitText(project, ["rev-parse", "HEAD"]);
+    const manager = new WorkspaceManager({
+      repositoryRoot: project,
+      stateDirectory: state,
+      runId: "run_ff_refuse",
+      baselineRevision: baseline.revision,
+    });
+
+    // 1. Owned worktree behind advancedBaseline must still fail closed (never silently mutated).
+    const owned = await manager.createTaskWorkspace("T-OWNED", {
+      workspaceId: "T-OWNED:attempt:1",
+      baselineRevision: baseline.revision,
+    });
+    await assert.rejects(
+      manager.createTaskWorkspace("T-OWNED", {
+        workspaceId: "T-OWNED:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(owned.path, ["rev-parse", "HEAD"]), baseline.revision);
+
+    // Helper to create an unowned leftover worktree at old baseline.
+    const createUnownedAtOldBaseline = async (taskId: string) => {
+      const ws = await manager.createTaskWorkspace(taskId, {
+        workspaceId: `${taskId}:attempt:1`,
+        baselineRevision: baseline.revision,
+      });
+      const ownersPath = join(state, "workspace-owners", `${basename(dirname(ws.path))}.json`);
+      const owners = JSON.parse(readFileSync(ownersPath, "utf8")) as Record<string, unknown>;
+      delete owners[ws.path];
+      writeFileSync(ownersPath, `${JSON.stringify(owners, null, 2)}\n`, "utf8");
+      return ws;
+    };
+
+    // 2. Unowned worktree with dirty/untracked file must fail closed without discarding files.
+    const dirty = await createUnownedAtOldBaseline("T-DIRTY");
+    writeFileSync(join(dirty.path, "untracked.txt"), "keep me\n");
+    await assert.rejects(
+      manager.createTaskWorkspace("T-DIRTY", {
+        workspaceId: "T-DIRTY:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(dirty.path, ["rev-parse", "HEAD"]), baseline.revision);
+    assert.equal(existsSync(join(dirty.path, "untracked.txt")), true);
+
+    // 3. Unowned worktree with a local diverged commit must fail closed.
+    const diverged = await createUnownedAtOldBaseline("T-DIVERGED");
+    writeFileSync(join(diverged.path, "worker.txt"), "local work\n");
+    await runGit({ cwd: diverged.path, args: ["add", "worker.txt"] });
+    await runGit({
+      cwd: diverged.path,
+      args: ["commit", "-m", "worker commit"],
+      env: {
+        GIT_AUTHOR_NAME: "AIBoard",
+        GIT_AUTHOR_EMAIL: "aiboard@local",
+        GIT_COMMITTER_NAME: "AIBoard",
+        GIT_COMMITTER_EMAIL: "aiboard@local",
+      },
+    });
+    const divergedHead = await gitText(diverged.path, ["rev-parse", "HEAD"]);
+    await assert.rejects(
+      manager.createTaskWorkspace("T-DIVERGED", {
+        workspaceId: "T-DIVERGED:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(diverged.path, ["rev-parse", "HEAD"]), divergedHead);
+
+    // 4. Unowned worktree with an unsettled MERGE_HEAD must fail closed.
+    const unsettled = await createUnownedAtOldBaseline("T-UNSETTLED");
+    const mergeHeadPath = resolve(unsettled.path, await gitText(unsettled.path, ["rev-parse", "--git-path", "MERGE_HEAD"]));
+    writeFileSync(mergeHeadPath, `${advancedBaseline}\n`, "utf8");
+    await assert.rejects(
+      manager.createTaskWorkspace("T-UNSETTLED", {
+        workspaceId: "T-UNSETTLED:attempt:1",
+        baselineRevision: advancedBaseline,
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(unsettled.path, ["rev-parse", "HEAD"]), baseline.revision);
+
+    // 5. Option-like baselineRevision must not be passed to rev-parse/merge and must fail closed.
+    const optionLike = await createUnownedAtOldBaseline("T-OPT");
+    await assert.rejects(
+      manager.createTaskWorkspace("T-OPT", {
+        workspaceId: "T-OPT:attempt:1",
+        baselineRevision: "--all",
+      }),
+      /escaped its baseline/,
+    );
+    assert.equal(await gitText(optionLike.path, ["rev-parse", "HEAD"]), baseline.revision);
+
+    // 6. Corrupt/non-object ownership ledger (e.g. `[]`) must fail closed rather than reading as empty/unowned.
+    const ownersPath = join(state, "workspace-owners", `${basename(dirname(owned.path))}.json`);
+    const savedOwners = readFileSync(ownersPath, "utf8");
+    writeFileSync(ownersPath, "[]\n", "utf8");
+    try {
+      await assert.rejects(
+        manager.createTaskWorkspace("T-OWNED", {
+          workspaceId: "T-OWNED:attempt:1",
+          baselineRevision: advancedBaseline,
+        }),
+        /ownership ledger .* is corrupt/i,
+      );
+      assert.equal(await gitText(owned.path, ["rev-parse", "HEAD"]), baseline.revision);
+    } finally {
+      writeFileSync(ownersPath, savedOwners, "utf8");
+    }
+
+    // 7. Non-ENOENT read error on ownership ledger (e.g. EISDIR) must fail closed rather than reading as empty/unowned.
+    rmSync(ownersPath, { force: true });
+    mkdirSync(ownersPath);
+    try {
+      await assert.rejects(
+        manager.createTaskWorkspace("T-OWNED", {
+          workspaceId: "T-OWNED:attempt:1",
+          baselineRevision: advancedBaseline,
+        }),
+        (error: unknown) => (error as NodeJS.ErrnoException)?.code !== "ENOENT",
+      );
+      assert.equal(await gitText(owned.path, ["rev-parse", "HEAD"]), baseline.revision);
+    } finally {
+      rmSync(ownersPath, { recursive: true, force: true });
+      writeFileSync(ownersPath, savedOwners, "utf8");
+    }
+  } finally {
+    await runGit({ cwd: project, args: ["worktree", "prune", "--expire", "now"], allowFailure: true }).catch(() => undefined);
     rmSync(root, { recursive: true, force: true });
   }
 });

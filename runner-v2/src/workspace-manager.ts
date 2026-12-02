@@ -174,7 +174,10 @@ export class WorkspaceManager {
       }
       await mkdir(this.workspaceRoot, { recursive: true });
       if (await pathExists(descriptor.path)) {
-        await this.assertOwnedWorkspace(descriptor);
+        if (!ownedBy) {
+          await this.advanceUnownedPreAssignmentWorktree(descriptor);
+        }
+        await this.assertOwnedWorkspace(descriptor, !ownedBy);
         await this.setWorkspaceTaskOwner(descriptor, taskId);
         return descriptor;
       }
@@ -186,6 +189,9 @@ export class WorkspaceManager {
       ], true);
       const shortBranch = descriptor.branch.slice("refs/heads/".length);
       if (branchExists.exitCode === 0) {
+        if (!ownedBy) {
+          await this.advanceUnownedPreAssignmentBranch(descriptor);
+        }
         await this.git(this.repositoryRoot, [
           "worktree",
           "add",
@@ -888,8 +894,21 @@ export class WorkspaceManager {
   }
 
   private async loadWorkspaceOwners(): Promise<void> {
-    const serialized = await readFile(this.ownershipPath, "utf8").catch(() => "{}");
-    const value = JSON.parse(serialized) as Record<string, TaskWorkspaceOwner>;
+    let serialized: string;
+    try {
+      serialized = await readFile(this.ownershipPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.workspaceOwners.clear();
+        return;
+      }
+      throw error;
+    }
+    const parsed: unknown = JSON.parse(serialized);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Workspace ownership ledger ${this.ownershipPath} is corrupt.`);
+    }
+    const value = parsed as Record<string, TaskWorkspaceOwner>;
     this.workspaceOwners.clear();
     for (const [path, owner] of Object.entries(value)) {
       this.workspaceOwners.set(path, owner);
@@ -972,6 +991,91 @@ export class WorkspaceManager {
         `Workspace ${workspace.path} is owned by task ${owner.taskId}; no two writers share one worktree.`,
       );
     }
+  }
+
+  /**
+   * Recovers an unowned pre-assignment task worktree left behind by a timed-out or
+   * interrupted `git worktree add` when the run's integration tip advanced before
+   * resume (for example, a pause handoff snapshot committed on top of the old
+   * baseline). Fast-forwards strictly when the worktree is canonical, exact, clean,
+   * settled, within the run's baseline lineage, and a strict ancestor of the new
+   * baseline; otherwise leaves it untouched so `assertOwnedWorkspace` fails closed.
+   */
+  private async advanceUnownedPreAssignmentWorktree(descriptor: TaskWorkspace): Promise<void> {
+    if (!descriptor.baselineRevision || descriptor.baselineRevision.startsWith("-")) return;
+    const workspaceSegment = safeName(descriptor.workspaceId);
+    try {
+      await this.assertCanonicalOwnedWorktreePath(descriptor.path, workspaceSegment);
+    } catch {
+      return;
+    }
+    const unsettledNames = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] as const;
+    const [paths, branch, headResult, targetResult, listResult] = await Promise.all([
+      this.git(descriptor.path, ["rev-parse", "--show-toplevel", ...unsettledNames.flatMap((name) => ["--git-path", name])], true),
+      this.git(descriptor.path, ["symbolic-ref", "--quiet", "HEAD"], true),
+      this.git(descriptor.path, ["rev-parse", "--verify", "HEAD^{commit}"], true),
+      this.git(this.repositoryRoot, ["rev-parse", "--verify", `${descriptor.baselineRevision}^{commit}`], true),
+      this.git(this.repositoryRoot, ["worktree", "list", "--porcelain", "-z"], true),
+    ]);
+    if (paths.exitCode !== 0 || branch.exitCode !== 0 || headResult.exitCode !== 0 || targetResult.exitCode !== 0 || listResult.exitCode !== 0) {
+      return;
+    }
+    const lines = paths.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    if (lines.length !== unsettledNames.length + 1 || !samePath(lines[0]!, descriptor.path)) return;
+    if (branch.stdout.trim() !== descriptor.branch) return;
+    for (let index = 0; index < unsettledNames.length; index += 1) {
+      if (await pathExists(resolve(descriptor.path, lines[index + 1]!))) return;
+    }
+    const associations = parseWorktreeAssociations(listResult.stdout);
+    if (classifyOwnedWorktreeAssociations(associations, descriptor.branch, descriptor.path) !== "exact") return;
+    const head = headResult.stdout.trim();
+    const target = targetResult.stdout.trim();
+    if (!isCommitSha(head) || !isCommitSha(target) || head === target) return;
+    const [alreadyAtOrAhead, withinRunBaseline, strictBehindTarget, status] = await Promise.all([
+      this.git(descriptor.path, ["merge-base", "--is-ancestor", target, head], true),
+      this.git(descriptor.path, ["merge-base", "--is-ancestor", this.baselineRevision, head], true),
+      this.git(descriptor.path, ["merge-base", "--is-ancestor", head, target], true),
+      this.execute({
+        cwd: descriptor.path,
+        args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        allowFailure: true,
+        env: { GIT_OPTIONAL_LOCKS: "0" },
+      }),
+    ]);
+    if (alreadyAtOrAhead.exitCode === 0) return;
+    if (withinRunBaseline.exitCode !== 0 || strictBehindTarget.exitCode !== 0) return;
+    if (status.exitCode !== 0 || status.stdout.length !== 0) return;
+    await this.git(descriptor.path, ["merge", "--ff-only", "--no-edit", target]);
+    await this.clearRunnerTip(descriptor);
+  }
+
+  /**
+   * Counterpart to `advanceUnownedPreAssignmentWorktree` when an interrupted
+   * `git worktree add` created the task branch ref before the worktree directory
+   * existed and the integration tip advanced prior to resume.
+   */
+  private async advanceUnownedPreAssignmentBranch(descriptor: TaskWorkspace): Promise<void> {
+    if (!descriptor.baselineRevision || descriptor.baselineRevision.startsWith("-")) return;
+    const [branchHeadResult, targetResult, listResult] = await Promise.all([
+      this.git(this.repositoryRoot, ["rev-parse", "--verify", `${descriptor.branch}^{commit}`], true),
+      this.git(this.repositoryRoot, ["rev-parse", "--verify", `${descriptor.baselineRevision}^{commit}`], true),
+      this.git(this.repositoryRoot, ["worktree", "list", "--porcelain", "-z"], true),
+    ]);
+    if (branchHeadResult.exitCode !== 0 || targetResult.exitCode !== 0 || listResult.exitCode !== 0) return;
+    const associations = parseWorktreeAssociations(listResult.stdout);
+    if (classifyOwnedWorktreeAssociations(associations, descriptor.branch, descriptor.path) !== "none") return;
+    const branchHead = branchHeadResult.stdout.trim();
+    const target = targetResult.stdout.trim();
+    if (!isCommitSha(branchHead) || !isCommitSha(target) || branchHead === target) return;
+    const [alreadyAtOrAhead, withinRunBaseline, strictBehindTarget] = await Promise.all([
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", target, branchHead], true),
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", this.baselineRevision, branchHead], true),
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", branchHead, target], true),
+    ]);
+    if (alreadyAtOrAhead.exitCode === 0) return;
+    if (withinRunBaseline.exitCode !== 0 || strictBehindTarget.exitCode !== 0) return;
+    await this.git(this.repositoryRoot, ["update-ref", descriptor.branch, target, branchHead]);
+    await this.clearRunnerTip(descriptor);
   }
 
   private async assertOwnedWorkspace(
@@ -1177,6 +1281,10 @@ async function pathExists(path: string): Promise<boolean> {
 function normalizePathKey(path: string): string {
   const resolved = resolve(path);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isCommitSha(value: string): boolean {
+  return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 }
 
 function samePath(left: string, right: string): boolean {
