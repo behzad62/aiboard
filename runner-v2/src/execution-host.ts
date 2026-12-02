@@ -88,6 +88,14 @@ import { sweepMarkedWindowsProcesses } from "./windows-job-process-host.js";
 const STREAMING_QUEUE_BYTES = 256 * 1024;
 const STREAMING_QUEUE_CHUNKS = 16;
 const STREAMING_FRAME_BYTES = 256 * 1024;
+/**
+ * Default record-inspection ceiling for streaming startup/close recovery.
+ * Long Builds keep settled historical launches and sessions as durable evidence
+ * (two rows per completed process), so the default bound comfortably exceeds
+ * multi-thousand-command runs while close() and recover() still fail closed if
+ * any unsettled record remains uninspected beyond the bound.
+ */
+export const DEFAULT_STREAMING_RECOVERY_MAX_RECORDS = 16_384;
 
 export type ExecutionHostPlatform = "posix" | "windows";
 
@@ -104,6 +112,8 @@ export interface ExecutionHostOptions {
   readonly windowsJobSpare?: WindowsJobSpareOptions;
   readonly processHostFacts?: ProcessHostSemanticFacts;
   readonly streamingStoreOptions?: SqliteStreamingSessionStoreOptions;
+  /** Optional override for internal streaming recovery passes (construction rollback and close). */
+  readonly streamingRecoveryMaxRecords?: number;
   readonly streamingOutput?: Pick<
     StreamingRuntimeOptions["output"],
     "createEvidenceSpool" | "deliver"
@@ -300,6 +310,10 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
     throw new Error("ExecutionHost state must remain outside the project root.");
   }
   const platform = options.platform ?? (process.platform === "win32" ? "windows" : "posix");
+  const streamingRecoveryMaxRecords = options.streamingRecoveryMaxRecords ?? DEFAULT_STREAMING_RECOVERY_MAX_RECORDS;
+  if (!Number.isSafeInteger(streamingRecoveryMaxRecords) || streamingRecoveryMaxRecords < 1) {
+    throw new Error("ExecutionHost streamingRecoveryMaxRecords must be a positive integer.");
+  }
   const ambientEnvironment = snapshotFilteredEnvironment(
     options.ambientEnvironment ?? {},
   );
@@ -414,6 +428,7 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
           windowsJobHost: transient ? transient.windowsJobHost : windowsJobHost,
           platform,
           streamingStoreOptions: options.streamingStoreOptions,
+          streamingRecoveryMaxRecords,
           streamingOutput: options.streamingOutput,
           cleanupFault: options.cleanupFault,
           ...(options.escapeSweep ? { escapeSweep: options.escapeSweep } : {}),
@@ -503,6 +518,7 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
             runtimeRoot: join(root, "runtime"), permissionProfile: input.permissionProfile,
             capabilityContractDigest: digest, capabilitiesConfig: input.capabilitiesConfig,
             ambientEnvironment, artifacts: new ArtifactStore(join(root, "artifacts")), managedProcesses: queryProcesses, windowsJobHost, platform,
+            streamingRecoveryMaxRecords,
             resolveWindowsFacts: async () => {
               if (options.processHostFacts) return options.processHostFacts;
               return await (windowsFactsPromise ??= probeProcessHostSemantics({
@@ -705,6 +721,7 @@ interface CreateRunBindingInput {
   readonly windowsJobHost: WindowsJobProcessHost;
   readonly platform: ExecutionHostPlatform;
   readonly streamingStoreOptions?: SqliteStreamingSessionStoreOptions;
+  readonly streamingRecoveryMaxRecords: number;
   readonly streamingOutput?: Pick<
     StreamingRuntimeOptions["output"],
     "createEvidenceSpool" | "deliver"
@@ -881,7 +898,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
       const runtime = getStreamingGraph().runtime;
       const failures: unknown[] = [];
       const recover = async () => {
-        const recovery = await runtime.reconcileStartup({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
+        const recovery = await runtime.reconcileStartup({ maxRecords: input.streamingRecoveryMaxRecords, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS });
         for (const entry of recovery.outcomes) if (entry.disposition !== "cleaned") failures.push(new Error(`Streaming launch ${entry.launchId} remains ${entry.disposition}.`));
         for (const entry of recovery.sessionOutcomes) if (!["reattached", "cleanup_released"].includes(entry.disposition)) failures.push(new Error(`Streaming session ${entry.sessionId} remains ${entry.disposition}.`));
         for (const entry of recovery.lateCleanupFailures) failures.push(new Error(`Streaming session ${entry.sessionId} cleanup remains ${entry.code}.`));
@@ -978,6 +995,29 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
           throw new Error("ExecutionHost recovery bounds are invalid.");
         }
         const streaming = await streamingRuntime.reconcileStartup(recoveryInput);
+        if (streaming.processed >= recoveryInput.maxRecords) {
+          const inspectedLaunches = new Set(streaming.outcomes.map((entry) => entry.launchId));
+          const inspectedSessions = new Set(streaming.sessionOutcomes.map((entry) => entry.sessionId));
+          for (const launchId of streamingKernel.store.listHostLaunchIds()) {
+            const record = streamingKernel.store.readHostLaunch(launchId);
+            if (!record || record.state === "released") continue;
+            if (record.state === "handed_off") {
+              const paired = streamingKernel.store.readBySession(record.sessionId);
+              if (paired?.state === "released" || inspectedSessions.has(record.sessionId)) continue;
+              throw new Error(`Streaming launch ${launchId} paired session ${record.sessionId} remains uninspected beyond recovery bound ${recoveryInput.maxRecords} (${paired?.state ?? "missing"}).`);
+            }
+            if (!inspectedLaunches.has(launchId)) {
+              throw new Error(`Streaming launch ${launchId} remains uninspected beyond recovery bound ${recoveryInput.maxRecords} (${record.state}).`);
+            }
+          }
+          for (const sessionId of streamingKernel.store.listSessionIds()) {
+            const record = streamingKernel.store.readBySession(sessionId);
+            if (!record || record.state === "released") continue;
+            if (!inspectedSessions.has(sessionId)) {
+              throw new Error(`Streaming session ${sessionId} remains uninspected beyond recovery bound ${recoveryInput.maxRecords} (${record.state}).`);
+            }
+          }
+        }
         const subprocess = await subprocessKernel.runtime.reconcileStartup();
         subprocessResidue ??= inheritedSubprocessResidue(subprocessKernel.readOnlyStore);
         const isolationRecovery = await isolation.recoverOwnedLeases();
@@ -1311,7 +1351,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
             } else {
               try { await input.managedProcesses.stopRun(input.runId); } catch (error) { failures.push(error); }
               try {
-                consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
+                consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: input.streamingRecoveryMaxRecords, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
               } catch (error) { failures.push(error); }
               for (const sessionId of streamingKernel.store.listSessionIds()) {
                 if (streamingKernel.store.readBySession(sessionId)?.state === "released") continue;
@@ -1320,7 +1360,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
                 } catch (error) { failures.push(error); }
               }
               try {
-                consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: 1_024, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
+                consumeStreamingRecovery(await streamingRuntime.reconcileStartup({ maxRecords: input.streamingRecoveryMaxRecords, timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS }));
               } catch (error) { failures.push(error); }
               for (const sessionId of streamingKernel.store.listSessionIds()) {
                 const record = streamingKernel.store.readBySession(sessionId);

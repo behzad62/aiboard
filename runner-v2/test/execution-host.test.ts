@@ -54,7 +54,7 @@ test("ExecutionHost close conjunction retains a pre-adoption unknown launch and 
 });
 
 test("ExecutionHost close conjunction independently checks launches beyond bounded recovery", async () => {
-  const fixture = await closeConjunctionFixture(1_025);
+  const fixture = await closeConjunctionFixture(1_025, 1_024);
   try {
     fixture.prepare("a-0000");
     fixture.releaseSyntheticLaunch("a-0000");
@@ -65,6 +65,23 @@ test("ExecutionHost close conjunction independently checks launches beyond bound
     assert.deepEqual(fixture.host.activeRunIds(), [fixture.runId]);
     fixture.releaseSyntheticLaunch("z-uninspected");
     await fixture.host.close();
+  } finally { await fixture.close(); }
+});
+
+test("ExecutionHost default recovery cleans launches past 1024 settled rows and recover() fails closed when unsettled rows exceed maxRecords", async () => {
+  const fixture = await closeConjunctionFixture(256);
+  try {
+    fixture.prepare("a-0000");
+    fixture.releaseSyntheticLaunch("a-0000");
+    fixture.seedReleasedPrefix(1_050);
+    fixture.prepare("z-tail");
+    await assert.rejects(
+      fixture.binding.recover({ maxRecords: 4, timeoutMs: 1_000 }),
+      /remains uninspected beyond recovery bound 4/,
+    );
+    assert.equal(fixture.binding.streamingState.readHostLaunch("z-tail")?.state, "prepared");
+    await fixture.host.close();
+    assert.deepEqual(fixture.host.activeRunIds(), []);
   } finally { await fixture.close(); }
 });
 
@@ -99,7 +116,7 @@ for (const missing of [false, true]) {
   });
 }
 
-async function closeConjunctionFixture(maxHostLaunchRecords = 256) {
+async function closeConjunctionFixture(maxHostLaunchRecords = 256, streamingRecoveryMaxRecords?: number) {
   const root = resolve(tmpdir(), `c2-close-${randomUUID()}`);
   console.log(JSON.stringify({ fixture: "c2-close-conjunction", event: "planned", root }));
   await mkdir(root);
@@ -118,6 +135,7 @@ async function closeConjunctionFixture(maxHostLaunchRecords = 256) {
   const host = createExecutionHost({ projectRoot: project, stateDirectory: state,
     artifacts: new ArtifactStore(join(state, "artifacts")), platform: "posix",
     streamingStoreOptions: { maxHostLaunchRecords },
+    ...(streamingRecoveryMaxRecords !== undefined ? { streamingRecoveryMaxRecords } : {}),
   });
   const binding = await host.bindRun(runBinding(runId, "a"));
   const transition = (launchId: string, type: string, extra: Record<string, unknown> = {}) => {

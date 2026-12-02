@@ -428,6 +428,138 @@ export interface SqliteStreamingSessionStoreOptions extends StreamingSessionStor
 const STORE_WRITER = Symbol("streaming-session-store-writer");
 const KERNEL_WRITER = Symbol("streaming-session-kernel-writer");
 
+interface SqliteSignedRow {
+  readonly record_json: string;
+  readonly integrity: string;
+  readonly revision: number;
+}
+
+function verifySqliteStreamingSessionRow(
+  sessionId: string,
+  row: SqliteSignedRow,
+  integrityKey: Uint8Array,
+): Readonly<StreamingSessionRecord> {
+  const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
+  const expected = Buffer.from(row.integrity, "hex");
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) {
+    throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record integrity failed.");
+  }
+  try {
+    const parsed = parseStreamingSessionRecord(JSON.parse(row.record_json));
+    if (parsed.sessionId !== sessionId) {
+      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record id is corrupt.");
+    }
+    if (parsed.revision !== row.revision) {
+      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record revision is corrupt.");
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof StreamingSessionStoreError) throw error;
+    throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record is corrupt.");
+  }
+}
+
+function verifySqliteHostLaunchRow(
+  launchId: string,
+  row: SqliteSignedRow,
+  integrityKey: Uint8Array,
+): Readonly<HostLaunchRecord> {
+  const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
+  const expected = Buffer.from(row.integrity, "hex");
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) {
+    throw new StreamingSessionStoreError("invalid_record", "Host launch integrity failed.");
+  }
+  const parsed = parseHostLaunchRecord(JSON.parse(row.record_json));
+  if (parsed.launchId !== launchId) {
+    throw new StreamingSessionStoreError("invalid_record", "Host launch id is corrupt.");
+  }
+  if (parsed.revision !== row.revision) {
+    throw new StreamingSessionStoreError("invalid_record", "Host launch revision is corrupt.");
+  }
+  return parsed;
+}
+
+function isActiveStreamingSession(record: Readonly<StreamingSessionRecord>): boolean {
+  return record.state !== "released";
+}
+
+function countActiveStreamingSessions(records: Iterable<Readonly<StreamingSessionRecord>>): number {
+  let active = 0;
+  for (const record of records) {
+    if (isActiveStreamingSession(record)) active += 1;
+  }
+  return active;
+}
+
+function countActiveHostLaunches(
+  records: Iterable<Readonly<HostLaunchRecord>>,
+  readSession: (sessionId: string) => Readonly<StreamingSessionRecord> | undefined,
+): number {
+  let active = 0;
+  for (const record of records) {
+    if (record.state === "released") continue;
+    if (record.state === "handed_off") {
+      const pairedSession = readSession(record.sessionId);
+      assertHostSessionIdentity(record, pairedSession);
+      if (pairedSession?.state === "released") continue;
+    }
+    active += 1;
+  }
+  return active;
+}
+
+function countActiveSqliteStreamingSessions(
+  database: DatabaseSync,
+  integrityKey: Uint8Array,
+): number {
+  const rows = database.prepare(
+    "SELECT session_id, record_json, integrity, revision FROM streaming_sessions",
+  ).all() as unknown as Array<SqliteSignedRow & { readonly session_id: string }>;
+  let active = 0;
+  for (const row of rows) {
+    const record = verifySqliteStreamingSessionRow(row.session_id, row, integrityKey);
+    if (isActiveStreamingSession(record)) active += 1;
+  }
+  return active;
+}
+
+function countActiveSqliteHostLaunches(
+  database: DatabaseSync,
+  integrityKey: Uint8Array,
+): number {
+  const launchRows = database.prepare(
+    "SELECT launch_id, record_json, integrity, revision FROM streaming_host_launches",
+  ).all() as unknown as Array<SqliteSignedRow & { readonly launch_id: string }>;
+  let sessionsById: Map<string, Readonly<StreamingSessionRecord>> | undefined;
+  const readPairedSession = (sessionId: string): Readonly<StreamingSessionRecord> | undefined => {
+    if (!sessionsById) {
+      sessionsById = new Map();
+      const sessionRows = database.prepare(
+        "SELECT session_id, record_json, integrity, revision FROM streaming_sessions",
+      ).all() as unknown as Array<SqliteSignedRow & { readonly session_id: string }>;
+      for (const sessionRow of sessionRows) {
+        sessionsById.set(
+          sessionRow.session_id,
+          verifySqliteStreamingSessionRow(sessionRow.session_id, sessionRow, integrityKey),
+        );
+      }
+    }
+    return sessionsById.get(sessionId);
+  };
+  let active = 0;
+  for (const row of launchRows) {
+    const record = verifySqliteHostLaunchRow(row.launch_id, row, integrityKey);
+    if (record.state === "released") continue;
+    if (record.state === "handed_off") {
+      const pairedSession = readPairedSession(record.sessionId);
+      assertHostSessionIdentity(record, pairedSession);
+      if (pairedSession?.state === "released") continue;
+    }
+    active += 1;
+  }
+  return active;
+}
+
 export function createInMemoryStreamingSessionStore(
   options: StreamingSessionStoreOptions = {},
 ): StreamingSessionStoreKernel {
@@ -464,7 +596,7 @@ export function createInMemoryStreamingSessionStore(
         }
         return Object.freeze({ record: cloneRecord(existing), won: false });
       }
-      if (records.size >= maxRecords) {
+      if (countActiveStreamingSessions(records.values()) >= maxRecords) {
         throw new StreamingSessionStoreError(
           "capacity_exceeded",
           "Streaming session capacity is full; active ownership was retained.",
@@ -558,23 +690,9 @@ export function openSqliteStreamingSessionStore(
   const read = (sessionId: string): Readonly<StreamingSessionRecord> | undefined => {
     const row = database.prepare(
       "SELECT record_json, integrity, revision FROM streaming_sessions WHERE session_id = ?",
-    ).get(sessionId) as { record_json: string; integrity: string; revision: number } | undefined;
+    ).get(sessionId) as SqliteSignedRow | undefined;
     if (!row) return undefined;
-    const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
-    const expected = Buffer.from(row.integrity, "hex");
-    if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) {
-      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record integrity failed.");
-    }
-    try {
-      const parsed = parseStreamingSessionRecord(JSON.parse(row.record_json));
-      if (parsed.revision !== row.revision) {
-        throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record revision is corrupt.");
-      }
-      return parsed;
-    } catch (error) {
-      if (error instanceof StreamingSessionStoreError) throw error;
-      throw new StreamingSessionStoreError("invalid_record", "Streaming session durable record is corrupt.");
-    }
+    return verifySqliteStreamingSessionRow(sessionId, row, integrityKey);
   };
   const writer: StreamingSessionStoreWriter = Object.freeze({
     claim(record: unknown) {
@@ -594,17 +712,32 @@ export function openSqliteStreamingSessionStore(
         "SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_sessions) < ?",
       ).run(sessionId, recordJson, integrity, parsed.revision, maxRecords) as { changes?: number };
       if (result.changes === 1) return Object.freeze({ record: cloneRecord(parsed), won: true });
-      const existing = read(sessionId);
-      if (existing) {
-        if (!sameStreamingSessionIdentity(existing, parsed)) {
-          throw new StreamingSessionStoreError(
-            "identity_conflict",
-            "Streaming session id belongs to a different immutable authority.",
-          );
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = read(sessionId);
+        if (existing) {
+          if (!sameStreamingSessionIdentity(existing, parsed)) {
+            throw new StreamingSessionStoreError(
+              "identity_conflict",
+              "Streaming session id belongs to a different immutable authority.",
+            );
+          }
+          database.exec("COMMIT");
+          return Object.freeze({ record: cloneRecord(existing), won: false });
         }
-        return Object.freeze({ record: cloneRecord(existing), won: false });
+        // Capacity bounds active/unsettled ownership; settled ("released") historical rows remain intact without blocking new sessions.
+        if (countActiveSqliteStreamingSessions(database, integrityKey) >= maxRecords) {
+          throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; active ownership was retained.");
+        }
+        database.prepare(
+          "INSERT INTO streaming_sessions (session_id, record_json, integrity, revision) VALUES (?, ?, ?, ?)",
+        ).run(sessionId, recordJson, integrity, parsed.revision);
+        database.exec("COMMIT");
+        return Object.freeze({ record: cloneRecord(parsed), won: true });
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
       }
-      throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; active ownership was retained.");
     },
     apply(command: unknown) {
       if (readOnly) throw new StreamingSessionStoreError("invalid_record", "Streaming session store is read-only.");
@@ -663,7 +796,7 @@ export function openSqliteStreamingSessionStore(
   const kernel = { store } as StreamingSessionStoreKernel;
   Object.defineProperty(kernel, STORE_WRITER, { value: writer });
   Object.defineProperty(kernel, KERNEL_WRITER, {
-    value: createSqliteHostLaunchWriter(database, integrityKey, writer, maxHostLaunchRecords, maxRecords, maxOutputCheckpointRecords, readOnly, options.adoptionFault, read),
+    value: createSqliteHostLaunchWriter(database, integrityKey, writer, read, maxHostLaunchRecords, maxRecords, maxOutputCheckpointRecords, readOnly, options.adoptionFault),
   });
   return Object.freeze(kernel);
 }
@@ -2650,11 +2783,14 @@ function adoptedTakeoverCommand(command: unknown): Record<string, unknown> {
 }
 
 function readSqliteOutputCheckpoint(database: DatabaseSync, integrityKey: Uint8Array, sessionId: string): Readonly<OutputCheckpointRecord> | undefined {
-  const row = database.prepare("SELECT record_json, integrity, revision FROM streaming_output_checkpoints WHERE session_id = ?").get(sessionId) as { record_json: string; integrity: string; revision: number } | undefined;
+  const row = database.prepare("SELECT record_json, integrity, revision FROM streaming_output_checkpoints WHERE session_id = ?").get(sessionId) as SqliteSignedRow | undefined;
   if (!row) return undefined;
   const actual = createHmac("sha256", integrityKey).update(row.record_json).digest(); const expected = Buffer.from(row.integrity, "hex");
   if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint integrity failed.");
-  const parsed = parseOutputCheckpointRecord(JSON.parse(row.record_json)); if (parsed.revision !== row.revision) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint revision is corrupt."); return parsed;
+  const parsed = parseOutputCheckpointRecord(JSON.parse(row.record_json));
+  if (parsed.sessionId !== sessionId) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint id is corrupt.");
+  if (parsed.revision !== row.revision) throw new StreamingSessionStoreError("invalid_record", "Output checkpoint revision is corrupt.");
+  return parsed;
 }
 
 function createHostLaunchWriter(
@@ -2676,7 +2812,9 @@ function createHostLaunchWriter(
         if (canonicalJson(existing) !== canonicalJson(parsed)) throw new StreamingSessionStoreError("identity_conflict", "Host launch identity conflicts.");
         return Object.freeze({ record: cloneHostLaunchRecord(existing), won: false });
       }
-      if (records.size >= capacity) throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
+      if (countActiveHostLaunches(records.values(), (sessionId) => sessions.get(sessionId)) >= capacity) {
+        throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
+      }
       records.set(parsed.launchId, parsed);
       return Object.freeze({ record: cloneHostLaunchRecord(parsed), won: true });
     },
@@ -2711,7 +2849,9 @@ function createHostLaunchWriter(
         if (handed.state !== "handed_off") throw new StreamingSessionStoreError("invalid_state", "Adoption pair is impossible.");
         return Object.freeze({ launch: cloneHostLaunchRecord(handed), session: cloneRecord(existing) });
       }
-      if (sessions.size >= sessionCapacity) throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; host ownership was retained.");
+      if (countActiveStreamingSessions(sessions.values()) >= sessionCapacity) {
+        throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; host ownership was retained.");
+      }
       const handed = handoffHostLaunch(launch, input.at);
       sessions.set(session.sessionId, session);
       records.set(launch.launchId, handed);
@@ -2790,12 +2930,12 @@ function createSqliteHostLaunchWriter(
   database: DatabaseSync,
   integrityKey: Uint8Array,
   sessionWriter: StreamingSessionStoreWriter,
+  readSession: (sessionId: string) => Readonly<StreamingSessionRecord> | undefined,
   capacity: number,
   sessionCapacity: number,
   outputCapacity: number,
   readOnly: boolean,
   adoptionFault?: SqliteStreamingSessionStoreOptions["adoptionFault"],
-  readSession?: (sessionId: string) => Readonly<StreamingSessionRecord> | undefined,
 ): StreamingSessionKernelWriter {
   return Object.freeze({
     ...sessionWriter,
@@ -2808,12 +2948,25 @@ function createSqliteHostLaunchWriter(
       const result = database.prepare("INSERT OR IGNORE INTO streaming_host_launches (launch_id, record_json, integrity, revision) SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_host_launches) < ?")
         .run(parsed.launchId, json, integrity, parsed.revision, capacity) as { changes?: number };
       if (result.changes === 1) return Object.freeze({ record: cloneHostLaunchRecord(parsed), won: true });
-      const existing = readSqliteHostLaunch(database, integrityKey, parsed.launchId);
-      if (existing) {
-        if (canonicalJson(existing) !== canonicalJson(parsed)) throw new StreamingSessionStoreError("identity_conflict", "Host launch identity conflicts.");
-        return Object.freeze({ record: cloneHostLaunchRecord(existing), won: false });
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = readSqliteHostLaunch(database, integrityKey, parsed.launchId);
+        if (existing) {
+          if (canonicalJson(existing) !== canonicalJson(parsed)) throw new StreamingSessionStoreError("identity_conflict", "Host launch identity conflicts.");
+          database.exec("COMMIT");
+          return Object.freeze({ record: cloneHostLaunchRecord(existing), won: false });
+        }
+        if (countActiveSqliteHostLaunches(database, integrityKey) >= capacity) {
+          throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
+        }
+        database.prepare("INSERT INTO streaming_host_launches (launch_id, record_json, integrity, revision) VALUES (?, ?, ?, ?)")
+          .run(parsed.launchId, json, integrity, parsed.revision);
+        database.exec("COMMIT");
+        return Object.freeze({ record: cloneHostLaunchRecord(parsed), won: true });
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
       }
-      throw new StreamingSessionStoreError("capacity_exceeded", "Host launch capacity is full.");
     },
     transitionLaunch(command: unknown) {
       if (readOnly) throw new StreamingSessionStoreError("invalid_record", "Streaming session store is read-only.");
@@ -2847,24 +3000,34 @@ function createSqliteHostLaunchWriter(
         const durableLaunch = readSqliteHostLaunch(database, integrityKey, input.launchId);
         if (durableLaunch?.state === "handed_off") {
           assertAdoptionPair(durableLaunch, session);
-          const row = database.prepare("SELECT record_json FROM streaming_sessions WHERE session_id = ?").get(session.sessionId) as { record_json: string } | undefined;
-          if (!row || canonicalJson(parseStreamingSessionRecord(JSON.parse(row.record_json))) !== canonicalJson(session)) throw new StreamingSessionStoreError("identity_conflict", "Handed-off adoption pair is corrupt.");
+          const existingSession = readSession(session.sessionId);
+          if (!existingSession || canonicalJson(existingSession) !== canonicalJson(session)) {
+            throw new StreamingSessionStoreError("identity_conflict", "Handed-off adoption pair is corrupt.");
+          }
           database.exec("COMMIT"); committed = true;
-          return Object.freeze({ launch: cloneHostLaunchRecord(durableLaunch), session: cloneRecord(session) });
+          return Object.freeze({ launch: cloneHostLaunchRecord(durableLaunch), session: cloneRecord(existingSession) });
         }
         const launch = requiredAdoptionLaunch(durableLaunch, input);
         assertAdoptionPair(launch, session);
         assertAdoptionOutput(session, readSqliteOutputCheckpoint(database, integrityKey, session.sessionId));
+        const existingSession = readSession(session.sessionId);
+        if (existingSession) {
+          if (canonicalJson(existingSession) !== canonicalJson(session)) {
+            throw new StreamingSessionStoreError("identity_conflict", "Session collision retained host ownership.");
+          }
+          throw new StreamingSessionStoreError("invalid_state", "Adoption pair is impossible.");
+        }
+        const totalSessions = (database.prepare("SELECT COUNT(*) AS count FROM streaming_sessions").get() as { count: number }).count;
+        if (totalSessions >= sessionCapacity && countActiveSqliteStreamingSessions(database, integrityKey) >= sessionCapacity) {
+          throw new StreamingSessionStoreError("capacity_exceeded", "Streaming session capacity is full; host ownership was retained.");
+        }
         const sessionJson = JSON.stringify(session);
         const sessionIntegrity = createHmac("sha256", integrityKey).update(sessionJson).digest("hex");
         adoptionFault?.("before_session_insert");
-        const inserted = database.prepare("INSERT OR IGNORE INTO streaming_sessions (session_id, record_json, integrity, revision) SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_sessions) < ?")
-          .run(session.sessionId, sessionJson, sessionIntegrity, session.revision, sessionCapacity) as { changes?: number };
+        const inserted = database.prepare("INSERT INTO streaming_sessions (session_id, record_json, integrity, revision) VALUES (?, ?, ?, ?)")
+          .run(session.sessionId, sessionJson, sessionIntegrity, session.revision) as { changes?: number };
+        if (inserted.changes !== 1) throw new StreamingSessionStoreError("identity_conflict", "Session collision retained host ownership.");
         adoptionFault?.("after_session_insert");
-        if (inserted.changes !== 1) {
-          const row = database.prepare("SELECT record_json FROM streaming_sessions WHERE session_id = ?").get(session.sessionId) as { record_json: string } | undefined;
-          if (!row || canonicalJson(parseStreamingSessionRecord(JSON.parse(row.record_json))) !== canonicalJson(session)) throw new StreamingSessionStoreError("identity_conflict", "Session collision retained host ownership.");
-        }
         const handed = handoffHostLaunch(launch, input.at);
         const launchJson = JSON.stringify(handed);
         const launchIntegrity = createHmac("sha256", integrityKey).update(launchJson).digest("hex");
@@ -2929,7 +3092,7 @@ function createSqliteHostLaunchWriter(
       try {
         const current = readSqliteHostLaunch(database, integrityKey, launchId);
         const existing = readSqliteOutputCheckpoint(database, integrityKey, parsed.sessionId);
-        const host = bootstrapHostCleanupCheckpoint(current, input, parsed, existing, Boolean(readSession?.(parsed.sessionId)));
+        const host = bootstrapHostCleanupCheckpoint(current, input, parsed, existing, Boolean(readSession(parsed.sessionId)));
         if (existing) { database.exec("COMMIT"); return Object.freeze({ host: cloneHostLaunchRecord(host), record: cloneOutputCheckpoint(existing), won: false }); }
         const outputJson = JSON.stringify(parsed); const outputIntegrity = createHmac("sha256", integrityKey).update(outputJson).digest("hex");
         const inserted = database.prepare("INSERT INTO streaming_output_checkpoints (session_id, record_json, integrity, revision) SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM streaming_output_checkpoints) < ?").run(parsed.sessionId, outputJson, outputIntegrity, parsed.revision, outputCapacity) as { changes?: number };
@@ -2960,7 +3123,7 @@ function createSqliteHostLaunchWriter(
       database.exec("BEGIN IMMEDIATE");
       try {
       const current = readSqliteOutputCheckpoint(database, integrityKey, sessionId);
-      const session = readSession?.(sessionId);
+      const session = readSession(sessionId);
       const host = typeof input.launchId === "string" ? readSqliteHostLaunch(database, integrityKey, input.launchId) : undefined;
       const nextHost = outputDeletionDestination(current, input, session, host);
       if (!current) { database.exec("COMMIT"); return; }
@@ -2995,14 +3158,9 @@ function createSqliteHostLaunchWriter(
 
 function readSqliteHostLaunch(database: DatabaseSync, integrityKey: Uint8Array, launchId: string): Readonly<HostLaunchRecord> | undefined {
   const row = database.prepare("SELECT record_json, integrity, revision FROM streaming_host_launches WHERE launch_id = ?")
-    .get(launchId) as { record_json: string; integrity: string; revision: number } | undefined;
+    .get(launchId) as SqliteSignedRow | undefined;
   if (!row) return undefined;
-  const actual = createHmac("sha256", integrityKey).update(row.record_json).digest();
-  const expected = Buffer.from(row.integrity, "hex");
-  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) throw new StreamingSessionStoreError("invalid_record", "Host launch integrity failed.");
-  const parsed = parseHostLaunchRecord(JSON.parse(row.record_json));
-  if (parsed.revision !== row.revision) throw new StreamingSessionStoreError("invalid_record", "Host launch revision is corrupt.");
-  return parsed;
+  return verifySqliteHostLaunchRow(launchId, row, integrityKey);
 }
 
 function hostCleanupBootstrapCommand(command: unknown): Record<string, unknown> {

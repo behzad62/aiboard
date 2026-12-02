@@ -265,9 +265,10 @@ import {
   createExecutionGrantAuthority,
   type ExecutionGrantAuthority,
 } from "./execution-grants.js";
-import type {
-  ExecutionHost,
-  ExecutionHostRunBinding,
+import {
+  DEFAULT_STREAMING_RECOVERY_MAX_RECORDS,
+  type ExecutionHost,
+  type ExecutionHostRunBinding,
 } from "./execution-host.js";
 import type {
   McpConfigurationAttestation,
@@ -617,7 +618,7 @@ export class NativeBuildFactory {
         },
       );
       const hostRecovery = await executionHostBinding.recover({
-        maxRecords: 1_024,
+        maxRecords: DEFAULT_STREAMING_RECOVERY_MAX_RECORDS,
         timeoutMs: AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS,
       });
       assertIsolationRecoveryClear(hostRecovery.isolation);
