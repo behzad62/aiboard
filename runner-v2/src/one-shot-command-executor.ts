@@ -2,7 +2,15 @@ import {
   assertCurrentConsumedExecutionGrantClaims,
   MAX_EXECUTION_GRANT_TTL_MS,
 } from "./execution-grants.js";
-import { captureInstalledWorkspaceStateDigest, commandReuseKey, crossWorktreeCommandReuseKey, findReusableCommand, type CommandExecutionSnapshot } from "./command-evidence-reuse.js";
+import {
+  captureInstalledWorkspaceStateDigest,
+  commandReuseKey,
+  crossWorktreeCommandReuseKey,
+  findReusableCommand,
+  verifyDeterministicCrossWorktreeCommand,
+  type CommandExecutionSnapshot,
+  type DeterministicCommandContract,
+} from "./command-evidence-reuse.js";
 import type { EvidenceRecord, EvidenceStore } from "./evidence-store.js";
 import type { WorkingTreeIdentity } from "./command-evidence-identity.js";
 import { fingerprintChildEnvironment, unknownChildEnvironment, type ChildEnvironmentIdentity } from "./command-evidence-identity.js";
@@ -147,7 +155,13 @@ export interface OneShotCommandExecutor {
   execute(request: OneShotCommandRequest): Promise<OneShotCommandResult>;
 }
 
-export interface CommandEvidenceReuseAuthority { store: EvidenceStore; artifacts: ArtifactStore; captureTree: (cwd: string, request: OneShotCommandRequest) => Promise<WorkingTreeIdentity> }
+export interface CommandEvidenceReuseAuthority {
+  store: EvidenceStore;
+  artifacts: ArtifactStore;
+  captureTree: (cwd: string, request: OneShotCommandRequest) => Promise<WorkingTreeIdentity>;
+  /** Finding 1: Optional trusted host-declared deterministic command contracts for cross-worktree reuse. */
+  approvedCrossWorktreeContracts?: readonly DeterministicCommandContract[];
+}
 const REUSE_AUTHORITIES = new WeakMap<OneShotCommandExecutor, Map<string, CommandEvidenceReuseAuthority>>();
 const REUSE_DELEGATES = new WeakMap<OneShotCommandExecutor, OneShotCommandExecutor>();
 /** Trusted native composition: forward evidence-reuse bindings from a thin executor wrapper to its inner executor. */
@@ -367,13 +381,22 @@ export function createRuntimeBackedOneShotCommandExecutor(
                   request.context.toolName === "run_evidence_command" &&
                   (request.context.actor.role === "worker" || request.context.actor.role === "subagent");
                 if (allowCrossWorktree && tree.status === "known") {
-                  const installedStateDigest = await captureInstalledWorkspaceStateDigest(launchIntent.workingDirectory);
+                  const [installedStateDigest, verifiedCommand] = await Promise.all([
+                    captureInstalledWorkspaceStateDigest(launchIntent.workingDirectory),
+                    verifyDeterministicCrossWorktreeCommand(
+                      launchIntent.workingDirectory,
+                      launchIntent.executable,
+                      launchIntent.arguments,
+                      { approvedContracts: reuse.approvedCrossWorktreeContracts },
+                    ),
+                  ]);
                   crossWorktreeKey = crossWorktreeCommandReuseKey(
                     {...request, executable: launchIntent.executable, arguments: launchIntent.arguments},
                     tree,
                     childEnvironmentIdentity,
                     executionContext,
                     installedStateDigest,
+                    verifiedCommand,
                   );
                 }
                 if (!reuseKey) return undefined;

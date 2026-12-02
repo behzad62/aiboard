@@ -99,32 +99,73 @@ test("P1-3: per-invocation AIBOARD_PROCESS_MARK stays out of environmentDigest a
   }
 });
 
-test("Gap 3 (P1-3): allowlist classifies pure read-only commands vs unsafe/path-mutating commands fail-closed", () => {
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npm", ["run", "typecheck:runner-v2"]).eligible, true);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npm.cmd", ["run", "lint"]).eligible, true);
+test("Gap 3 / Finding 1 (P1-3): classification and async contract verification fail closed on script names, hooks, stateful tsconfig, and uncontracted tests", async (t) => {
+  const { verifyDeterministicCrossWorktreeCommand } = await import("../src/command-evidence-reuse.js");
+  // Sync gate: direct tsc --noEmit passes syntax gate; script names and uncontracted tests/eslint do NOT!
   assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["tsc", "--noEmit", "-p", "runner-v2/tsconfig.json"]).eligible, true);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["tsx", "--test", "--test-concurrency=1", "runner-v2/test/a.test.ts"]).eligible, true);
-  assert.equal(classifyDeterministicCrossWorktreeCommand(process.execPath, ["--test", "a.test.mjs"]).eligible, true);
+  assert.equal(classifyDeterministicCrossWorktreeCommand("npm", ["run", "typecheck:runner-v2"]).eligible, false);
+  assert.equal(classifyDeterministicCrossWorktreeCommand("npm.cmd", ["run", "lint"]).eligible, false);
+  assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["tsx", "--test", "--test-concurrency=1", "runner-v2/test/a.test.ts"]).eligible, false);
+  assert.equal(classifyDeterministicCrossWorktreeCommand(process.execPath, ["--test", "a.test.mjs"]).eligible, false);
+  assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["eslint", "src/a.ts"]).eligible, false);
+
+  // Explicit trusted contract unlocks strictly validated read-only command, while still rejecting unsafe flags
+  const contracts = [
+    { id: "pure-a", executable: "node" as const, arguments: ["--test", "a.test.mjs"] },
+    { id: "bad-contract", executable: "node" as const, arguments: ["--test", "--test-update-snapshots", "a.test.mjs"] },
+  ];
+  assert.equal(classifyDeterministicCrossWorktreeCommand(process.execPath, ["--test", "a.test.mjs"], { approvedContracts: contracts }).eligible, true);
+  assert.equal(classifyDeterministicCrossWorktreeCommand(process.execPath, ["--test", "--test-update-snapshots", "a.test.mjs"], { approvedContracts: contracts }).eligible, false);
 
   // Refusals: arbitrary scripts, mutating suffixes/flags, output files, absolute/drive-relative paths, parent traversal, non-node binaries
   assert.equal(classifyDeterministicCrossWorktreeCommand("npm", ["run", "build"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npm", ["run", "lint:fix"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npm", ["run", "check:write"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["tsc", "--noEmit", "false"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["tsc", "--noEmit", "--build"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["tsc", "--noEmit", "--watch"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["eslint", "--fix", "src/a.ts"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["eslint", "--cache", "src/a.ts"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("npx", ["eslint", "-oout.txt", "src/a.ts"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "--test-reporter-destination=out.xml", "a.test.mjs"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "--test-update-snapshots", "a.test.mjs"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "--watch", "a.test.mjs"]).eligible, false);
-  assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "-r", "./preload.js", "a.test.mjs"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "C:/abs/a.test.mjs"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "C:rel.test.mjs"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["--test", "../escape.test.mjs"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("node", ["-e", "console.log(1)"]).eligible, false);
   assert.equal(classifyDeterministicCrossWorktreeCommand("python", ["-m", "pytest"]).eligible, false);
+
+  // Async contract verification against real package.json & tsconfig.json files
+  const root = mkdtempSync(join(tmpdir(), "aiboard-finding1-contracts-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "tsconfig.base.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ extends: "./tsconfig.base.json", compilerOptions: { noEmit: true } }));
+  writeFileSync(join(root, "tsconfig.incremental.json"), JSON.stringify({ compilerOptions: { noEmit: true, incremental: true } }));
+  writeFileSync(join(root, "tsconfig.external.json"), JSON.stringify({ extends: "@tsconfig/node24/tsconfig.json", compilerOptions: { noEmit: true } }));
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      scripts: {
+        "typecheck:clean": "tsc -p tsconfig.json --noEmit",
+        "typecheck:misleading": "node mutate.mjs",
+        "typecheck:hooked": "tsc -p tsconfig.json --noEmit",
+        "pretypecheck:hooked": "node hook.mjs",
+        "typecheck:chained": "tsc -p tsconfig.json --noEmit && node extra.mjs",
+        "typecheck:inc": "tsc -p tsconfig.incremental.json --noEmit",
+        "lint": "eslint .",
+      },
+    }),
+  );
+
+  // Positive verified compiler contracts
+  const okDirect = await verifyDeterministicCrossWorktreeCommand(root, "npx", ["tsc", "--noEmit", "-p", "tsconfig.json"]);
+  assert.equal(okDirect.eligible, true, "verified non-incremental local tsconfig chain must be eligible");
+  assert.ok(okDirect.contractDigest);
+  const okNpm = await verifyDeterministicCrossWorktreeCommand(root, "npm", ["run", "typecheck:clean"]);
+  assert.equal(okNpm.eligible, true, "npm script literally running verified tsc --noEmit with zero hooks must be eligible");
+  assert.ok(okNpm.contractDigest);
+
+  // Negative fail-closed compiler/script rejections
+  assert.equal((await verifyDeterministicCrossWorktreeCommand(root, "npm", ["run", "typecheck:misleading"])).eligible, false, "misleading script name running arbitrary node script must be refused");
+  assert.equal((await verifyDeterministicCrossWorktreeCommand(root, "npm", ["run", "typecheck:hooked"])).eligible, false, "npm script with pre-hook must be refused");
+  assert.equal((await verifyDeterministicCrossWorktreeCommand(root, "npm", ["run", "typecheck:chained"])).eligible, false, "npm script with && shell chain must be refused");
+  assert.equal((await verifyDeterministicCrossWorktreeCommand(root, "npm", ["run", "typecheck:inc"])).eligible, false, "incremental tsconfig must be refused");
+  assert.equal((await verifyDeterministicCrossWorktreeCommand(root, "npm", ["run", "lint"])).eligible, false, "unverified eslint script must be refused");
+  assert.equal((await verifyDeterministicCrossWorktreeCommand(root, "npx", ["tsc", "--noEmit", "-p", "tsconfig.external.json"])).eligible, false, "external package tsconfig extends must fail closed");
 });
 
 test("Gap 3 (P1-3) end-to-end: deterministic command reuses safely across isolated Git worktrees (>50% eligible hit rate) and fails closed on tree change, freshExecution, or path-dependent output", async (t) => {
@@ -141,6 +182,10 @@ test("Gap 3 (P1-3) end-to-end: deterministic command reuses safely across isolat
   writeFileSync(
     join(project, "path-leaky.test.mjs"),
     "import test from 'node:test'; test('prints cwd', () => console.log('CWD=' + process.cwd()));\n",
+  );
+  writeFileSync(
+    join(project, "nondet.test.mjs"),
+    "import test from 'node:test'; test('nondet', () => console.log('RAND=' + Math.random() + ':' + Date.now()));\n",
   );
   writeFileSync(join(project, "package-lock.json"), JSON.stringify({ name: "fixture", lockfileVersion: 3 }));
   await runGit({ cwd: project, args: ["init"] });
@@ -186,6 +231,11 @@ test("Gap 3 (P1-3) end-to-end: deterministic command reuses safely across isolat
       captureTree: async (cwd) =>
         (await binding.git.workingTreeForCurrentCall?.(cwd)) ??
         (await workingTreeForRunner(binding.git.lifecycle("verification").run, cwd)),
+      // Explicit trusted host contracts for pure deterministic fixture tests (nondet.test.mjs is deliberately NOT contracted!)
+      approvedCrossWorktreeContracts: [
+        { id: "fixture-det", executable: "node", arguments: ["--test", "deterministic.test.mjs"] },
+        { id: "fixture-leak", executable: "node", arguments: ["--test", "path-leaky.test.mjs"] },
+      ],
     });
     const runTool = async (opts: {
       callId: string;
@@ -321,6 +371,28 @@ test("Gap 3 (P1-3) end-to-end: deterministic command reuses safely across isolat
       "command whose stdout contains its worktree path must NOT be reused in another worktree",
     );
 
+    // 6b. Uncontracted nondeterministic test MUST NEVER reuse across worktrees!
+    const rNondet1 = await runTool({
+      callId: "nondet-wt1",
+      sessionId: "sess-nondet-1",
+      taskId: "T-1",
+      workspacePath: wt1.path,
+      args: ["--test", "nondet.test.mjs"],
+    });
+    assert.equal(rNondet1.fact.kind === "command" ? rNondet1.fact.executionSnapshot?.crossWorktreeKey : "bad", undefined);
+    const rNondet3 = await runTool({
+      callId: "nondet-wt3",
+      sessionId: "sess-nondet-3",
+      taskId: "T-3",
+      workspacePath: wt3.path,
+      args: ["--test", "nondet.test.mjs"],
+    });
+    assert.equal(
+      rNondet3.fact.kind === "command" ? rNondet3.fact.reused_from : "bad",
+      undefined,
+      "uncontracted nondeterministic test must NOT reuse across worktrees",
+    );
+
     // 7. Timeout honesty: findReusableCommand refuses cross-worktree reuse if requestTimeoutMs is missing, NaN, or <= recorded durationMs
     const crossKey = r1.fact.executionSnapshot!.crossWorktreeKey!;
     assert.equal(
@@ -421,4 +493,59 @@ test("Gap 3 (P1-3) end-to-end: deterministic command reuses safely across isolat
     await host.close();
     evidence.close();
   }
+});
+
+test("Finding 1 (fail-closed reuse soundness): refuses unverifiable generated dirs, physical node_modules, misleading npm script names, and uncontracted arbitrary tests", async (t) => {
+  const { captureInstalledWorkspaceStateDigest } = await import("../src/command-evidence-reuse.js");
+  const root = mkdtempSync(join(tmpdir(), "aiboard-finding1-soundness-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Equal generated filenames (`dist/index.js`) with DIFFERING contents MUST fail closed (`undefined`)
+  const wtDistA = join(root, "wt-dist-a");
+  const wtDistB = join(root, "wt-dist-b");
+  mkdirSync(join(wtDistA, "dist"), { recursive: true });
+  mkdirSync(join(wtDistB, "dist"), { recursive: true });
+  writeFileSync(join(wtDistA, "dist", "index.js"), "export const v = 1;\n");
+  writeFileSync(join(wtDistB, "dist", "index.js"), "export const v = 2;\n");
+  const distDigestA = await captureInstalledWorkspaceStateDigest(wtDistA);
+  const distDigestB = await captureInstalledWorkspaceStateDigest(wtDistB);
+  assert.equal(distDigestA, undefined, "unverifiable generated dist/ directory must fail closed (undefined)");
+  assert.equal(distDigestB, undefined, "unverifiable generated dist/ directory must fail closed (undefined)");
+
+  // 2. Physical node_modules with identical .package-lock.json and identical entry count but differing file contents MUST fail closed (`undefined`)
+  const wtNmA = join(root, "wt-nm-a");
+  const wtNmB = join(root, "wt-nm-b");
+  mkdirSync(join(wtNmA, "node_modules", "dep"), { recursive: true });
+  mkdirSync(join(wtNmB, "node_modules", "dep"), { recursive: true });
+  const hiddenLock = JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/dep": { version: "1.0.0" } } });
+  writeFileSync(join(wtNmA, "node_modules", ".package-lock.json"), hiddenLock);
+  writeFileSync(join(wtNmB, "node_modules", ".package-lock.json"), hiddenLock);
+  writeFileSync(join(wtNmA, "node_modules", "dep", "index.js"), "module.exports = 1;\n");
+  writeFileSync(join(wtNmB, "node_modules", "dep", "index.js"), "module.exports = 2;\n");
+  const nmDigestA = await captureInstalledWorkspaceStateDigest(wtNmA);
+  const nmDigestB = await captureInstalledWorkspaceStateDigest(wtNmB);
+  assert.equal(nmDigestA, undefined, "physical per-worktree node_modules must fail closed (cannot prove deep content identity from lock+count)");
+  assert.equal(nmDigestB, undefined, "physical per-worktree node_modules must fail closed");
+
+  // 3. Script names alone (`npm run typecheck`, `npm run lint`, `npm run check`) and arbitrary `node --test` MUST NOT be classified eligible without verified contract!
+  assert.equal(
+    classifyDeterministicCrossWorktreeCommand("npm", ["run", "typecheck"]).eligible,
+    false,
+    "npm script name alone is not proof of read-only deterministic semantics",
+  );
+  assert.equal(
+    classifyDeterministicCrossWorktreeCommand("npm", ["run", "lint"]).eligible,
+    false,
+    "npm lint script name alone is not proof of read-only deterministic semantics",
+  );
+  assert.equal(
+    classifyDeterministicCrossWorktreeCommand("node", ["--test", "arbitrary-nondet.test.mjs"]).eligible,
+    false,
+    "arbitrary uncontracted node --test file must not be assumed deterministic",
+  );
+  assert.equal(
+    classifyDeterministicCrossWorktreeCommand("npx", ["tsx", "--test", "runner-v2/test/arbitrary.test.ts"]).eligible,
+    false,
+    "arbitrary uncontracted tsx --test file must not be assumed deterministic",
+  );
 });

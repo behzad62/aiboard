@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ArtifactStore } from "./artifact-store.js";
 import type { ChildEnvironmentIdentity, WorkingTreeIdentity } from "./command-evidence-identity.js";
@@ -11,36 +11,33 @@ import type { OneShotCommandRequest, OneShotCommandResult } from "./one-shot-com
 export interface CommandExecutionSnapshot {
   readonly key: string;
   /**
-   * Gap 3 (P1-3): canonical repo-root deterministic reuse key for explicitly allowlisted
-   * read-only verification commands (e.g., typecheck, lint, relative-path node/tsx --test).
-   * Never populated for arbitrary commands, mutating/output-writing flags, or unknown identity.
+   * Gap 3 / Finding 1 (P1-3): canonical repo-root deterministic reuse key for
+   * contract-verified read-only verification commands (verified `tsc --noEmit`
+   * config chain or explicitly host-approved deterministic command contracts).
+   * Never populated for unverified script names, arbitrary tests, physical
+   * per-worktree `node_modules`, unverifiable generated dirs, or unknown identity.
    */
   readonly crossWorktreeKey?: string;
   readonly process: GenericProcessResult;
 }
 
+/**
+ * Trusted host-declared deterministic command contract (never model-authored).
+ * Required before cross-worktree reuse may consider non-compiler commands (such
+ * as explicitly pure unit test suites).
+ */
+export interface DeterministicCommandContract {
+  readonly id: string;
+  readonly executable: "node" | "npm" | "npx";
+  readonly arguments: readonly string[];
+}
+
 export interface DeterministicCommandClassification {
   readonly eligible: boolean;
   readonly canonicalExecutable?: "node" | "npm" | "npx";
+  readonly contractDigest?: string;
   readonly reason: string;
 }
-
-const MUTATING_NPM_SCRIPT_SEGMENTS = new Set([
-  "fix",
-  "write",
-  "update",
-  "format",
-  "fmt",
-  "build",
-  "emit",
-  "clean",
-  "gen",
-  "generate",
-  "install",
-  "publish",
-  "deploy",
-  "migrate",
-]);
 
 const ALLOWLISTED_TSC_FLAGS = new Set([
   "--noEmit",
@@ -60,6 +57,28 @@ const ALLOWLISTED_ESLINT_BOOLEAN_FLAGS = new Set([
 ]);
 
 const ALLOWLISTED_TEST_REPORTERS = new Set(["spec", "tap", "dot"]);
+
+const UNVERIFIABLE_GENERATED_DIRS = [
+  "dist",
+  "build",
+  "out",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  ".cache",
+  "coverage",
+  ".nyc_output",
+] as const;
+
+const STATEFUL_CACHE_FILES = [
+  "tsconfig.tsbuildinfo",
+  "runner-v2/tsconfig.tsbuildinfo",
+  ".eslintcache",
+] as const;
+
+const MAX_ENV_FILE_BYTES = 1_048_576;
+const MAX_TSCONFIG_EXTENDS_DEPTH = 8;
 
 function canonicalDeterministicExecutable(executable: string): "node" | "npm" | "npx" | undefined {
   const base = executable.replace(/^.*[\\/]/, "").toLowerCase();
@@ -109,8 +128,9 @@ function validateNodeTestArgs(rest: readonly string[]): string | undefined {
   return targetCount > 0 ? undefined : "missing_test_targets";
 }
 
-function validateTscNoEmitArgs(rest: readonly string[]): string | undefined {
+function validateTscNoEmitArgs(rest: readonly string[]): { readonly issue?: string; readonly projectPath: string } {
   let sawNoEmit = false;
+  let projectPath = "tsconfig.json";
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]!;
     if (arg === "--noEmit") {
@@ -120,7 +140,7 @@ function validateTscNoEmitArgs(rest: readonly string[]): string | undefined {
         if (next.toLowerCase() === "true") {
           i += 1;
         } else {
-          return "tsc_noemit_non_true_value";
+          return { issue: "tsc_noemit_non_true_value", projectPath };
         }
       }
       sawNoEmit = true;
@@ -128,22 +148,25 @@ function validateTscNoEmitArgs(rest: readonly string[]): string | undefined {
     }
     if (arg === "-p" || arg === "--project") {
       const next = rest[i + 1];
-      if (!next || next.startsWith("-") || !/\.json$/i.test(next)) return "tsc_invalid_project_arg";
+      if (!next || next.startsWith("-") || !/\.json$/i.test(next)) {
+        return { issue: "tsc_invalid_project_arg", projectPath };
+      }
+      projectPath = next;
       i += 1;
       continue;
     }
     if (arg === "--pretty") {
       const next = rest[i + 1];
       if (next !== undefined && !next.startsWith("-")) {
-        if (next !== "true" && next !== "false") return "tsc_invalid_pretty_arg";
+        if (next !== "true" && next !== "false") return { issue: "tsc_invalid_pretty_arg", projectPath };
         i += 1;
       }
       continue;
     }
     if (ALLOWLISTED_TSC_FLAGS.has(arg)) continue;
-    return `disallowed_tsc_flag:${arg}`;
+    return { issue: `disallowed_tsc_flag:${arg}`, projectPath };
   }
-  return sawNoEmit ? undefined : "tsc_missing_noemit";
+  return sawNoEmit ? { projectPath } : { issue: "tsc_missing_noemit", projectPath };
 }
 
 function validateEslintReadOnlyArgs(rest: readonly string[]): string | undefined {
@@ -167,14 +190,46 @@ function validateEslintReadOnlyArgs(rest: readonly string[]): string | undefined
   return targetCount > 0 ? undefined : "eslint_missing_targets";
 }
 
+function findMatchingApprovedContract(
+  canonical: "node" | "npm" | "npx",
+  args: readonly string[],
+  approvedContracts?: readonly DeterministicCommandContract[],
+): DeterministicCommandContract | undefined {
+  if (!approvedContracts || approvedContracts.length === 0) return undefined;
+  return approvedContracts.find(
+    (contract) =>
+      contract.executable === canonical &&
+      contract.arguments.length === args.length &&
+      contract.arguments.every((value, idx) => value === args[idx]),
+  );
+}
+
+function validateContractArgs(canonical: "node" | "npm" | "npx", args: readonly string[]): string | undefined {
+  if (canonical === "node") {
+    return args[0] === "--test" ? validateNodeTestArgs(args.slice(1)) : "node_contract_not_test";
+  }
+  if (canonical === "npx") {
+    if (args[0] === "tsc") return validateTscNoEmitArgs(args.slice(1)).issue;
+    if (args[0] === "eslint") return validateEslintReadOnlyArgs(args.slice(1));
+    if (args[0] === "tsx" && args[1] === "--test") return validateNodeTestArgs(args.slice(2));
+    return "npx_contract_unsupported";
+  }
+  return "npm_contract_requires_script_verification";
+}
+
 /**
- * Explicit, strict per-command allowlist for cross-worktree deterministic command reuse.
- * Only pure read-only verification commands with relative repo paths and allowlisted
- * read-only flags are eligible.
+ * Synchronous classification gate for cross-worktree reuse.
+ *
+ * Finding 1 (P1-3): NEVER trusts `npm run <name>` script names or arbitrary
+ * `node --test` / `npx tsx --test` / `npx eslint` invocations.
+ * Only direct `npx tsc --noEmit` (which still requires transitive tsconfig verification
+ * via `verifyDeterministicCrossWorktreeCommand`) or an explicitly host-approved
+ * `DeterministicCommandContract` (passing strict read-only arg validation) is eligible.
  */
 export function classifyDeterministicCrossWorktreeCommand(
   executable: string,
   args: readonly string[],
+  options?: { readonly approvedContracts?: readonly DeterministicCommandContract[] },
 ): DeterministicCommandClassification {
   const canonical = canonicalDeterministicExecutable(executable);
   if (!canonical) return { eligible: false, reason: "unsupported_executable" };
@@ -183,50 +238,236 @@ export function classifyDeterministicCrossWorktreeCommand(
     const unsafe = hasUnsafeCrossWorktreeArg(arg);
     if (unsafe) return { eligible: false, reason: unsafe };
   }
-  if (canonical === "npm") {
-    if (args.length === 2 && args[0] === "run") {
-      const script = args[1]!;
-      if (/^(typecheck|lint|check)(:[a-z0-9._-]+)?$/i.test(script)) {
-        const segments = script.toLowerCase().split(/[:_-]+/);
-        if (segments.some((seg) => MUTATING_NPM_SCRIPT_SEGMENTS.has(seg))) {
-          return { eligible: false, reason: "npm_script_mutating_segment" };
-        }
-        return { eligible: true, canonicalExecutable: canonical, reason: "allowlisted_npm_read_only_script" };
-      }
-    }
-    return { eligible: false, reason: "npm_script_not_allowlisted" };
+  if (canonical === "npx" && args[0] === "tsc") {
+    const check = validateTscNoEmitArgs(args.slice(1));
+    if (check.issue) return { eligible: false, reason: check.issue };
+    return { eligible: true, canonicalExecutable: canonical, reason: "allowlisted_tsc_no_emit" };
   }
-  if (canonical === "npx") {
-    if (args[0] === "tsc") {
-      const issue = validateTscNoEmitArgs(args.slice(1));
-      if (issue) return { eligible: false, reason: issue };
-      return { eligible: true, canonicalExecutable: canonical, reason: "allowlisted_tsc_no_emit" };
-    }
-    if (args[0] === "eslint") {
-      const issue = validateEslintReadOnlyArgs(args.slice(1));
-      if (issue) return { eligible: false, reason: issue };
-      return { eligible: true, canonicalExecutable: canonical, reason: "allowlisted_eslint_read_only" };
-    }
-    if (args[0] === "tsx" && args[1] === "--test") {
-      const issue = validateNodeTestArgs(args.slice(2));
-      if (issue) return { eligible: false, reason: issue };
-      return { eligible: true, canonicalExecutable: canonical, reason: "allowlisted_tsx_test" };
-    }
-    return { eligible: false, reason: "npx_command_not_allowlisted" };
-  }
-  // canonical === "node"
-  if (args[0] === "--test") {
-    const issue = validateNodeTestArgs(args.slice(1));
+  const approved = findMatchingApprovedContract(canonical, args, options?.approvedContracts);
+  if (approved) {
+    const issue = validateContractArgs(canonical, args);
     if (issue) return { eligible: false, reason: issue };
-    return { eligible: true, canonicalExecutable: canonical, reason: "allowlisted_node_test" };
+    const contractDigest = createHash("sha256")
+      .update(JSON.stringify(["approved-contract-v1", approved.id, canonical, [...args]]))
+      .digest("hex");
+    return {
+      eligible: true,
+      canonicalExecutable: canonical,
+      contractDigest,
+      reason: "approved_deterministic_contract",
+    };
   }
-  return { eligible: false, reason: "node_command_not_allowlisted" };
+  return { eligible: false, reason: "requires_verified_deterministic_contract" };
+}
+
+function stripJsonCommentsAndTrailingCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[i + 1]!;
+        i += 1;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i < text.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function isInsideRoot(realRoot: string, realCandidate: string): boolean {
+  const rel = relative(realRoot, realCandidate);
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+async function verifyTransitiveTsconfigNoEmit(cwd: string, projectPath: string): Promise<string | undefined> {
+  try {
+    const realRoot = await realpath(cwd);
+    const chain: Array<{ readonly relPath: string; readonly sha256: string }> = [];
+    const seen = new Set<string>();
+    let currentAbs = resolve(realRoot, projectPath);
+
+    for (let depth = 0; depth < MAX_TSCONFIG_EXTENDS_DEPTH; depth += 1) {
+      const realCfg = await realpath(currentAbs);
+      if (!isInsideRoot(realRoot, realCfg)) return undefined;
+      const key = globalThis.process.platform === "win32" ? realCfg.toLowerCase() : realCfg;
+      if (seen.has(key)) return undefined; // cycle
+      seen.add(key);
+
+      const raw = await readFile(realCfg, "utf8");
+      const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw)) as {
+        extends?: unknown;
+        compilerOptions?: Record<string, unknown>;
+      };
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+
+      const opts = parsed.compilerOptions;
+      if (opts && typeof opts === "object") {
+        // Refuse stateful/incremental/composite/emit-writing or plugin-loading compiler configs.
+        if (opts.incremental === true || opts.composite === true || opts.tsBuildInfoFile !== undefined) return undefined;
+        if (opts.emitDeclarationOnly === true || opts.noEmit === false) return undefined;
+        if (Array.isArray(opts.plugins) && opts.plugins.length > 0) return undefined;
+      }
+
+      chain.push({
+        relPath: relative(realRoot, realCfg).replace(/\\/g, "/"),
+        sha256: createHash("sha256").update(raw).digest("hex"),
+      });
+
+      if (parsed.extends === undefined) {
+        return createHash("sha256").update(JSON.stringify(["tsconfig-chain-v1", chain])).digest("hex");
+      }
+      if (typeof parsed.extends !== "string" || !parsed.extends.startsWith(".")) {
+        // External package extends (or array extends) cannot be statically proven without deep package inspection.
+        return undefined;
+      }
+      const nextRel = parsed.extends.endsWith(".json") ? parsed.extends : `${parsed.extends}.json`;
+      currentAbs = resolve(dirname(realCfg), nextRel);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * Gap 3 (Blocking #3): Bind cross-worktree identity to actual installed dependency & gitignored
- * build-output state in `cwd` (which Git's tracked `treeId` excludes).
- * Read-only: never mutates the worktree. Fails closed (`undefined`) if state cannot be inspected.
+ * Async content/config-verified command eligibility check for cross-worktree reuse.
+ *
+ * - For `npx tsc --noEmit [-p <rel.json>]`: verifies transitive `tsconfig` chain inside `cwd`
+ *   has no incremental/composite/tsBuildInfo/plugin settings and binds its exact content hash.
+ * - For `npm run <script>`: NEVER trusts the script name; reads `package.json`, rejects any
+ *   `pre<script>`/`post<script>` hooks or shell metacharacters, and ONLY accepts if the actual
+ *   script body is literally `tsc --noEmit` (or `npx tsc --noEmit`) with a verified tsconfig chain.
+ * - For any other command (tests, eslint, etc.): ONLY accepts an explicitly host-approved
+ *   `DeterministicCommandContract` passing strict read-only arg validation.
+ */
+export async function verifyDeterministicCrossWorktreeCommand(
+  cwd: string,
+  executable: string,
+  args: readonly string[],
+  options?: { readonly approvedContracts?: readonly DeterministicCommandContract[] },
+): Promise<DeterministicCommandClassification> {
+  const canonical = canonicalDeterministicExecutable(executable);
+  if (!canonical) return { eligible: false, reason: "unsupported_executable" };
+  if (args.length === 0) return { eligible: false, reason: "empty_arguments" };
+  for (const arg of args) {
+    const unsafe = hasUnsafeCrossWorktreeArg(arg);
+    if (unsafe) return { eligible: false, reason: unsafe };
+  }
+
+  // Case 1: Direct `npx tsc --noEmit [-p <rel.json>]`
+  if (canonical === "npx" && args[0] === "tsc") {
+    const check = validateTscNoEmitArgs(args.slice(1));
+    if (check.issue) return { eligible: false, reason: check.issue };
+    const tsconfigDigest = await verifyTransitiveTsconfigNoEmit(cwd, check.projectPath);
+    if (!tsconfigDigest) return { eligible: false, reason: "unverifiable_tsconfig_chain" };
+    return {
+      eligible: true,
+      canonicalExecutable: "npx",
+      contractDigest: createHash("sha256")
+        .update(JSON.stringify(["verified-tsc-noemit-v1", tsconfigDigest]))
+        .digest("hex"),
+      reason: "verified_tsc_no_emit_contract",
+    };
+  }
+
+  // Case 2: `npm run <script>` — verify actual package.json script body, zero pre/post hooks, pure tsc --noEmit!
+  if (canonical === "npm" && args.length === 2 && args[0] === "run") {
+    const scriptName = args[1]!;
+    try {
+      const rawPkg = await readFile(join(cwd, "package.json"), "utf8");
+      const pkg = JSON.parse(rawPkg) as { scripts?: Record<string, unknown> };
+      const scripts = pkg?.scripts;
+      if (!scripts || typeof scripts !== "object") {
+        return { eligible: false, reason: "package_json_missing_scripts" };
+      }
+      if (Object.hasOwn(scripts, `pre${scriptName}`) || Object.hasOwn(scripts, `post${scriptName}`)) {
+        return { eligible: false, reason: "npm_script_has_lifecycle_hook" };
+      }
+      const body = scripts[scriptName];
+      if (typeof body !== "string" || !body.trim()) {
+        return { eligible: false, reason: "npm_script_missing" };
+      }
+      if (/[&|;><`$\r\n"'()]/.test(body)) {
+        return { eligible: false, reason: "npm_script_contains_shell_syntax" };
+      }
+      const tokens = body.trim().split(/\s+/);
+      let tscArgs: string[] | undefined;
+      if (tokens[0] === "tsc") tscArgs = tokens.slice(1);
+      else if (tokens[0] === "npx" && tokens[1] === "tsc") tscArgs = tokens.slice(2);
+      if (!tscArgs) {
+        return { eligible: false, reason: "npm_script_body_not_verified_deterministic_compiler" };
+      }
+      for (const tok of tscArgs) {
+        const unsafe = hasUnsafeCrossWorktreeArg(tok);
+        if (unsafe) return { eligible: false, reason: unsafe };
+      }
+      const check = validateTscNoEmitArgs(tscArgs);
+      if (check.issue) return { eligible: false, reason: check.issue };
+      const tsconfigDigest = await verifyTransitiveTsconfigNoEmit(cwd, check.projectPath);
+      if (!tsconfigDigest) return { eligible: false, reason: "unverifiable_tsconfig_chain" };
+      return {
+        eligible: true,
+        canonicalExecutable: "npm",
+        contractDigest: createHash("sha256")
+          .update(JSON.stringify(["verified-npm-tsc-noemit-v1", scriptName, tokens, tsconfigDigest]))
+          .digest("hex"),
+        reason: "verified_npm_tsc_no_emit_script",
+      };
+    } catch {
+      return { eligible: false, reason: "package_json_unreadable" };
+    }
+  }
+
+  // Case 3: Explicitly host-approved deterministic command contract (e.g. declared pure test suite)
+  const approved = findMatchingApprovedContract(canonical, args, options?.approvedContracts);
+  if (approved) {
+    const issue = validateContractArgs(canonical, args);
+    if (issue) return { eligible: false, reason: issue };
+    return {
+      eligible: true,
+      canonicalExecutable: canonical,
+      contractDigest: createHash("sha256")
+        .update(JSON.stringify(["approved-contract-v1", approved.id, canonical, [...args]]))
+        .digest("hex"),
+      reason: "approved_deterministic_contract",
+    };
+  }
+
+  return { eligible: false, reason: "requires_verified_deterministic_contract" };
+}
+
+/**
+ * Finding 1 (P1-3): Strict fail-closed verification of non-Git workspace state in `cwd`.
+ * - `node_modules`: ONLY `absent` or a shared symlink/junction (canonical realTarget +
+ *   `.package-lock.json` SHA-256 + target mtimeNs) is accepted. Independent physical
+ *   `node_modules` directories fail closed (`undefined`) because lockfile + top-level count
+ *   cannot prove deep file content identity.
+ * - Generated/cache directories (`dist`, `build`, `out`, `.next`, `.turbo`, `.cache`, etc.)
+ *   and incremental state files (`*.tsbuildinfo`, `.eslintcache`): ANY presence fails closed
+ *   (`undefined`) instead of hashing filenames alone.
+ * - `.env` / `.env.*` root files: exact file bytes SHA-256 hashed (fails closed if non-regular or >1 MiB).
+ * Read-only: never mutates the worktree.
  */
 export async function captureInstalledWorkspaceStateDigest(cwd: string): Promise<string | undefined> {
   try {
@@ -234,31 +475,27 @@ export async function captureInstalledWorkspaceStateDigest(cwd: string): Promise
     let nodeModulesState: unknown;
     try {
       const st = await lstat(nmPath);
-      const realNm = await realpath(nmPath);
-      let hiddenLockSha: string | null = null;
-      try {
-        hiddenLockSha = createHash("sha256")
-          .update(await readFile(join(realNm, ".package-lock.json")))
-          .digest("hex");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-      }
       if (st.isSymbolicLink()) {
-        // Shared junction/symlink (e.g. WorkspaceManager linking repo node_modules): canonical realpath proves identity.
+        const realNm = await realpath(nmPath);
+        const realStat = await lstat(realNm, { bigint: true });
+        if (!realStat.isDirectory()) return undefined;
+        let hiddenLockSha: string | null = null;
+        try {
+          hiddenLockSha = createHash("sha256")
+            .update(await readFile(join(realNm, ".package-lock.json")))
+            .digest("hex");
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+        }
         nodeModulesState = {
           status: "symlink",
           realTarget: globalThis.process.platform === "win32" ? realNm.toLowerCase() : realNm,
           hiddenLockSha,
+          realMtimeNs: realStat.mtimeNs.toString(),
         };
-      } else if (st.isDirectory()) {
-        if (!hiddenLockSha) {
-          // Physical node_modules without .package-lock.json: fail closed across worktrees unless exact top-level + no hidden lock is hashed?
-          // Better fail closed so differing unverified physical installs never match across worktrees!
-          return undefined;
-        }
-        const entries = (await readdir(realNm)).sort();
-        nodeModulesState = { status: "dir", hiddenLockSha, entryCount: entries.length };
       } else {
+        // Physical per-worktree node_modules cannot be proven deeply identical across worktrees
+        // via lockfile + entry count alone; fail closed to refuse false cross-worktree reuse.
         return undefined;
       }
     } catch (err) {
@@ -269,32 +506,45 @@ export async function captureInstalledWorkspaceStateDigest(cwd: string): Promise
       }
     }
 
-    // Check common gitignored build/env artifacts that can alter typecheck/lint/test outcomes.
-    const ignoredPresence: Array<[string, string]> = [];
-    for (const rel of [".env.local", "dist", "build", ".next/types", "tsconfig.tsbuildinfo"]) {
-      const target = join(cwd, rel);
+    // Fail closed if ANY unverifiable generated/build/cache directory exists in cwd.
+    for (const rel of UNVERIFIABLE_GENERATED_DIRS) {
       try {
-        const st = await lstat(target);
-        if (st.isFile()) {
-          const sha = createHash("sha256").update(await readFile(target)).digest("hex");
-          ignoredPresence.push([rel, `file:${sha}`]);
-        } else if (st.isDirectory()) {
-          const names = (await readdir(target)).sort();
-          ignoredPresence.push([rel, `dir:${createHash("sha256").update(JSON.stringify(names)).digest("hex")}`]);
-        } else {
-          ignoredPresence.push([rel, "other"]);
-        }
+        await lstat(join(cwd, rel));
+        return undefined;
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          ignoredPresence.push([rel, "absent"]);
-        } else {
-          return undefined;
-        }
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      }
+    }
+
+    // Fail closed if ANY known incremental cache file exists.
+    for (const rel of STATEFUL_CACHE_FILES) {
+      try {
+        await lstat(join(cwd, rel));
+        return undefined;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      }
+    }
+
+    // Scan root entries for any *.tsbuildinfo (fail closed) or .env* files (hash full bytes).
+    const rootEntries = (await readdir(cwd)).sort();
+    const envFiles: Array<[string, string]> = [];
+    for (const name of rootEntries) {
+      const lower = name.toLowerCase();
+      if (lower.endsWith(".tsbuildinfo") || lower === ".eslintcache") {
+        return undefined;
+      }
+      if (lower === ".env" || lower.startsWith(".env.")) {
+        const target = join(cwd, name);
+        const st = await lstat(target);
+        if (!st.isFile() || st.size > MAX_ENV_FILE_BYTES) return undefined;
+        const sha = createHash("sha256").update(await readFile(target)).digest("hex");
+        envFiles.push([name, sha]);
       }
     }
 
     return createHash("sha256")
-      .update(JSON.stringify({ version: 1, nodeModulesState, ignoredPresence }))
+      .update(JSON.stringify({ version: 2, nodeModulesState, envFiles }))
       .digest("hex");
   } catch {
     return undefined;
@@ -349,6 +599,7 @@ export function crossWorktreeCommandReuseKey(
   environment: ChildEnvironmentIdentity,
   executionContext?: { requiredLifecycleScope: string; implementationDigest: string; configDigest: string },
   installedWorkspaceStateDigest?: string,
+  verifiedCommand?: DeterministicCommandClassification,
   repoRelativeCwd = ".",
 ): string | undefined {
   if (repoRelativeCwd !== "." && (repoRelativeCwd.startsWith("/") || repoRelativeCwd.includes("..") || /^[a-zA-Z]:/.test(repoRelativeCwd))) {
@@ -358,15 +609,23 @@ export function crossWorktreeCommandReuseKey(
     return undefined;
   }
   if (tree.status !== "known" || !hasValidReuseIdentity(tree, environment, executionContext)) return undefined;
-  const classified = classifyDeterministicCrossWorktreeCommand(request.executable, request.arguments);
-  if (!classified.eligible || !classified.canonicalExecutable) return undefined;
+  if (
+    !verifiedCommand ||
+    !verifiedCommand.eligible ||
+    !verifiedCommand.canonicalExecutable ||
+    !verifiedCommand.contractDigest ||
+    !/^[a-f0-9]{64}$/.test(verifiedCommand.contractDigest)
+  ) {
+    return undefined;
+  }
   return createHash("sha256").update(
     JSON.stringify([
-      "cross-worktree-v2",
+      "cross-worktree-v3",
       tree.treeId,
       repoRelativeCwd,
       installedWorkspaceStateDigest,
-      classified.canonicalExecutable,
+      verifiedCommand.contractDigest,
+      verifiedCommand.canonicalExecutable,
       [...request.arguments],
       request.lifecycleRequirements ?? null,
       environment.fingerprint,
