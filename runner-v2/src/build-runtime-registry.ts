@@ -60,6 +60,11 @@ export interface BuildControlPlane {
     runId: string,
     request: import("./owner-process-recovery-contracts.js").OwnerProcessRecoveryAcknowledgeRequest,
   ): Promise<import("./owner-process-recovery-contracts.js").OwnerProcessRecoveryAcknowledgeResult>;
+  /** Narrow owner-authorized paused-run baseline reconciliation via trusted kernel. */
+  syncBuildBaseline?(
+    runId: string,
+    request: import("./baseline-sync.js").OwnerBaselineSyncRequest,
+  ): Promise<import("./baseline-sync.js").OwnerBaselineSyncResult>;
   selectVerifierRuntime(
     runId: string,
     runtimeId: string,

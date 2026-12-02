@@ -71,6 +71,7 @@ import {
   type PlanTaskUpdate,
   type ReplanReason,
   type ReplanRequest,
+  type TaskStatus,
 } from "./task-contracts.js";
 import { applyTaskTransition, integrationDependencyBlockReason, validateTaskGraph } from "./task-graph.js";
 import { validateSubmissionScopeRecord } from "./submission-scope-capture.js";
@@ -246,6 +247,7 @@ export type SchedulerEventType =
   | "acceptance_contract.upgrade_required"
   | "acceptance_contract.upgraded"
   | "integration.revision_advanced"
+  | "integration.baseline_synced"
   | "final_verification.generation_created"
   | "final_verification.check_completed"
   | "final_verification.failure_reported"
@@ -1400,6 +1402,8 @@ export interface SchedulerProjection {
   planCritique?: PlanCritiqueState;
   projectHandoff?: ProjectHandoffProjection;
   projectHandoffHistory?: WithdrawnProjectHandoffProjection[];
+  /** Audited history of owner-authorized paused-run baseline reconciliations (`integration.baseline_synced`). */
+  baselineSyncs?: BaselineSyncRecord[];
   projectDocs?: ProjectDocsProjection;
   /**
    * C3b repair cycle 1 (R1-3): every stopped transition in append order,
@@ -2479,6 +2483,7 @@ export function assertPendingUserGuidanceAllowsEvent(
     initialPlanQuestionResume ||
     guidanceQuestionResume ||
     event.type === "integration.revision_advanced" ||
+    event.type === "integration.baseline_synced" ||
     event.type === "planning.assignment_released" ||
     isUnprovenWorkerStopEvent(event) ||
     event.type === "final_verification.cleanup_started" ||
@@ -2591,6 +2596,7 @@ export function assertOpenArchitectQuestionAllowsEvent(
     (event.type === "project_doc.committed" && event.actor.role === "runner") ||
     (event.type === "project_docs.handoff_snapshot_committed" && event.actor.role === "runner") ||
     (event.type === "project_doc.abandoned" && event.actor.role === "runner") ||
+    event.type === "integration.baseline_synced" ||
     event.type === "planning.assignment_released" ||
     isUnprovenWorkerStopEvent(event) ||
     (event.type === "handoff.notes_recorded" && event.actor.role === "architect") ||
@@ -4129,6 +4135,17 @@ function reduceSchedulerEventInternal(
           })),
         }
       : {}),
+    ...(current.baselineSyncs
+      ? {
+          baselineSyncs: current.baselineSyncs.map((entry) => ({
+            ...entry,
+            migratedTasks: entry.migratedTasks.map((task) => ({
+              ...task,
+              preservedDirtyFiles: [...task.preservedDirtyFiles],
+            })),
+          })),
+        }
+      : {}),
     ...(current.projectDocs
       ? {
           projectDocs: cloneProjectDocs(current.projectDocs),
@@ -4899,6 +4916,16 @@ function reduceSchedulerEventInternal(
         requiredString(event.payload, "integrationRevision"),
         event.payload.previousIntegrationRevision,
       );
+      break;
+    }
+    case "integration.baseline_synced": {
+      if (event.actor.role !== "runner" || event.actor.id !== "build-runtime") {
+        throw new Error("Only build-runtime may record an owner-authorized baseline sync.");
+      }
+      if (current.planningPolicyVersion === 1 && current.planningTriageDecision === "answer") {
+        throw new Error("Answered runs cannot sync integration baselines; convert to build first.");
+      }
+      applyIntegrationBaselineSynced(current, next, event.payload, event.occurredAt, event.sequence);
       break;
     }
     case "final_verification.generation_created": {
@@ -6985,6 +7012,338 @@ function advanceIntegrationRevision(
  * while code stayed at `projection.integrationRevision`). Any older revision
  * from before a code integration returns false (stale; rebase required).
  */
+export interface BaselineSyncMigratedTaskRecord {
+  readonly taskId: string;
+  readonly mode: "migrate_worktree" | "reset_to_planned";
+  readonly expectedStatus: TaskStatus;
+  readonly resultingStatus: TaskStatus;
+  readonly previousAttempt: number;
+  readonly newAttempt: number;
+  readonly previousWorkspaceBaselineRevision: string;
+  readonly newWorkspaceBaselineRevision?: string;
+  readonly previousWorkspaceId: string;
+  readonly newWorkspaceId?: string;
+  readonly previousWorkspacePath: string;
+  readonly newWorkspacePath?: string;
+  readonly newAssignedWorkerId?: string;
+  readonly preservedGuidanceRequestId?: string;
+  readonly preservedDirtyFiles: readonly string[];
+  readonly diffSha256?: string;
+}
+
+export interface BaselineSyncRecord {
+  readonly syncId: string;
+  readonly previousIntegrationRevision: string;
+  readonly previousCanonicalHead: string;
+  readonly sourceMainRevision: string;
+  readonly newIntegrationRevision: string;
+  readonly authorizedBy: string;
+  readonly reason: string;
+  readonly syncedAt: string;
+  readonly migratedTasks: readonly BaselineSyncMigratedTaskRecord[];
+}
+
+function isCommitShaText(value: string): boolean {
+  return /^[a-f0-9]{40,64}$/.test(value);
+}
+
+function applyIntegrationBaselineSynced(
+  current: SchedulerProjection,
+  next: SchedulerProjection,
+  payload: Record<string, unknown>,
+  occurredAt: string,
+  eventSequence: number,
+): void {
+  if (current.status !== "paused") {
+    throw new Error(
+      `Baseline sync requires a paused run; current status is ${current.status}.`,
+    );
+  }
+  if (current.projectHandoff?.status === "requested") {
+    throw new Error(
+      "Baseline sync refused while final project handoff is awaiting owner choice; withdraw or resolve handoff first.",
+    );
+  }
+  if (payload.ownerAuthorized !== true) {
+    throw new Error("Baseline sync requires explicit owner authorization.");
+  }
+  const syncId = requiredString(payload, "syncId");
+  const authorizedBy = requiredString(payload, "authorizedBy");
+  const reason = requiredString(payload, "reason");
+  const previousIntegrationRevision = requiredString(payload, "previousIntegrationRevision");
+  const previousCanonicalHead = requiredString(payload, "previousCanonicalHead");
+  const sourceMainRevision = requiredString(payload, "sourceMainRevision");
+  const newIntegrationRevision = requiredString(payload, "newIntegrationRevision");
+  for (const [label, sha] of [
+    ["previousIntegrationRevision", previousIntegrationRevision],
+    ["previousCanonicalHead", previousCanonicalHead],
+    ["sourceMainRevision", sourceMainRevision],
+    ["newIntegrationRevision", newIntegrationRevision],
+  ] as const) {
+    if (!isCommitShaText(sha)) {
+      throw new Error(`Baseline sync ${label} must be a valid commit SHA.`);
+    }
+  }
+  if (current.integrationRevision !== previousIntegrationRevision) {
+    throw new Error(
+      `Baseline sync CAS mismatch: current integrationRevision is ${current.integrationRevision ?? "none"}, expected ${previousIntegrationRevision}.`,
+    );
+  }
+  if (newIntegrationRevision === previousIntegrationRevision) {
+    throw new Error("Baseline sync newIntegrationRevision must advance beyond previousIntegrationRevision.");
+  }
+  if (!isBaselineCurrentForIntegrationRevision(current, previousCanonicalHead)) {
+    throw new Error(
+      `Baseline sync previousCanonicalHead (${previousCanonicalHead}) is not current for integrationRevision (${previousIntegrationRevision}).`,
+    );
+  }
+  const activeClaim = Object.values(current.planning?.assignments ?? {}).find(
+    (entry) => entry.claim.state === "claimed",
+  );
+  if (activeClaim) {
+    throw new Error(
+      `Baseline sync refused while assignment claim ${activeClaim.claim.id} (${activeClaim.claim.packetId}) is still active.`,
+    );
+  }
+  const unprovenTasks = Object.keys(current.unprovenWorkerStops ?? {});
+  if (unprovenTasks.length > 0) {
+    throw new Error(
+      `Baseline sync refused while unproven worker stop(s) remain: ${unprovenTasks.join(", ")}.`,
+    );
+  }
+  const rawMigrated = payload.migratedTasks;
+  if (!Array.isArray(rawMigrated)) {
+    throw new Error("Baseline sync requires a migratedTasks array.");
+  }
+  const seenTasks = new Set<string>();
+  const migratedRecords: BaselineSyncMigratedTaskRecord[] = [];
+  for (const entry of rawMigrated) {
+    if (!isRecord(entry)) {
+      throw new Error("Each baseline sync migratedTasks entry must be an object.");
+    }
+    const taskId = requiredString(entry, "taskId");
+    if (seenTasks.has(taskId)) {
+      throw new Error(`Duplicate baseline sync migration entry for task ${taskId}.`);
+    }
+    seenTasks.add(taskId);
+    const task = next.tasks[taskId];
+    if (!task) {
+      throw new Error(`Baseline sync references unknown task ${taskId}.`);
+    }
+    if (isFinalVerificationTask(task)) {
+      throw new Error(`Baseline sync cannot migrate final verification task ${taskId}.`);
+    }
+    if (task.status === "integrated" || task.status === "cancelled") {
+      throw new Error(
+        `Baseline sync cannot mutate terminal task ${taskId} (${task.status}); accepted task provenance is immutable.`,
+      );
+    }
+    const mode = entry.mode;
+    if (mode !== "migrate_worktree" && mode !== "reset_to_planned") {
+      throw new Error(`Baseline sync task ${taskId} has invalid migration mode ${String(mode)}.`);
+    }
+    const expectedStatus = requiredString(entry, "expectedStatus") as TaskStatus;
+    const resultingStatus = requiredString(entry, "resultingStatus") as TaskStatus;
+    const previousAttempt = requiredNumber(entry, "previousAttempt");
+    const newAttempt = requiredNumber(entry, "newAttempt");
+    const previousWorkspaceBaselineRevision = requiredString(entry, "previousWorkspaceBaselineRevision");
+    const previousWorkspaceId = requiredString(entry, "previousWorkspaceId");
+    const previousWorkspacePath = requiredString(entry, "previousWorkspacePath");
+    if (task.status !== expectedStatus) {
+      throw new Error(`Baseline sync CAS mismatch for ${taskId}: status is ${task.status}, expected ${expectedStatus}.`);
+    }
+    if (task.attempt !== previousAttempt) {
+      throw new Error(`Baseline sync CAS mismatch for ${taskId}: attempt is ${task.attempt}, expected ${previousAttempt}.`);
+    }
+    if (task.workspaceBaselineRevision !== previousWorkspaceBaselineRevision) {
+      throw new Error(
+        `Baseline sync CAS mismatch for ${taskId}: workspaceBaselineRevision is ${task.workspaceBaselineRevision ?? "none"}, expected ${previousWorkspaceBaselineRevision}.`,
+      );
+    }
+    if (task.workspaceId !== previousWorkspaceId || task.workspacePath !== previousWorkspacePath) {
+      throw new Error(`Baseline sync CAS mismatch for ${taskId}: workspace identity does not match current task state.`);
+    }
+    const preservedDirtyFiles = stringArray(entry, "preservedDirtyFiles");
+    const diffSha256 =
+      entry.diffSha256 === undefined
+        ? undefined
+        : requiredString(entry, "diffSha256");
+    if (mode === "migrate_worktree") {
+      if (!Number.isSafeInteger(newAttempt) || newAttempt !== previousAttempt + 1) {
+        throw new Error(`Baseline sync for ${taskId} must advance attempt from ${previousAttempt} to ${previousAttempt + 1}.`);
+      }
+      if (expectedStatus !== "waiting_guidance" || resultingStatus !== "waiting_guidance") {
+        throw new Error(
+          `Baseline sync migrate_worktree for ${taskId} requires waiting_guidance -> waiting_guidance.`,
+        );
+      }
+      const preservedGuidanceRequestId = requiredString(entry, "preservedGuidanceRequestId");
+      if (task.guidanceRequestId !== preservedGuidanceRequestId) {
+        throw new Error(
+          `Baseline sync CAS mismatch for ${taskId}: guidanceRequestId is ${task.guidanceRequestId ?? "none"}, expected ${preservedGuidanceRequestId}.`,
+        );
+      }
+      const openGuidance = next.guidance[preservedGuidanceRequestId];
+      if (!openGuidance || openGuidance.status !== "open" || openGuidance.taskId !== taskId) {
+        throw new Error(
+          `Baseline sync for ${taskId} requires open guidance ${preservedGuidanceRequestId}.`,
+        );
+      }
+      const newWorkspaceId = requiredString(entry, "newWorkspaceId");
+      const newWorkspacePath = requiredString(entry, "newWorkspacePath");
+      const newWorkspaceBaselineRevision = requiredString(entry, "newWorkspaceBaselineRevision");
+      const newAssignedWorkerId = requiredString(entry, "newAssignedWorkerId");
+      if (newWorkspaceBaselineRevision !== newIntegrationRevision) {
+        throw new Error(`Baseline sync for ${taskId} must bind migrated worktree to ${newIntegrationRevision}.`);
+      }
+      if (newWorkspaceId === previousWorkspaceId || newWorkspacePath === previousWorkspacePath) {
+        throw new Error(`Baseline sync for ${taskId} must allocate a fresh workspace rather than reusing ${previousWorkspaceId}.`);
+      }
+      const expectedWorkerId = `worker_${taskId}_${newAttempt}`;
+      if (newAssignedWorkerId !== expectedWorkerId) {
+        throw new Error(`Baseline sync for ${taskId} must assign fresh worker session ${expectedWorkerId}.`);
+      }
+      next.tasks[taskId] = {
+        ...task,
+        status: "waiting_guidance",
+        attempt: newAttempt,
+        attemptLimit: Math.max(task.attemptLimit ?? newAttempt + 1, newAttempt + 1),
+        assignedWorkerId: newAssignedWorkerId,
+        workspaceId: newWorkspaceId,
+        workspacePath: newWorkspacePath,
+        workspaceBaselineRevision: newIntegrationRevision,
+        guidanceRequestId: preservedGuidanceRequestId,
+        changeSetId: undefined,
+        criterionEvidenceLinks: undefined,
+        submissionScope: undefined,
+        reviewSignals: undefined,
+        encodingSubmission: undefined,
+        validationScope: undefined,
+        validationBudget: undefined,
+        failureReason: undefined,
+        conflictPaths: undefined,
+      };
+      migratedRecords.push({
+        taskId,
+        mode,
+        expectedStatus,
+        resultingStatus,
+        previousAttempt,
+        newAttempt,
+        previousWorkspaceBaselineRevision,
+        newWorkspaceBaselineRevision,
+        previousWorkspaceId,
+        newWorkspaceId,
+        previousWorkspacePath,
+        newWorkspacePath,
+        newAssignedWorkerId,
+        preservedGuidanceRequestId,
+        preservedDirtyFiles,
+        ...(diffSha256 ? { diffSha256 } : {}),
+      });
+    } else {
+      if (!Number.isSafeInteger(newAttempt) || newAttempt !== previousAttempt) {
+        throw new Error(
+          `Baseline sync reset_to_planned for ${taskId} must keep attempt at ${previousAttempt} so the next dispatch increments it once.`,
+        );
+      }
+      if (resultingStatus !== "planned") {
+        throw new Error(`Baseline sync reset_to_planned for ${taskId} must result in planned.`);
+      }
+      if (expectedStatus === "waiting_guidance") {
+        throw new Error(
+          `Baseline sync cannot reset waiting_guidance task ${taskId} without preserving its open guidance.`,
+        );
+      }
+      next.tasks[taskId] = {
+        ...task,
+        status: "planned",
+        attempt: previousAttempt,
+        attemptLimit: Math.max(task.attemptLimit ?? previousAttempt + 2, previousAttempt + 2),
+        assignedWorkerId: undefined,
+        workspaceId: undefined,
+        workspacePath: undefined,
+        workspaceBaselineRevision: undefined,
+        guidanceRequestId: undefined,
+        changeSetId: undefined,
+        criterionEvidenceLinks: undefined,
+        submissionScope: undefined,
+        reviewSignals: undefined,
+        encodingSubmission: undefined,
+        validationScope: undefined,
+        validationBudget: undefined,
+        failureReason: undefined,
+        conflictPaths: undefined,
+      };
+      migratedRecords.push({
+        taskId,
+        mode,
+        expectedStatus,
+        resultingStatus,
+        previousAttempt,
+        newAttempt: previousAttempt,
+        previousWorkspaceBaselineRevision,
+        previousWorkspaceId,
+        previousWorkspacePath,
+        preservedDirtyFiles,
+        ...(diffSha256 ? { diffSha256 } : {}),
+      });
+    }
+    delete next.reviews[taskId];
+    if (next.staleEvidenceExemptions?.[taskId]) {
+      const remainingExemptions = next.staleEvidenceExemptions[taskId]!.filter(
+        (exemption) => mode === "migrate_worktree" && exemption.attempt === newAttempt,
+      );
+      if (remainingExemptions.length === 0) {
+        delete next.staleEvidenceExemptions[taskId];
+      } else {
+        next.staleEvidenceExemptions[taskId] = remainingExemptions;
+      }
+    }
+  }
+
+  for (const task of Object.values(next.tasks)) {
+    if (
+      isFinalVerificationTask(task) ||
+      task.status === "integrated" ||
+      task.status === "cancelled"
+    ) {
+      continue;
+    }
+    if (
+      task.workspaceBaselineRevision !== undefined &&
+      task.workspaceBaselineRevision !== newIntegrationRevision
+    ) {
+      throw new Error(
+        `Baseline sync left non-terminal task ${task.id} (${task.status}) bound to stale baseline ${task.workspaceBaselineRevision}.`,
+      );
+    }
+  }
+
+  advanceIntegrationRevision(next, newIntegrationRevision, previousIntegrationRevision);
+  if (next.projectDocs?.documentTip) {
+    const { documentTip: _tip, ...remaining } = next.projectDocs;
+    next.projectDocs = remaining;
+  }
+  if (next.projectDocsPolicyVersion === 1 || next.projectDocsPolicyVersion === 2) {
+    next.latestIntegratedTaskSequence = eventSequence;
+  }
+  next.baselineSyncs = [
+    ...(next.baselineSyncs ?? []),
+    {
+      syncId,
+      previousIntegrationRevision,
+      previousCanonicalHead,
+      sourceMainRevision,
+      newIntegrationRevision,
+      authorizedBy,
+      reason,
+      syncedAt: occurredAt,
+      migratedTasks: migratedRecords,
+    },
+  ];
+}
+
 export function isBaselineCurrentForIntegrationRevision(
   projection: {
     readonly integrationRevision?: string;

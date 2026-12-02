@@ -11,7 +11,8 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { replaceFileWhenFree } from "./windows-file-replace.js";
 
 import type { ChangeSet } from "./change-set.js";
 import {
@@ -4247,6 +4248,200 @@ export class IntegrationManager {
       release();
     }
   }
+
+  private baselineSyncJournalPath(): string {
+    const syncRoot = resolve(this.stateDirectory, "baseline-sync");
+    const target = resolve(syncRoot, `${this.runSegment}.json`);
+    if (!isStrictlyInside(syncRoot, target, false)) {
+      throw new Error("Baseline sync journal path escaped the runner state directory.");
+    }
+    return target;
+  }
+
+  /** Reads the live on-disk Git HEAD of the integration worktree (never relying on cached revision). */
+  async readLiveIntegrationHead(): Promise<string> {
+    return await this.serialized(async () => {
+      await this.assertWorkspace();
+      const liveHead = await this.head();
+      this.currentRevision = liveHead;
+      return liveHead;
+    });
+  }
+
+  async readBaselineSyncJournal<T>(): Promise<T | undefined> {
+    const journalPath = this.baselineSyncJournalPath();
+    try {
+      const raw = await readFile(journalPath, "utf8");
+      return JSON.parse(raw) as T;
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  async writeBaselineSyncJournal(journal: unknown): Promise<void> {
+    const journalPath = this.baselineSyncJournalPath();
+    await mkdir(dirname(journalPath), { recursive: true });
+    const tempPath = `${journalPath}.${randomUUID()}.tmp`;
+    await writeFile(tempPath, `${JSON.stringify(journal, null, 2)}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+    try {
+      await replaceFileWhenFree(tempPath, journalPath);
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async clearBaselineSyncJournal(): Promise<void> {
+    await rm(this.baselineSyncJournalPath(), { force: true });
+  }
+
+  /**
+   * Read-only pre-flight proof for an owner-authorized Sync Build with Main candidate commit.
+   * Verifies clean integration worktree, exact HEAD CAS, and ancestry of original run baseline,
+   * current canonical HEAD, and target main revision.
+   */
+  async verifyBaselineSyncCandidate(input: {
+    readonly expectedHead: string;
+    readonly targetRevision: string;
+    readonly sourceMainRevision: string;
+  }): Promise<{ readonly canonicalHead: string; readonly targetRevision: string; readonly sourceMainRevision: string }> {
+    return await this.serialized(async () => await this.verifyBaselineSyncCandidateUnlocked(input));
+  }
+
+  private async verifyBaselineSyncCandidateUnlocked(input: {
+    readonly expectedHead: string;
+    readonly targetRevision: string;
+    readonly sourceMainRevision: string;
+  }): Promise<{ readonly canonicalHead: string; readonly targetRevision: string; readonly sourceMainRevision: string }> {
+    for (const [label, sha] of [
+      ["expectedHead", input.expectedHead],
+      ["targetRevision", input.targetRevision],
+      ["sourceMainRevision", input.sourceMainRevision],
+    ] as const) {
+      if (!isRevision(sha)) {
+        throw new Error(`Baseline sync ${label} must be a valid commit SHA.`);
+      }
+    }
+    await this.assertWorkspace();
+    const status = (await this.git(this.path, ["status", "--porcelain=v1"])).stdout.trim();
+    if (status.length > 0) {
+      throw new Error("Integration worktree has uncommitted changes; refusing baseline sync.");
+    }
+    const head = await this.head();
+    if (head !== input.expectedHead) {
+      throw new Error(
+        `Integration worktree HEAD CAS mismatch: found ${head}, expected ${input.expectedHead}.`,
+      );
+    }
+    const targetCommit = (
+      await this.git(this.repositoryRoot, ["rev-parse", "--verify", `${input.targetRevision}^{commit}`])
+    ).stdout.trim();
+    const sourceMainCommit = (
+      await this.git(this.repositoryRoot, ["rev-parse", "--verify", `${input.sourceMainRevision}^{commit}`])
+    ).stdout.trim();
+    const [baselineAnc, headAnc, mainAnc] = await Promise.all([
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", this.baselineRevision, targetCommit], true),
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", input.expectedHead, targetCommit], true),
+      this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", sourceMainCommit, targetCommit], true),
+    ]);
+    if (baselineAnc.exitCode !== 0) {
+      throw new Error(`Target revision ${targetCommit} does not preserve run baseline ${this.baselineRevision}.`);
+    }
+    if (headAnc.exitCode !== 0) {
+      throw new Error(`Target revision ${targetCommit} is not a descendant of current integration HEAD ${input.expectedHead}.`);
+    }
+    if (mainAnc.exitCode !== 0) {
+      throw new Error(`Target revision ${targetCommit} does not include source main revision ${sourceMainCommit}.`);
+    }
+    return {
+      canonicalHead: head,
+      targetRevision: targetCommit,
+      sourceMainRevision: sourceMainCommit,
+    };
+  }
+
+  /**
+   * Advances the integration branch and worktree strictly via fast-forward (`merge --ff-only`)
+   * after re-verifying clean worktree, exact HEAD CAS, and all three ancestry proofs.
+   */
+  async fastForwardToVerifiedBaselineSync(input: {
+    readonly expectedHead: string;
+    readonly targetRevision: string;
+    readonly sourceMainRevision: string;
+  }): Promise<{ readonly previousHead: string; readonly revision: string }> {
+    return await this.serialized(async () => {
+      const verified = await this.verifyBaselineSyncCandidateUnlocked(input);
+      if (verified.canonicalHead === verified.targetRevision) {
+        this.currentRevision = verified.targetRevision;
+        this.revisionReads.clear();
+        return { previousHead: verified.canonicalHead, revision: verified.targetRevision };
+      }
+      await this.git(this.path, ["merge", "--ff-only", verified.targetRevision]);
+      await this.assertWorkspace();
+      const postHead = await this.head();
+      if (postHead !== verified.targetRevision) {
+        throw new Error(`Baseline sync fast-forward landed at ${postHead}, expected ${verified.targetRevision}.`);
+      }
+      const postStatus = (await this.git(this.path, ["status", "--porcelain=v1"])).stdout.trim();
+      if (postStatus.length > 0) {
+        throw new Error("Integration worktree is dirty after baseline sync fast-forward.");
+      }
+      this.currentRevision = postHead;
+      this.revisionReads.clear();
+      return { previousHead: verified.canonicalHead, revision: postHead };
+    });
+  }
+
+  /**
+   * Rolls back an uncommitted baseline sync fast-forward during crash recovery / rollback.
+   * Requires clean integration worktree, exact HEAD CAS, and proven ancestry.
+   */
+  async rollbackVerifiedBaselineSync(input: {
+    readonly expectedHead: string;
+    readonly restoreHead: string;
+  }): Promise<{ readonly revision: string }> {
+    return await this.serialized(async () => {
+      if (!isRevision(input.expectedHead) || !isRevision(input.restoreHead)) {
+        throw new Error("Baseline sync rollback revisions must be valid commit SHAs.");
+      }
+      await this.assertWorkspace();
+      const status = (await this.git(this.path, ["status", "--porcelain=v1"])).stdout.trim();
+      if (status.length > 0) {
+        throw new Error("Integration worktree is dirty; refusing baseline sync rollback.");
+      }
+      const head = await this.head();
+      if (head === input.restoreHead) {
+        this.currentRevision = head;
+        this.revisionReads.clear();
+        return { revision: head };
+      }
+      if (head !== input.expectedHead) {
+        throw new Error(
+          `Integration worktree HEAD CAS mismatch during rollback: found ${head}, expected ${input.expectedHead}.`,
+        );
+      }
+      const [baselineAnc, restoreAnc] = await Promise.all([
+        this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", this.baselineRevision, input.restoreHead], true),
+        this.git(this.repositoryRoot, ["merge-base", "--is-ancestor", input.restoreHead, input.expectedHead], true),
+      ]);
+      if (baselineAnc.exitCode !== 0 || restoreAnc.exitCode !== 0) {
+        throw new Error("Baseline sync rollback ancestry verification failed.");
+      }
+      await this.git(this.path, ["reset", "--hard", input.restoreHead]);
+      await this.assertWorkspace();
+      const postHead = await this.head();
+      if (postHead !== input.restoreHead) {
+        throw new Error(`Baseline sync rollback landed at ${postHead}, expected ${input.restoreHead}.`);
+      }
+      this.currentRevision = postHead;
+      this.revisionReads.clear();
+      return { revision: postHead };
+    });
+  }
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -4484,6 +4679,13 @@ function briefErrorDetail(error: unknown): string {
 
 function isRevision(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{40,64}$/.test(value);
+}
+
+function isStrictlyInside(root: string, candidate: string, allowEqual: boolean): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  if (rel === "") return allowEqual;
+  if (isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../");
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

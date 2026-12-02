@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { GitCommandError, unavailableGitRunner, type GitCommandOptions } from "./git-command.js";
 import type { GitRunner } from "./git-repository.js";
@@ -114,6 +114,7 @@ export class ForeignHistoryError extends Error {
 
 export class WorkspaceManager {
   private readonly repositoryRoot: string;
+  private readonly stateDirectory: string;
   private readonly workspaceRoot: string;
   private readonly runId: string;
   private readonly runSegment: string;
@@ -132,6 +133,7 @@ export class WorkspaceManager {
 
   constructor(options: WorkspaceManagerOptions) {
     this.repositoryRoot = resolve(options.repositoryRoot);
+    this.stateDirectory = resolve(options.stateDirectory);
     this.runId = options.runId;
     this.runSegment = safeName(options.runId);
     this.workspaceRoot = resolve(
@@ -1245,6 +1247,289 @@ export class WorkspaceManager {
     return (await this.git(cwd, ["rev-parse", "HEAD"])).stdout.trim();
   }
 
+  /**
+   * Computes the deterministic Runner-owned path and branch for a staged migration worktree
+   * without mutating disk, so the prepare journal can be written BEFORE creating any worktree.
+   */
+  planStagedTaskWorkspace(
+    taskId: string,
+    workspaceId: string,
+  ): { readonly path: string; readonly branch: string } {
+    const segment = safeName(workspaceId || taskId);
+    const workspacePath = resolve(this.workspaceRoot, segment);
+    if (!isStrictlyInside(this.workspaceRoot, workspacePath, false)) {
+      throw new Error("Planned staged task workspace path escaped workspaceRoot.");
+    }
+    return {
+      path: workspacePath,
+      branch: `refs/heads/aiboard/${this.runSegment}/tasks/${segment}`,
+    };
+  }
+
+  /**
+   * Migrates an in-progress task's uncommitted dirty changes into a brand-new attempt worktree
+   * based on `toBaselineRevision`, leaving `fromWorkspacePath` 100% untouched.
+   * Refuses pre-existing destination paths or branches (never silently reuses orphaned worktrees).
+   * Uses `git diff --binary <expectedFromHead>` + `git apply --3way` for tracked/staged/intent-to-add
+   * files and verified byte-for-byte copy for pure untracked files. Fails closed and cleans up only
+   * the newly staged worktree if any conflict, symlink, path escape, or hash mismatch occurs.
+   */
+  async migrateDirtyTaskWorktreeToBaseline(input: {
+    readonly taskId: string;
+    readonly fromWorkspacePath: string;
+    readonly expectedFromHead: string;
+    readonly toWorkspaceId: string;
+    readonly toBaselineRevision: string;
+  }): Promise<{
+    readonly workspace: TaskWorkspace;
+    readonly preservedFiles: readonly string[];
+    readonly diffSha256: string;
+  }> {
+    if (!isCommitSha(input.expectedFromHead) || !isCommitSha(input.toBaselineRevision)) {
+      throw new Error("Worktree migration requires valid commit SHAs.");
+    }
+    const planned = this.planStagedTaskWorkspace(input.taskId, input.toWorkspaceId);
+    if (await pathExists(planned.path)) {
+      throw new Error(
+        `Destination migration worktree ${input.toWorkspaceId} already exists at ${planned.path}; refusing to reuse an unverified directory.`,
+      );
+    }
+    const existingBranch = await this.git(
+      this.repositoryRoot,
+      ["rev-parse", "--verify", planned.branch],
+      true,
+    );
+    if (existingBranch.exitCode === 0) {
+      throw new Error(
+        `Destination migration branch ${planned.branch} already exists; refusing to reuse an existing branch.`,
+      );
+    }
+    const sourceRoot = await realpath(input.fromWorkspacePath);
+    const sourceHead = await this.head(sourceRoot);
+    if (sourceHead !== input.expectedFromHead) {
+      throw new Error(
+        `Source task worktree ${input.taskId} HEAD (${sourceHead}) does not match expected baseline (${input.expectedFromHead}).`,
+      );
+    }
+    const sourceStatus = (
+      await this.git(sourceRoot, ["status", "--porcelain=v1", "-z"])
+    ).stdout;
+    for (const entry of parsePorcelainZ(sourceStatus)) {
+      if (isUnmergedPorcelainCode(entry.code)) {
+        throw new Error(`Source task worktree ${input.taskId} has unresolved merge conflict at ${entry.path}.`);
+      }
+    }
+    const diffResult = await this.execute({
+      cwd: sourceRoot,
+      args: ["diff", "--binary", input.expectedFromHead],
+      maxOutputBytes: PROJECT_STATE_MAX_OUTPUT_BYTES,
+    });
+    const patchText = diffResult.stdout;
+    const untrackedRaw = (
+      await this.execute({
+        cwd: sourceRoot,
+        args: ["ls-files", "--others", "--exclude-standard", "-z"],
+        maxOutputBytes: PROJECT_STATE_MAX_OUTPUT_BYTES,
+      })
+    ).stdout;
+    const untrackedPaths = untrackedRaw
+      .split("\0")
+      .filter((entry) => entry.length > 0)
+      .sort();
+
+    const digest = createHash("sha256");
+    digest.update(patchText, "utf8");
+
+    const workspace = await this.createTaskWorkspace(input.taskId, {
+      workspaceId: input.toWorkspaceId,
+      baselineRevision: input.toBaselineRevision,
+    });
+    const destRoot = await realpath(workspace.path);
+    try {
+      if (patchText.length > 0) {
+        const patchDir = resolve(this.stateDirectory, "baseline-sync");
+        await mkdir(patchDir, { recursive: true });
+        const patchFile = resolve(patchDir, `migrate-${safeName(input.toWorkspaceId)}-${randomUUID()}.patch`);
+        if (!isStrictlyInside(patchDir, patchFile, false)) {
+          throw new Error("Migration patch path escaped runner state directory.");
+        }
+        await writeFile(patchFile, patchText, { encoding: "utf8", flag: "wx" });
+        try {
+          const applied = await this.git(
+            destRoot,
+            ["apply", "--3way", "--whitespace=nowarn", patchFile],
+            true,
+          );
+          if (applied.exitCode !== 0) {
+            throw new Error(
+              `Clean 3-way patch reapply failed for ${input.taskId}: ${(applied.stderr || applied.stdout || "unknown error").trim().slice(0, 400)}`,
+            );
+          }
+        } finally {
+          await rm(patchFile, { force: true }).catch(() => undefined);
+        }
+        const postApplyStatus = (
+          await this.git(destRoot, ["status", "--porcelain=v1", "-z"])
+        ).stdout;
+        for (const entry of parsePorcelainZ(postApplyStatus)) {
+          if (isUnmergedPorcelainCode(entry.code)) {
+            throw new Error(`3-way patch reapply produced unresolved conflict at ${entry.path} for ${input.taskId}.`);
+          }
+        }
+        // Unstage index entries created by --3way fallback without modifying any working tree bytes.
+        await this.git(destRoot, ["reset", "--mixed", "HEAD"]);
+      }
+
+      for (const relPath of untrackedPaths) {
+        if (
+          relPath.startsWith("/") ||
+          relPath.startsWith("\\") ||
+          isAbsolute(relPath) ||
+          relPath.split(/[\\/]/).includes("..")
+        ) {
+          throw new Error(`Unsafe untracked path ${relPath} in task worktree ${input.taskId}.`);
+        }
+        const srcPath = resolve(sourceRoot, relPath);
+        if (!isStrictlyInside(sourceRoot, srcPath, false)) {
+          throw new Error(`Untracked source path ${relPath} escaped source worktree.`);
+        }
+        const srcStat = await lstat(srcPath);
+        if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+          throw new Error(`Refusing non-regular untracked entry ${relPath} during task worktree migration.`);
+        }
+        const canonicalSrc = await realpath(srcPath);
+        if (!isStrictlyInside(sourceRoot, canonicalSrc, false)) {
+          throw new Error(`Canonical untracked source path ${relPath} escaped source worktree.`);
+        }
+        const bytes = await readFile(canonicalSrc);
+        const fileSha = createHash("sha256").update(bytes).digest("hex");
+        digest.update(`untracked:${relPath}:${fileSha}\n`, "utf8");
+
+        const dstPath = resolve(destRoot, relPath);
+        if (!isStrictlyInside(destRoot, dstPath, false)) {
+          throw new Error(`Untracked destination path ${relPath} escaped destination worktree.`);
+        }
+        // Verify every existing directory prefix under destRoot is a real non-symlink inside destRoot BEFORE mkdir.
+        const parentRel = relative(destRoot, dirname(dstPath));
+        if (parentRel !== "") {
+          if (!isStrictlyInside(destRoot, dirname(dstPath), true)) {
+            throw new Error(`Untracked destination parent for ${relPath} escaped destination worktree.`);
+          }
+          let cursor = destRoot;
+          for (const segment of parentRel.split(/[\\/]/).filter(Boolean)) {
+            cursor = resolve(cursor, segment);
+            if (!isStrictlyInside(destRoot, cursor, false)) {
+              throw new Error(`Destination prefix ${segment} escaped destination worktree.`);
+            }
+            if (await pathExists(cursor)) {
+              const prefixStat = await lstat(cursor);
+              if (prefixStat.isSymbolicLink() || !prefixStat.isDirectory()) {
+                throw new Error(`Refusing symlink or non-directory prefix along destination path ${relPath}.`);
+              }
+              const canonicalPrefix = await realpath(cursor);
+              if (!isStrictlyInside(destRoot, canonicalPrefix, false)) {
+                throw new Error(`Canonical destination prefix for ${relPath} escaped destination worktree.`);
+              }
+            } else {
+              await mkdir(cursor);
+            }
+          }
+        }
+        if (await pathExists(dstPath)) {
+          throw new Error(`Untracked file collision at ${relPath} in reconciled baseline for ${input.taskId}.`);
+        }
+        const canonicalParent = await realpath(dirname(dstPath));
+        if (!isStrictlyInside(destRoot, canonicalParent, true)) {
+          throw new Error(`Destination parent for ${relPath} escaped destination worktree.`);
+        }
+        await writeFile(dstPath, bytes, { flag: "wx" });
+        const verifyBytes = await readFile(dstPath);
+        if (createHash("sha256").update(verifyBytes).digest("hex") !== fileSha) {
+          throw new Error(`Byte verification mismatch after copying untracked file ${relPath}.`);
+        }
+      }
+
+      const finalStatus = (
+        await this.git(destRoot, ["status", "--porcelain=v1", "-z"])
+      ).stdout;
+      const preservedFiles = parsePorcelainZ(finalStatus)
+        .map((entry) => entry.path)
+        .sort();
+      return {
+        workspace,
+        preservedFiles,
+        diffSha256: digest.digest("hex"),
+      };
+    } catch (error) {
+      await this.rollbackStagedMigrationWorkspace({
+        workspacePath: workspace.path,
+        branch: workspace.branch,
+        expectedBaselineRevision: input.toBaselineRevision,
+      }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Removes ONLY an uncommitted newly-staged migration worktree and its unused branch
+   * (strictly verifying canonical path confinement inside workspaceRoot, run task branch namespace,
+   * and branch tip === expectedBaselineRevision).
+   */
+  async rollbackStagedMigrationWorkspace(input: {
+    readonly workspacePath: string;
+    readonly branch: string;
+    readonly expectedBaselineRevision: string;
+  }): Promise<void> {
+    return await this.serialized(async () => {
+      if (!isCommitSha(input.expectedBaselineRevision)) {
+        throw new Error("Rollback requires a valid expectedBaselineRevision.");
+      }
+      const expectedBranchPrefix = `refs/heads/aiboard/${this.runSegment}/tasks/`;
+      if (!input.branch.startsWith(expectedBranchPrefix) || input.branch.length <= expectedBranchPrefix.length) {
+        throw new Error(`Staged migration branch ${input.branch} is outside run task branch namespace.`);
+      }
+      const targetPath = resolve(input.workspacePath);
+      if (!isStrictlyInside(this.workspaceRoot, targetPath, false)) {
+        throw new Error("Staged migration workspace path escaped workspaceRoot.");
+      }
+      if (await pathExists(this.workspaceRoot)) {
+        const rootStat = await lstat(this.workspaceRoot);
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+          throw new Error("workspaceRoot is not a real directory.");
+        }
+        const canonicalRoot = await realpath(this.workspaceRoot);
+        if (await pathExists(dirname(targetPath))) {
+          const canonicalParent = await realpath(dirname(targetPath));
+          if (!isStrictlyInside(canonicalRoot, canonicalParent, true)) {
+            throw new Error("Staged migration workspace parent escaped canonical workspaceRoot.");
+          }
+        }
+      }
+      if (await pathExists(targetPath)) {
+        const stat = await lstat(targetPath);
+        if (stat.isSymbolicLink()) {
+          throw new Error("Refusing symlink as staged migration workspace.");
+        }
+        await this.git(this.repositoryRoot, ["worktree", "remove", "--force", targetPath], true);
+        if (await pathExists(targetPath)) {
+          await rm(targetPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        }
+        await this.git(this.repositoryRoot, ["worktree", "prune", "--expire", "now"], true);
+      }
+      const tip = await this.git(this.repositoryRoot, ["rev-parse", "--verify", input.branch], true);
+      if (tip.exitCode === 0 && tip.stdout.trim() === input.expectedBaselineRevision) {
+        const shortBranch = input.branch.slice("refs/heads/".length);
+        await this.git(this.repositoryRoot, ["branch", "-D", shortBranch], true);
+      }
+      await this.loadWorkspaceOwners();
+      const matched = this.findWorkspaceOwner(targetPath);
+      if (matched) {
+        this.workspaceOwners.delete(matched.key);
+        await this.saveWorkspaceOwners();
+      }
+    });
+  }
+
   private async git(
     cwd: string,
     args: readonly string[],
@@ -1285,6 +1570,38 @@ function normalizePathKey(path: string): string {
 
 function isCommitSha(value: string): boolean {
   return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+}
+
+function isStrictlyInside(root: string, candidate: string, allowEqual: boolean): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  if (rel === "") return allowEqual;
+  if (isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../");
+}
+
+function parsePorcelainZ(output: string): Array<{ readonly code: string; readonly path: string }> {
+  const entries: Array<{ readonly code: string; readonly path: string }> = [];
+  const parts = output.split("\0");
+  for (let i = 0; i < parts.length; i += 1) {
+    const raw = parts[i] ?? "";
+    if (raw.length < 4) continue;
+    const code = raw.slice(0, 2);
+    const path = raw.slice(3);
+    entries.push({ code, path });
+    // Renames/copies in -z output have a second NUL-delimited original path entry.
+    if (code.includes("R") || code.includes("C")) {
+      i += 1;
+    }
+  }
+  return entries;
+}
+
+function isUnmergedPorcelainCode(code: string): boolean {
+  return (
+    code.includes("U") ||
+    code === "AA" ||
+    code === "DD"
+  );
 }
 
 function samePath(left: string, right: string): boolean {

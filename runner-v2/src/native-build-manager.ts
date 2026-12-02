@@ -56,6 +56,11 @@ import type {
   OwnerProcessRecoverySnapshot,
   OwnerProcessRecoverySummary,
 } from "./owner-process-recovery-contracts.js";
+import {
+  BaselineSyncError,
+  type OwnerBaselineSyncRequest,
+  type OwnerBaselineSyncResult,
+} from "./baseline-sync.js";
 import { assertLocalAgentsAvailable } from "./local-agents-availability.js";
 
 export interface NativeBuildRuntimeHandle {
@@ -74,6 +79,8 @@ export interface NativeBuildRuntimeHandle {
   /** After compact(): whether an artifact still waits on a reachability proof. Absent means assume yes. */
   hasPendingArtifactCleanup?(): boolean;
   projectHandoff(choice: ProjectHandoffChoice): Promise<ProjectHandoffResult>;
+  /** Narrow owner-authorized paused-run baseline reconciliation via trusted kernel. */
+  syncBaseline?(request: OwnerBaselineSyncRequest): Promise<OwnerBaselineSyncResult>;
   /** Exceptional process recovery exists only on live handles, never historical readers. */
   processRecovery?: ProcessRecoveryCoordinator;
   /** Audited owner dead-supervisor recovery (present only on live execution-host handles). */
@@ -551,6 +558,34 @@ export class NativeBuildManager implements BuildControlPlane {
           recovered,
           resumed: false,
         });
+      }),
+    );
+  }
+
+  async syncBuildBaseline(
+    runId: string,
+    request: OwnerBaselineSyncRequest,
+  ): Promise<OwnerBaselineSyncResult> {
+    return await this.withExclusiveRunActivity(runId, () =>
+      this.serialized(async () => {
+        if (this.quarantinedRuns.has(runId)) {
+          throw new OwnerProcessRecoveryRequiredError(runId);
+        }
+        const handle = this.require(runId);
+        if (handle.historical) {
+          throw new BaselineSyncError(`Sync Build with Main refused for historical read-only build ${runId}.`);
+        }
+        const recoveryBlockers = await handle.ownerRecovery?.inspect();
+        if (recoveryBlockers && recoveryBlockers.length > 0) {
+          throw new OwnerProcessRecoveryRequiredError(runId);
+        }
+        if (!handle.syncBaseline) {
+          throw new BaselineSyncError(`Sync Build with Main is unavailable for build ${runId}.`);
+        }
+        if (this.pumps.has(runId)) {
+          throw new BaselineSyncError(`Sync Build with Main refused while build ${runId} pump is active.`);
+        }
+        return await handle.syncBaseline(request);
       }),
     );
   }

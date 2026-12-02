@@ -55,6 +55,7 @@ import type { LocalMcpSessions } from "./local-stdio-mcp.js";
 import type { SqlitePermissionStore } from "./permission-store.js";
 import { ProcessRecoveryError, type ProcessRecoveryControlPlane } from "./process-recovery.js";
 import { OwnerProcessRecoveryRequiredError } from "./native-build-manager.js";
+import { BaselineSyncError } from "./baseline-sync.js";
 import { WindowsJobHostError } from "./windows-job-process-host.js";
 import { ManagedProcessError } from "./managed-process-contracts.js";
 import type { OwnerProcessRecoveryAcknowledgeRequest } from "./owner-process-recovery-contracts.js";
@@ -916,6 +917,57 @@ export class ControlServer {
         if (body.reason !== undefined && (!isNonEmptyString(body.reason) || body.reason.length > 500)) invalidBody();
         if (body.resume !== undefined && typeof body.resume !== "boolean") invalidBody();
         const result = await this.acknowledgeOwnerRecovery(runId, body);
+        sendJson(response, 200, result);
+        return;
+      }
+      if (segments.length === 5 && segments[3] === "build" && segments[4] === "sync-baseline" && request.method === "POST") {
+        const builds = this.requireBuilds();
+        if (!builds.syncBuildBaseline) {
+          sendJson(response, 501, { error: "sync_baseline_unavailable", message: "Sync Build with Main is not enabled on this Runner." });
+          return;
+        }
+        const body = await readJson<{
+          targetIntegrationRevision?: unknown;
+          sourceMainRevision?: unknown;
+          expectedIntegrationRevision?: unknown;
+          expectedCanonicalHead?: unknown;
+          authorizedBy?: unknown;
+          reason?: unknown;
+          syncId?: unknown;
+        }>(request);
+        assertExactBodyKeys(body, [
+          "targetIntegrationRevision",
+          "sourceMainRevision",
+          "expectedIntegrationRevision",
+          "expectedCanonicalHead",
+          "authorizedBy",
+          "reason",
+          "syncId",
+        ]);
+        const shaPattern = /^[a-f0-9]{40,64}$/;
+        if (
+          typeof body.targetIntegrationRevision !== "string" || !shaPattern.test(body.targetIntegrationRevision) ||
+          typeof body.sourceMainRevision !== "string" || !shaPattern.test(body.sourceMainRevision) ||
+          typeof body.expectedIntegrationRevision !== "string" || !shaPattern.test(body.expectedIntegrationRevision) ||
+          typeof body.expectedCanonicalHead !== "string" || !shaPattern.test(body.expectedCanonicalHead) ||
+          !isNonEmptyString(body.authorizedBy) || body.authorizedBy.length > 120 ||
+          !isNonEmptyString(body.reason) || body.reason.length > 500 ||
+          (body.syncId !== undefined && (!isNonEmptyString(body.syncId) || body.syncId.length > 160))
+        ) {
+          invalidBody();
+        }
+        const syncRequest = {
+          targetIntegrationRevision: body.targetIntegrationRevision as string,
+          sourceMainRevision: body.sourceMainRevision as string,
+          expectedIntegrationRevision: body.expectedIntegrationRevision as string,
+          expectedCanonicalHead: body.expectedCanonicalHead as string,
+          authorizedBy: body.authorizedBy as string,
+          reason: body.reason as string,
+          ...(typeof body.syncId === "string" ? { syncId: body.syncId } : {}),
+        };
+        const result = await this.serializeRunCommand(runId, () =>
+          builds.syncBuildBaseline!(runId, syncRequest),
+        );
         sendJson(response, 200, result);
         return;
       }
@@ -2619,7 +2671,7 @@ function toHttpError(error: unknown): HttpError {
   // CW4: a Build start or crew change refused by a CLI crew rule, with its code and reason.
   if (error instanceof CliCrewRuleError) return new HttpError(error.status, error.code, error.message);
   if (error instanceof ExtensionManagementError || error instanceof ChatSessionError || error instanceof WorkspaceStorageError) return new HttpError(error.status, error.code, error.message);
-  if (error instanceof OwnerProcessRecoveryRequiredError) {
+  if (error instanceof OwnerProcessRecoveryRequiredError || error instanceof BaselineSyncError) {
     return new HttpError(error.status, error.code, error.message);
   }
   if (error instanceof WindowsJobHostError) {

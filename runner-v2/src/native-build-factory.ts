@@ -222,6 +222,11 @@ import { RuntimeRouter, type AgentRuntimeCandidate } from "./runtime-router.js";
 import { canonicalModelIdentity } from "./verifier-contracts.js";
 import { isSensitiveKey, redactSensitiveText } from "./sensitive-redaction.js";
 import {
+  executeOwnerBaselineSync,
+  recoverInterruptedBaselineSync,
+  type OwnerBaselineSyncRequest,
+} from "./baseline-sync.js";
+import {
   readyPlanIdentity,
   rebuildSchedulerProjection,
   repairParentContractId,
@@ -953,6 +958,13 @@ export class NativeBuildFactory {
     });
     constructionResources.add("integration_workspace", () => integrationManager.cleanup());
     await integrationManager.initialize();
+    await recoverInterruptedBaselineSync({
+      runId: spec.runId,
+      schedulerStore,
+      integrationManager,
+      workspaceManager,
+      tempRecorders,
+    });
     await this.options.runtimeConstructionHooks?.afterAcquire?.("integration_workspace");
     const docsV2 = rebuildSchedulerProjection(schedulerStore.readRun(spec.runId)).projectDocsPolicyVersion === 2;
     if (docsV2) {
@@ -2894,6 +2906,20 @@ export class NativeBuildFactory {
         choice === "apply_to_project"
           ? await integrationManager.applyToProject()
           : integrationManager.descriptor(false),
+      syncBaseline: async (request: OwnerBaselineSyncRequest) =>
+        await executeOwnerBaselineSync(
+          {
+            runId: spec.runId,
+            schedulerStore,
+            integrationManager,
+            workspaceManager,
+            tempRecorders,
+            quiesceRun: async () => {
+              await finalVerificationCleanup.quiesceRun();
+            },
+          },
+          request,
+        ),
       ...(executionHostBinding?.inspectOwnerRecovery && executionHostBinding?.acknowledgeOwnerRecovery && executionHostBinding?.setQuarantined
         ? {
             ownerRecovery: {

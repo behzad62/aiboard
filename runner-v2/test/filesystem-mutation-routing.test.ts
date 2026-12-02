@@ -35,7 +35,11 @@ const privateOwners = new Set([
   // supervisors to exit first; a removal that still fails empties the folder's files (truncate) and names any it can't.
   "execution-host.ts", "execution-isolation-provider.ts",
   "final-verification-cleanup.ts", "final-verification-port-authority.ts", "final-verification-profile.ts",
-  "git-baseline.ts", "git-bootstrap.ts", "git-preflight.ts", "integration-manager.ts", "managed-process-record.ts",
+  "git-baseline.ts", "git-bootstrap.ts", "git-preflight.ts",
+  // Reviewed again 2026-12-03 (docs/runner-v2/filesystem-owner-review-2026-12-03-baseline-sync.md):
+  // integration-manager.ts also writes its atomic baseline-sync journal under <state>/baseline-sync/<runSegment>.json
+  // via exclusive temp + rename, and never touches the user project tree.
+  "integration-manager.ts", "managed-process-record.ts",
   "managed-process-supervisor.mjs", "managed-process.ts", "native-build-factory.ts", "native-process-backend.ts",
   "oci-execution-isolation-provider.ts", "owned-fence-lock.mjs", "permission-store.ts", "plugin-loader.ts",
   "portable-process-channel.ts", "portable-process-child.mjs", "portable-process-protocol.mjs", "portable-process-supervisor.mjs",
@@ -53,6 +57,9 @@ const privateOwners = new Set([
   // workspace-manager.ts now reclaims accepted/superseded task worktree directories mid-run (unlink/rm of top-level
   // node_modules and Windows junction fallback rm inside canonically verified non-symlink worktrees under workspaceRoot).
   // Never touches the user project tree.
+  // Reviewed again 2026-12-03 (docs/runner-v2/filesystem-owner-review-2026-12-03-baseline-sync.md):
+  // workspace-manager.ts also stages temporary migration patches under <state>/baseline-sync/ (exclusive wx, deleted in
+  // finally) and copies verified non-symlink untracked files into newly allocated Runner-owned attempt worktrees.
   "workspace-manager.ts",
   // Reviewed again 2026-11-18 (docs/runner-v2/filesystem-owner-review-2026-11-18-job-record-retention.md): besides its
   // records, folders and fence locks under the Job host's state directory, it now deletes a released record, its
