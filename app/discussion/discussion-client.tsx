@@ -171,6 +171,7 @@ import {
   getNativeBuildEvents,
   getNativeBuildFiles,
   getNativeBuildObservability,
+  getNativeBuildReferences,
   getNativeBuildActivity,
   registerNativePlanningSource,
   getNativeBuildTranscript,
@@ -1299,6 +1300,7 @@ function DiscussionPageInner() {
     let persistedPolicy = discussion.buildRunPolicy;
     let cachedObservability: { runId: string; at: number; value: NativeBuildObservability } | undefined;
     let observabilityInFlight: string | null = null;
+    let verifiedRunId: string | null = null;
     setNativeAttach({ since: Date.now() });
     const fileLoader = createNativeBuildFileLoader({
       load: async (runId) => await getNativeBuildFiles(connection, runId),
@@ -1310,11 +1312,24 @@ function DiscussionPageInner() {
         const requestedAt = latestDiscussion?.nativeBuildRequestedAt ?? initialRequestedAt;
         const latestSavedRunId = latestDiscussion?.nativeBuildRunId ?? savedRunId;
         if (!requestedAt) {
-          return await resolveNativeBuildRunId(
+          if (verifiedRunId === latestSavedRunId) {
+            const references = await getNativeBuildReferences(connection, discussion.id);
+            const newestReference = [...references].sort((left, right) => {
+              if (left.createdAt !== right.createdAt) {
+                return left.createdAt < right.createdAt ? 1 : -1;
+              }
+              if (left.runId === right.runId) return 0;
+              return left.runId < right.runId ? 1 : -1;
+            })[0];
+            return newestReference ? newestReference.runId : latestSavedRunId;
+          }
+          const resolved = await resolveNativeBuildRunId(
             connection,
             latestSavedRunId,
             discussion.id
           );
+          verifiedRunId = resolved;
+          return resolved;
         }
         const resolved = await resolveNativeBuildRunId(
           connection,
@@ -1326,6 +1341,7 @@ function DiscussionPageInner() {
         if (!resolved) {
           throw new Error(`Native Build ${latestSavedRunId} has not been provisioned yet.`);
         }
+        verifiedRunId = resolved;
         return resolved;
       },
       load: async (runId) => {
@@ -1582,6 +1598,7 @@ function DiscussionPageInner() {
       cancelScheduled: (handle) => window.clearTimeout(handle as number),
       intervalMs: 2_000,
       onError: (error) => {
+        verifiedRunId = null;
         setNativeAttach((current) => ({
           since: current?.since ?? Date.now(),
           error: error instanceof Error ? error.message : String(error),

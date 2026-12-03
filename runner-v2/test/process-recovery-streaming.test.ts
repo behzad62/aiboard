@@ -133,3 +133,85 @@ test("streaming recovery identity survives safe restart adoption generations", (
     void authority.revokeAll("cleanup"); fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("streaming recovery list and listGradually scan linearly and fail closed on duplicate invocationIds", async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), "aiboard-task11-streaming-linear-"));
+  const authority = createExecutionGrantAuthority({ clock: () => now });
+  const records = new Map<string, ReturnType<typeof fixtureRecord>>();
+  for (let i = 0; i < 40; i += 1) {
+    const base = fixtureRecord();
+    records.set(`stream-session-${i}`, {
+      ...base,
+      sessionId: `stream-session-${i}`,
+      lease: { ...base.lease, invocationId: `stream-invocation-${i}` },
+    });
+  }
+  // Two distinct sessions sharing the same invocationId must be excluded fail-closed.
+  const dupA = fixtureRecord();
+  const dupB = fixtureRecord();
+  records.set("dup-a", { ...dupA, sessionId: "dup-a", lease: { ...dupA.lease, invocationId: "dup-inv" } });
+  records.set("dup-b", { ...dupB, sessionId: "dup-b", lease: { ...dupB.lease, invocationId: "dup-inv" } });
+
+  let reads = 0;
+  let throwTamper = false;
+  const runtime = createStreamingProcessRecoveryRuntime({
+    runtime: { canRecoverExceptional: () => true, cleanupOwnedSession: async () => ({ released: true as const }) },
+    store: {
+      listSessionIds: () => [...records.keys()],
+      readBySession: (sessionId) => {
+        reads += 1;
+        if (throwTamper) throw new Error("tampered streaming record");
+        return records.get(sessionId) as never;
+      },
+    },
+    executionGrants: authority,
+    permissionProfile: "full",
+    workspacePath: root,
+    clock: () => now,
+  });
+  try {
+    const listed = runtime.list!();
+    assert.equal(listed.length, 40, "unique streaming sessions returned; duplicate invocationId excluded fail-closed");
+    assert.equal(listed.some((target) => target.scope.invocationId === "dup-inv"), false);
+    assert.equal(reads, records.size, "list() must read each session once (O(N), not O(N^2))");
+
+    reads = 0;
+    let yieldedDuringGradual = false;
+    const gradualPromise = runtime.listGradually!();
+    setImmediate(() => { yieldedDuringGradual = true; });
+    const gradual = await gradualPromise;
+    assert.equal(yieldedDuringGradual, true, "listGradually() yields to the event loop between batches");
+    assert.equal(gradual.length, 40);
+    assert.equal(gradual.some((target) => target.scope.invocationId === "dup-inv"), false);
+    assert.equal(reads, records.size, "listGradually() must read each session once (O(N), not O(N^2))");
+    assert.equal(runtime.inspect("dup-inv"), undefined, "inspect() still fails closed on duplicate invocationId");
+
+    // Overlapping listGradually() calls coalesce onto one scan, whereas listUnsettled() always starts fresh.
+    reads = 0;
+    const [g1, g2, unsettled] = await Promise.all([
+      runtime.listGradually!(),
+      runtime.listGradually!(),
+      runtime.listUnsettled!(),
+    ]);
+    assert.equal(g1, g2, "overlapping listGradually() calls share one in-flight scan");
+    assert.equal(unsettled.length, 40);
+    assert.equal(reads, records.size * 2, "listUnsettled() starts its own fresh scan without joining gradualList");
+
+    // A sequential listGradually() starts a new scan.
+    reads = 0;
+    await runtime.listGradually!();
+    assert.equal(reads, records.size, "sequential listGradually() starts a fresh scan");
+
+    // Tamper errors propagate fail-closed on both list() and listGradually() without wedging gradualList.
+    throwTamper = true;
+    assert.throws(() => runtime.list!(), /tampered streaming record/);
+    await assert.rejects(() => runtime.listGradually!(), /tampered streaming record/);
+    throwTamper = false;
+    reads = 0;
+    const recovered = await runtime.listGradually!();
+    assert.equal(recovered.length, 40, "subsequent listGradually() succeeds after a rejected scan");
+    assert.equal(reads, records.size);
+  } finally {
+    void authority.revokeAll("cleanup"); fs.rmSync(root, { recursive: true, force: true });
+  }
+});

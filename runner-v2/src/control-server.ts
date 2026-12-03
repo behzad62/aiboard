@@ -2350,7 +2350,11 @@ function credentialChanges(
       const loopbackAccountRunnerPortRotated =
         old.transport === "account-runner" &&
         config.transport === "account-runner" &&
-        old.secret === config.secret &&
+        // When runnerToken is absent on both sides, `secret` holds the ephemeral loopback Account
+        // Runner pairing token (`native-build-engine.ts`), which rotates alongside the port across
+        // Runner restarts and is resolved dynamically per turn by `AccountRunnerModel`. When
+        // `runnerToken` is set on either side, `secret` carries a providerApiKey and must match.
+        (old.runnerToken || config.runnerToken ? old.secret === config.secret : true) &&
         isLoopbackAccountRunnerBaseUrl(old.baseUrl) &&
         isLoopbackAccountRunnerBaseUrl(config.baseUrl) &&
         old.baseUrl !== config.baseUrl;

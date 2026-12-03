@@ -322,9 +322,7 @@ export function createStreamingProcessRecoveryRuntime(options: {
       .filter((record): record is Readonly<StreamingSessionRecord> => record?.lease.invocationId === invocationId);
     return matches.length === 1 ? matches[0] : undefined;
   };
-  const inspect = (invocationId: string): RecoveryTarget | undefined => {
-    const record = findRecord(invocationId);
-    if (!record) return undefined;
+  const toRecoveryTarget = (record: Readonly<StreamingSessionRecord>): RecoveryTarget => {
     const binding = record.backendBinding;
     const pendingEffects = record.effects.some(effect => effect.status === "pending" ||
       effect.progress?.resources.some(resource => resource.status === "in_flight"));
@@ -366,14 +364,66 @@ export function createStreamingProcessRecoveryRuntime(options: {
       requiredCapabilities: Object.freeze([]),
     });
   };
+  const inspect = (invocationId: string): RecoveryTarget | undefined => {
+    const record = findRecord(invocationId);
+    return record ? toRecoveryTarget(record) : undefined;
+  };
+  // Single O(N) pass over streaming sessions, preserving findRecord's fail-closed exclusion of
+  // ambiguous duplicate invocationIds (count === 1) without O(N^2) repeated store reads.
+  const listRecordsUnique = (records: readonly Readonly<StreamingSessionRecord>[]): readonly RecoveryTarget[] => {
+    const counts = new Map<string, number>();
+    for (const record of records) {
+      counts.set(record.lease.invocationId, (counts.get(record.lease.invocationId) ?? 0) + 1);
+    }
+    const targets: RecoveryTarget[] = [];
+    for (const record of records) {
+      if (counts.get(record.lease.invocationId) === 1) {
+        targets.push(toRecoveryTarget(record));
+      }
+    }
+    return Object.freeze(targets);
+  };
+  let gradualList: Promise<readonly RecoveryTarget[]> | undefined;
+  const STREAMING_LIST_BATCH = 32;
+  const listGraduallyOnce = async (): Promise<readonly RecoveryTarget[]> => {
+    const sessionIds = options.store.listSessionIds();
+    const records: Readonly<StreamingSessionRecord>[] = [];
+    for (let start = 0; start < sessionIds.length; start += STREAMING_LIST_BATCH) {
+      if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      for (const sessionId of sessionIds.slice(start, start + STREAMING_LIST_BATCH)) {
+        const record = options.store.readBySession(sessionId);
+        if (record) records.push(record);
+      }
+    }
+    const counts = new Map<string, number>();
+    for (const record of records) {
+      counts.set(record.lease.invocationId, (counts.get(record.lease.invocationId) ?? 0) + 1);
+    }
+    const targets: RecoveryTarget[] = [];
+    for (let start = 0; start < records.length; start += STREAMING_LIST_BATCH) {
+      if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      for (const record of records.slice(start, start + STREAMING_LIST_BATCH)) {
+        if (counts.get(record.lease.invocationId) === 1) {
+          targets.push(toRecoveryTarget(record));
+        }
+      }
+    }
+    return Object.freeze(targets);
+  };
   return Object.freeze({
     inspect,
-    list: () => Object.freeze(options.store.listSessionIds().flatMap(sessionId => {
-      const record = options.store.readBySession(sessionId);
-      if (!record) return [];
-      const target = inspect(record.lease.invocationId);
-      return target ? [target] : [];
-    })),
+    list: () => {
+      const records: Readonly<StreamingSessionRecord>[] = [];
+      for (const sessionId of options.store.listSessionIds()) {
+        const record = options.store.readBySession(sessionId);
+        if (record) records.push(record);
+      }
+      return listRecordsUnique(records);
+    },
+    listGradually: () => gradualList ??= listGraduallyOnce()
+      .finally(() => { gradualList = undefined; }),
+    // Uncoalesced fresh scan so listUnsettled() never joins an earlier observability gradualList snapshot.
+    listUnsettled: () => listGraduallyOnce(),
     async execute(request: RecoveryAuditRecord, authority: RecoveryExecutionAuthority) {
       authority.assertCurrent();
       const target = inspect(request.scope.invocationId);

@@ -1990,6 +1990,20 @@ test("a provider-config save that changes a credential refreshes the paused Buil
     assert.equal(refreshes.length, 1, "an ephemeral loopback Account Runner port + token rotation across restarts does not rebuild paused Builds");
     assert.equal((await put({ ...chatgpt, runnerToken: "token-after-second-restart", priority: 3, baseUrl: "https://proxy.example.com" })).status, 200);
     assert.equal(refreshes.length, 2, "a non-loopback endpoint change still refreshes paused Builds");
+    // Browser-pushed account-runner configs omit `runnerToken` and place the ephemeral loopback
+    // Account Runner pairing token in `secret` (`native-build-engine.ts`). Rotating port + secret
+    // across a Runner restart must not rebuild paused Builds; rotating secret on the same port still does.
+    const browserAccount = {
+      runtimeId: "github-copilot:mai-code-2", providerId: "github-copilot", modelId: "mai-code-2",
+      transport: "account-runner", baseUrl: "http://127.0.0.1:53999", secret: "pair-token-before-restart",
+      capabilities: ["*"], priority: 2,
+    };
+    assert.equal((await put(browserAccount)).status, 200);
+    assert.equal(refreshes.length, 2);
+    assert.equal((await put({ ...browserAccount, baseUrl: "http://127.0.0.1:62602", secret: "pair-token-after-restart" })).status, 200);
+    assert.equal(refreshes.length, 2, "browser loopback Account Runner port + pairing token rotation does not rebuild paused Builds");
+    assert.equal((await put({ ...browserAccount, baseUrl: "http://127.0.0.1:62602", secret: "pair-token-same-port-rotated" })).status, 200);
+    assert.equal(refreshes.length, 3, "same-port pairing token rotation still refreshes paused Builds");
   } finally {
     await server.close();
     supervisor.close();

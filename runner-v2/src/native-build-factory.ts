@@ -2799,7 +2799,7 @@ export class NativeBuildFactory {
     let observabilityInFlight: Promise<BuildObservabilitySnapshot> | undefined;
     let cachedObservabilityJson: { at: number; body: Buffer } | undefined;
     let observabilityJsonInFlight: Promise<Buffer> | undefined;
-    const OBSERVABILITY_JSON_TTL_MS = 15_000;
+    const OBSERVABILITY_JSON_TTL_MS = 25_000;
     let cachedProjectionJson: { projection: SchedulerProjection; body: Buffer } | undefined;
     let cachedEventsAllJson: { events: readonly SchedulerEvent[]; body: Buffer } | undefined;
     let cachedUsageJson: { lastSequence: number; healthKey: string; body: Buffer } | undefined;
