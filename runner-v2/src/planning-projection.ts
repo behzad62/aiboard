@@ -1643,12 +1643,38 @@ export function reducePlanningProjection(
   event: PlanningEventInput,
   context: PlanningReductionContext = {},
 ): PlanningProjection {
+  return reducePlanningProjectionInternal(current, event, context, false);
+}
+
+/**
+ * Copy-on-write variant of `reducePlanningProjection` for sequential replay loops
+ * (`reduceSchedulerEventForReplay`). Never mutates `current`; shares untouched
+ * multi-MB subtrees (`source`, `plan`, `coverageObligations`, `assignments`, etc.)
+ * across events instead of O(N^2) `structuredClone` per planning event.
+ */
+export function reducePlanningProjectionForReplay(
+  current: PlanningProjection | undefined,
+  event: PlanningEventInput,
+  context: PlanningReductionContext = {},
+): PlanningProjection {
+  return reducePlanningProjectionInternal(current, event, context, true);
+}
+
+function reducePlanningProjectionInternal(
+  current: PlanningProjection | undefined,
+  event: PlanningEventInput,
+  context: PlanningReductionContext,
+  copyOnWrite: boolean,
+): PlanningProjection {
   if (!current) return createPlanningProjection(event);
   assertPlanningActor(event);
   const eventReferences = validateEventReferences(event, current.references);
+  const hasEventReferences = Object.keys(eventReferences).length > 0;
   let next: PlanningProjection = {
-    ...cloneProjection(current),
-    references: { ...current.references, ...eventReferences },
+    ...(copyOnWrite ? current : cloneProjection(current)),
+    references: hasEventReferences
+      ? { ...current.references, ...eventReferences }
+      : (copyOnWrite ? current.references : { ...current.references }),
   };
   switch (event.type) {
     case "planning.source_registered":

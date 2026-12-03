@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import {
@@ -132,6 +133,39 @@ test("reduceSchedulerEventForReplay matches reduceSchedulerEvent byte-for-byte w
     assert.deepEqual(rebuildSchedulerProjection(events), full);
     assert.deepEqual(store.readProjection("run_cow"), full);
   } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readRunSnapshot reuses cached replay on warm reads and invalidates on external SQLite tampering", () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-replay-snapshot-"));
+  const database = join(root, "scheduler.sqlite");
+  const store = new SqliteSchedulerStore(database);
+  const external = new DatabaseSync(database);
+  try {
+    store.append(plan("run_snap"));
+    const first = store.readRunSnapshot("run_snap");
+    const second = store.readRunSnapshot("run_snap");
+    assert.strictEqual(first.projection, second.projection);
+    assert.strictEqual(first.events, second.events);
+    assert.equal(first.projection?.tasks.task_1?.status, "planned");
+
+    // Local append bumps localWriteVersion and returns updated snapshot immediately.
+    store.append(transition("run_snap", "assign:1", { taskId: "task_1", status: "assigned", patch: { assignedWorkerId: "worker_1" } }));
+    const afterAppend = store.readRunSnapshot("run_snap");
+    assert.equal(afterAppend.events.length, 2);
+    assert.equal(afterAppend.projection?.tasks.task_1?.status, "assigned");
+
+    // External in-place tampering on another SQLite connection increments PRAGMA data_version
+    // and forces a full re-validation/re-read even within FULL_REPLAY_INTERVAL_MS.
+    external.prepare("UPDATE scheduler_events SET payload_json = ? WHERE run_id = ? AND sequence = 2").run(
+      JSON.stringify({ taskId: "task_missing", status: "assigned", patch: {} }),
+      "run_snap",
+    );
+    assert.throws(() => store.readRunSnapshot("run_snap"), /Unknown task task_missing/i);
+  } finally {
+    external.close();
     store.close();
     rmSync(root, { recursive: true, force: true });
   }

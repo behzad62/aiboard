@@ -64,6 +64,8 @@ const FULL_REPLAY_INTERVAL_MS = 30_000;
 interface RunReplay {
   readonly rows: readonly string[];
   readonly validatedAt: number;
+  readonly dataVersion: number;
+  readonly localWriteVersion: number;
   readonly events: readonly SchedulerEvent[];
   readonly projection: SchedulerProjection | undefined;
 }
@@ -71,6 +73,7 @@ interface RunReplay {
 export class SqliteSchedulerStore implements SchedulerStore {
   private readonly database: DatabaseSync;
   private readonly replays = new Map<string, RunReplay>();
+  private localWriteVersion = 0;
   private readonly readOnly: boolean;
   private readonly evidenceStore?: EvidenceStore;
   private readonly artifacts?: Pick<ArtifactStore, "verifySync">;
@@ -108,7 +111,7 @@ export class SqliteSchedulerStore implements SchedulerStore {
   append(input: NewSchedulerEvent): SchedulerEvent {
     this.database.exec("BEGIN IMMEDIATE");
     try {
-      const prior = this.replayed(input.runId);
+      const prior = this.replayed(input.runId, true);
       const priorEvents = prior.events;
       // Copy-on-write replay reducer never mutates prior.projection, so a refused
       // append leaves the cached replay untouched without cloning multi-MB history.
@@ -233,6 +236,7 @@ export class SqliteSchedulerStore implements SchedulerStore {
           JSON.stringify(event.payload)
         );
       this.database.exec("COMMIT");
+      this.localWriteVersion += 1;
       this.replays.set(input.runId, {
         rows: [...prior.rows, rowKey({
           event_id: event.eventId,
@@ -245,6 +249,8 @@ export class SqliteSchedulerStore implements SchedulerStore {
           payload_json: JSON.stringify(event.payload),
         })],
         validatedAt: prior.validatedAt,
+        dataVersion: prior.dataVersion,
+        localWriteVersion: this.localWriteVersion,
         events: [...prior.events, structuredClone(event)],
         projection: nextProjection,
       });
@@ -264,47 +270,97 @@ export class SqliteSchedulerStore implements SchedulerStore {
     return projection && structuredClone(projection);
   }
 
+  readRunSnapshot(runId: string): {
+    readonly events: readonly SchedulerEvent[];
+    readonly projection: SchedulerProjection | undefined;
+  } {
+    const replay = this.replayed(runId);
+    return { events: replay.events, projection: replay.projection };
+  }
+
   /**
    * The run's validated events and projection. Every read and append used to decode and re-validate
    * the whole log; with the client polling events and the projection every second, that kept the
-   * runner's event loop saturated and every evidence command waited behind it (tunnel run). The raw
-   * rows are still read every time: rows identical to the previous replay keep its validated events,
-   * new rows are folded and validated onto it, and any rewritten row, or a replay older than
-   * FULL_REPLAY_INTERVAL_MS, falls back to the full replay.
+   * runner's event loop saturated and every evidence command waited behind it (tunnel run).
+   * When neither this connection (`localWriteVersion`) nor another connection (`PRAGMA data_version`)
+   * has committed since the last validated replay within `FULL_REPLAY_INTERVAL_MS`, the cached
+   * replay is returned directly without re-scanning the table. Otherwise the raw rows are read,
+   * unchanged prefixes keep their validated events, new rows are folded and validated, and any
+   * rewritten row or aged replay falls back to a full replay.
    */
-  private replayed(runId: string): RunReplay {
-    const rows = this.database
-      .prepare("SELECT * FROM scheduler_events WHERE run_id = ? ORDER BY sequence")
-      .all(runId) as unknown as EventRow[];
-    const keys = rows.map(rowKey);
-    const cached = this.replays.get(runId);
-    this.replays.delete(runId);
-    if (
-      cached && Date.now() - cached.validatedAt < FULL_REPLAY_INTERVAL_MS &&
-      keys.length >= cached.rows.length && cached.rows.every((key, index) => key === keys[index])
-    ) {
-      const added = rows.slice(cached.rows.length).map(decode);
-      let projection = cached.projection;
-      for (const event of added) {
-        const next = reduceSchedulerEventForReplay(projection, event);
-        validateSchedulerEvent(projection, event, this.evidenceStore, this.artifacts, this.validateCleanupReceipt, this.validateExecutionProfile);
-        projection = next;
+  private replayed(runId: string, inTransaction = false): RunReplay {
+    if (!inTransaction) this.database.exec("BEGIN DEFERRED");
+    try {
+      // Acquire a consistent MVCC read snapshot before reading PRAGMA data_version so the
+      // version check and row scan observe the exact same committed state.
+      this.database.prepare("SELECT 1 FROM scheduler_events LIMIT 1").get();
+      const versionRow = this.database.prepare("PRAGMA data_version").get() as
+        | { readonly data_version?: number }
+        | undefined;
+      const currentDataVersion = Number(versionRow?.data_version ?? -1);
+      const cached = this.replays.get(runId);
+      if (
+        cached &&
+        cached.dataVersion === currentDataVersion &&
+        cached.localWriteVersion === this.localWriteVersion &&
+        Date.now() - cached.validatedAt < FULL_REPLAY_INTERVAL_MS
+      ) {
+        if (!inTransaction) this.database.exec("COMMIT");
+        return cached;
       }
-      const extended = { rows: keys, validatedAt: cached.validatedAt, events: added.length ? [...cached.events, ...added] : cached.events, projection };
-      this.replays.set(runId, extended);
-      return extended;
+      const rows = this.database
+        .prepare("SELECT * FROM scheduler_events WHERE run_id = ? ORDER BY sequence")
+        .all(runId) as unknown as EventRow[];
+      const keys = rows.map(rowKey);
+      this.replays.delete(runId);
+      if (
+        cached && Date.now() - cached.validatedAt < FULL_REPLAY_INTERVAL_MS &&
+        keys.length >= cached.rows.length && cached.rows.every((key, index) => key === keys[index])
+      ) {
+        const added = rows.slice(cached.rows.length).map(decode);
+        let projection = cached.projection;
+        for (const event of added) {
+          const next = reduceSchedulerEventForReplay(projection, event);
+          validateSchedulerEvent(projection, event, this.evidenceStore, this.artifacts, this.validateCleanupReceipt, this.validateExecutionProfile);
+          projection = next;
+        }
+        const extended: RunReplay = {
+          rows: keys,
+          validatedAt: cached.validatedAt,
+          dataVersion: currentDataVersion,
+          localWriteVersion: this.localWriteVersion,
+          events: added.length ? [...cached.events, ...added] : cached.events,
+          projection,
+        };
+        this.replays.set(runId, extended);
+        if (!inTransaction) this.database.exec("COMMIT");
+        return extended;
+      }
+      const events = rows.map(decode);
+      const projection = replaySchedulerEvents(
+        events,
+        this.evidenceStore,
+        this.artifacts,
+        this.validateCleanupReceipt,
+        this.validateExecutionProfile,
+      );
+      const replay: RunReplay = {
+        rows: keys,
+        validatedAt: Date.now(),
+        dataVersion: currentDataVersion,
+        localWriteVersion: this.localWriteVersion,
+        events,
+        projection,
+      };
+      this.replays.set(runId, replay);
+      if (!inTransaction) this.database.exec("COMMIT");
+      return replay;
+    } catch (error) {
+      if (!inTransaction) {
+        try { this.database.exec("ROLLBACK"); } catch {}
+      }
+      throw error;
     }
-    const events = rows.map(decode);
-    const projection = replaySchedulerEvents(
-      events,
-      this.evidenceStore,
-      this.artifacts,
-      this.validateCleanupReceipt,
-      this.validateExecutionProfile,
-    );
-    const replay = { rows: keys, validatedAt: Date.now(), events, projection };
-    this.replays.set(runId, replay);
-    return replay;
   }
 
   close(): void {

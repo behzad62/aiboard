@@ -2817,7 +2817,7 @@ export class NativeBuildFactory {
       usage: () => {
         const budget = budgetLedger.readonlySnapshot(spec.runId);
         return {
-          ...budget,
+          ...compactBudgetForWire(budget),
           attributedModelReservationCount: Object.values(budget.reservations).filter(
             (reservation) => reservation.kind === "model" && reservation.attribution
           ).length,
@@ -2848,8 +2848,14 @@ export class NativeBuildFactory {
             lastSequence: session.lastSequence,
           }));
           const toolCalls = toolCallSummarizer.list();
-          const schedulerEvents = schedulerStore.readRun(spec.runId);
-          const schedulerProjection = rebuildSchedulerProjection(schedulerEvents);
+          const schedulerSnapshot = schedulerStore.readRunSnapshot
+            ? schedulerStore.readRunSnapshot(spec.runId)
+            : undefined;
+          const schedulerEvents = schedulerSnapshot
+            ? schedulerSnapshot.events
+            : schedulerStore.readRun(spec.runId);
+          const schedulerProjection = schedulerSnapshot?.projection
+            ?? rebuildSchedulerProjection(schedulerEvents);
           const executionEnforcement = await executionIsolation.enforcementState();
           const processListing = processRecoveryRuntime.listForObservability
             ? await processRecoveryRuntime.listForObservability(SETTLED_PROCESSES_LISTED)
@@ -2868,7 +2874,7 @@ export class NativeBuildFactory {
             ...(processListing.hiddenSettled
               ? { hiddenSettledSummary: processListing.hiddenSettled }
               : {}),
-            recovery: processRecovery.records(),
+            recovery: schedulerProjection.processRecovery ?? {},
           });
           const finalGeneration = schedulerProjection.finalVerification?.current;
           const diagnostics = finalGeneration
@@ -2889,7 +2895,7 @@ export class NativeBuildFactory {
             taskDecomposition: projectTaskDecompositionObservability(
               schedulerProjection, schedulerEvents, observedBudget,
             ),
-            budget: observedBudget,
+            budget: compactBudgetForWire(observedBudget),
             toolCallCount: toolCalls.length,
             agents,
             tools: toolCalls.slice(-1_000),
@@ -5650,4 +5656,28 @@ async function cachedIntegrationFiles<T extends { readonly revision?: string; re
     inFlight: request,
   });
   return cloneIntegrationFilesSnapshot((await request) as T);
+}
+
+/**
+ * Strips settled tool reservations and closed active segments from wire budget payloads
+ * (`GET /build/observability` and `GET /build/usage`). Long runs accumulate tens of thousands
+ * of tool/segment rows (~15 MB JSON per poll), whereas clients only inspect model reservations
+ * (for actor attribution / planning view) and open active segments (for live working state).
+ * In-process projections (`projectNativeModelUsage`, `projectTaskDecompositionObservability`,
+ * `projectBuildPerformanceObservability`) still receive the full `BudgetProjection`.
+ */
+function compactBudgetForWire(budget: BudgetProjection): BudgetProjection {
+  const reservations: BudgetProjection["reservations"] = {};
+  for (const [id, reservation] of Object.entries(budget.reservations)) {
+    if (reservation.kind === "model") reservations[id] = reservation;
+  }
+  const activeSegments: BudgetProjection["activeSegments"] = {};
+  for (const [id, segment] of Object.entries(budget.activeSegments)) {
+    if (segment.durationMs === undefined) activeSegments[id] = segment;
+  }
+  return {
+    ...budget,
+    reservations,
+    activeSegments,
+  };
 }

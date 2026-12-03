@@ -296,8 +296,10 @@ function isRunnerSessionStore(database: DatabaseSync, tables: readonly string[])
 
 function collectValueHashes(value: unknown, hashes: Set<string>): void {
   if (typeof value === "string") {
-    for (const hash of hashesIn(Buffer.from(value, "utf8"))) hashes.add(hash);
+    if (value.length < 64) return;
+    for (const match of value.matchAll(HASH_PATTERN)) hashes.add(match[0]);
   } else if (value instanceof Uint8Array) {
+    if (value.byteLength < 64) return;
     for (const hash of hashesIn(Buffer.from(value))) hashes.add(hash);
   }
 }

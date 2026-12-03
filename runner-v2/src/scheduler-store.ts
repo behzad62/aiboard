@@ -189,6 +189,7 @@ import {
 import {
   isPlanningEventType,
   reducePlanningProjection,
+  reducePlanningProjectionForReplay,
   type PlanningEventType,
   type PlanningProjection,
 } from "./planning-projection.js";
@@ -1463,6 +1464,14 @@ export interface SchedulerStore {
   readRun(runId: string, afterSequence?: number): SchedulerEvent[];
   /** The projection the run's events fold to, when the store keeps it; a copy the caller may change. */
   readProjection?(runId: string): SchedulerProjection | undefined;
+  /**
+   * Read-only snapshot of both the validated events and projection in one store read
+   * without cloning multi-MB history. Callers MUST NOT mutate the returned objects.
+   */
+  readRunSnapshot?(runId: string): {
+    readonly events: readonly SchedulerEvent[];
+    readonly projection: SchedulerProjection | undefined;
+  };
   close(): void;
 }
 
@@ -4059,12 +4068,16 @@ function reduceSchedulerEventInternal(
     ),
     architectQuestions: { ...current.architectQuestions },
     reviews: { ...current.reviews },
-    submissionHistory: !copyOnWrite || event.type === "task.transitioned"
+    submissionHistory: !copyOnWrite
       ? cloneSubmissionHistory(current.submissionHistory)
-      : current.submissionHistory,
-    reviewHistory: !copyOnWrite || event.type === "review.decided"
+      : event.type === "task.transitioned" && event.payload.status === "submitted"
+        ? { ...(current.submissionHistory ?? {}) }
+        : current.submissionHistory,
+    reviewHistory: !copyOnWrite
       ? cloneReviewHistory(current.reviewHistory)
-      : current.reviewHistory,
+      : event.type === "review.decided"
+        ? { ...(current.reviewHistory ?? {}) }
+        : current.reviewHistory,
     ...(current.finalVerification
       ? { finalVerification: cloneFinalVerificationProjection(current.finalVerification) }
       : {}),
@@ -4233,7 +4246,7 @@ function reduceSchedulerEventInternal(
         throw new Error("Plan start refused: owner and current execution policies must match exactly.");
       }
     }
-    next.planning = reducePlanningProjection(current.planning, {
+    next.planning = (copyOnWrite ? reducePlanningProjectionForReplay : reducePlanningProjection)(current.planning, {
       runId: event.runId,
       type: event.type,
       occurredAt: event.occurredAt,

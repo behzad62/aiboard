@@ -568,7 +568,11 @@ export class ProcessRecoveryController {
   private readonly generating = new Map<string, Promise<RecoveryAuditRecord>>();
   constructor(private readonly options: ProcessRecoveryControllerOptions) {}
   records(): Readonly<Record<string, RecoveryAuditRecord>> {
-    return rebuildSchedulerProjection(this.options.store.readRun(this.options.runId)).processRecovery ?? {};
+    const projection = this.options.store.readRunSnapshot
+      ? this.options.store.readRunSnapshot(this.options.runId).projection
+      : this.options.store.readProjection?.(this.options.runId) ??
+        rebuildSchedulerProjection(this.options.store.readRun(this.options.runId));
+    return projection?.processRecovery ?? {};
   }
   async submit(value: unknown): Promise<RecoveryAuditRecord> {
     const proposal = parseRecoveryProposal(value);
