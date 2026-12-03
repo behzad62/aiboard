@@ -9,13 +9,16 @@ export interface BuildCrewMember {
 }
 
 /**
- * The owner's Build roles. The reviewer is the preferred model for plan review, task verification
- * and deliverable review; when it is unavailable (or authored the change) the runner falls back to
- * another configured model. No workers means the Architect's model also implements the tasks.
+ * The owner's Build roles. The reviewer is the primary model for plan review, task verification
+ * and deliverable review; `fallbackReviewers` (when set) are tried in order only if the primary
+ * reviewer is unavailable. Workers are never used as reviewers unless explicitly listed as the
+ * reviewer or an alternative reviewer. No workers means the Architect's model also implements tasks.
  */
 export interface BuildCrew {
   architect: BuildCrewMember;
   reviewer: BuildCrewMember | null;
+  /** Optional ordered alternative reviewers used only when the primary reviewer is unavailable. */
+  fallbackReviewers?: BuildCrewMember[];
   workers: BuildCrewMember[];
 }
 
@@ -24,12 +27,12 @@ export interface BuildCrewRuntime extends BuildCrewMember {
 }
 
 export interface BuildCrewRuntimes {
-  /** Priority order: Architect, reviewer, then workers. */
+  /** Priority order: Architect, primary reviewer, alternative reviewers, then workers. */
   runtimes: BuildCrewRuntime[];
   architectRuntimeId: string;
   reviewerRuntimeId: string | null;
   workerRuntimeIds: string[];
-  /** Every configured runtime: the reviewer is preferred, the rest are its fallback. */
+  /** Explicit reviewer + alternative reviewers in order (or all non-CLI runtimes if no reviewer is set). */
   verifierRuntimeIds: string[];
 }
 
@@ -61,6 +64,14 @@ export function serializeBuildWorkers(workers: readonly BuildCrewMember[]): stri
   return JSON.stringify(workers.map(({ modelId, reasoningEffort }) => ({ modelId, reasoningEffort })));
 }
 
+export function parseBuildFallbackReviewers(value: string | null | undefined): BuildCrewMember[] {
+  return (parseBuildWorkers(value) ?? []).filter((member) => !isCliRuntimeId(member.modelId));
+}
+
+export function serializeBuildFallbackReviewers(reviewers: readonly BuildCrewMember[]): string {
+  return serializeBuildWorkers(reviewers.filter((member) => !isCliRuntimeId(member.modelId)));
+}
+
 /**
  * The crew a Build session runs. Sessions saved before per-role efforts keep their meaning: every
  * participant except the Architect and reviewer is a worker at the session reasoning effort.
@@ -74,6 +85,7 @@ export function buildCrewFromDiscussion(
     | "reasoningEffort"
     | "buildArchitectReasoningEffort"
     | "buildReviewerReasoningEffort"
+    | "buildFallbackReviewers"
     | "buildWorkers"
   >
 ): BuildCrew | null {
@@ -92,6 +104,7 @@ export function buildCrewFromDiscussion(
         reasoningEffort: discussion.buildReviewerReasoningEffort ?? sessionEffort,
       }
     : null;
+  const fallbackReviewers = parseBuildFallbackReviewers(discussion.buildFallbackReviewers);
   const workers =
     parseBuildWorkers(discussion.buildWorkers) ??
     [...new Set(participants)]
@@ -103,6 +116,7 @@ export function buildCrewFromDiscussion(
       reasoningEffort: discussion.buildArchitectReasoningEffort ?? sessionEffort,
     },
     reviewer,
+    ...(fallbackReviewers.length > 0 ? { fallbackReviewers } : {}),
     workers,
   };
 }
@@ -113,6 +127,7 @@ export function buildCrewModelIds(crew: BuildCrew): string[] {
     ...new Set([
       crew.architect.modelId,
       ...(crew.reviewer ? [crew.reviewer.modelId] : []),
+      ...(crew.fallbackReviewers ?? []).map((member) => member.modelId),
       ...crew.workers.map((worker) => worker.modelId),
     ]),
   ];
@@ -121,8 +136,9 @@ export function buildCrewModelIds(crew: BuildCrew): string[] {
 /**
  * One runner runtime per (model, reasoning effort). A model's first effort keeps the plain model id
  * (so existing runs and provider configs stay addressable); another effort of the same model gets
- * `model#effort`. The runner compares models, not runtime ids, for reviewer independence. A CLI worker is never
- * a verifier candidate (CLI workers plan §3.13): the Runner refuses a crew that lists one.
+ * `model#effort`. When the owner picks a primary Reviewer, `verifierRuntimeIds` contains ONLY that
+ * primary Reviewer followed by any explicit alternative reviewers (`fallbackReviewers`) — never
+ * unrelated worker models. A CLI worker is never a verifier candidate (CLI workers plan §3.13).
  */
 export function selectBuildCrewRuntimes(crew: BuildCrew): BuildCrewRuntimes {
   const runtimes: BuildCrewRuntime[] = [];
@@ -139,13 +155,21 @@ export function selectBuildCrewRuntimes(crew: BuildCrew): BuildCrewRuntimes {
   };
   const architectRuntimeId = runtimeFor(crew.architect);
   const reviewerRuntimeId = crew.reviewer ? runtimeFor(crew.reviewer) : null;
+  const fallbackReviewerRuntimeIds = (crew.fallbackReviewers ?? []).map(runtimeFor);
   const workerRuntimeIds = [...new Set(crew.workers.map(runtimeFor))];
+  const explicitVerifiers = reviewerRuntimeId
+    ? [...new Set([reviewerRuntimeId, ...fallbackReviewerRuntimeIds])].filter((runtimeId) => !isCliRuntimeId(runtimeId))
+    : [];
+  const verifierRuntimeIds =
+    explicitVerifiers.length > 0
+      ? explicitVerifiers
+      : runtimes.map((runtime) => runtime.runtimeId).filter((runtimeId) => !isCliRuntimeId(runtimeId));
   return {
     runtimes,
     architectRuntimeId,
     reviewerRuntimeId,
     workerRuntimeIds: workerRuntimeIds.length > 0 ? workerRuntimeIds : [architectRuntimeId],
-    verifierRuntimeIds: runtimes.map((runtime) => runtime.runtimeId).filter((runtimeId) => !isCliRuntimeId(runtimeId)),
+    verifierRuntimeIds,
   };
 }
 

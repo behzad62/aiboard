@@ -352,7 +352,7 @@ test("verifier selection prefers a distinct model, falls back to fresh context, 
   });
 });
 
-test("the owner's Reviewer ranks first, even on the Architect's model, and falls back when unavailable or an author", () => {
+test("the owner's Reviewer ranks first, even on the Architect's or author's model, and falls back only when unavailable", () => {
   const health = new ProviderHealthRegistry({ clock: () => 1_000 });
   const candidates: AgentRuntimeCandidate[] = [
     { runtimeId: "openai:gpt-code", providerId: "openai", modelId: "gpt-code", capabilities: ["code"], priority: 0 },
@@ -375,14 +375,14 @@ test("the owner's Reviewer ranks first, even on the Architect's model, and falls
   // A distinct Reviewer below another distinct candidate in priority still wins.
   const google = new RuntimeRouter({ candidates, health, preferredVerifierRuntimeId: "google:gemini-code" });
   assert.deepEqual(select(google), ["google:gemini-code", "distinct_model"]);
-  // The owner may deliberately review with the Architect's model at another effort: fresh context.
+  // The owner's explicit Reviewer wins even when sharing the Architect's or a worker's base model (honestly recorded as fresh_context).
   const sameModel = new RuntimeRouter({ candidates, health, preferredVerifierRuntimeId: "openai:gpt-code@high" });
   assert.deepEqual(select(sameModel), ["openai:gpt-code@high", "fresh_context"]);
-  // A Reviewer that authored the change never reviews it.
-  assert.deepEqual(select(google, ["google:gemini-code"]), ["anthropic:claude-code", "distinct_model"]);
+  assert.deepEqual(select(sameModel, ["openai:gpt-code"]), ["openai:gpt-code@high", "fresh_context"]);
+  assert.deepEqual(select(google, ["google:gemini-code"]), ["google:gemini-code", "fresh_context"]);
   // Without a preference the priority-ordered distinct choice is unchanged.
   assert.deepEqual(select(new RuntimeRouter({ candidates, health })), ["anthropic:claude-code", "distinct_model"]);
-  // An unavailable Reviewer falls back to the next candidate.
+  // An unavailable Reviewer falls back to the next configured candidate.
   health.recordFailure("google", { kind: "usage_limit", message: "no credits" });
   assert.deepEqual(select(google), ["anthropic:claude-code", "distinct_model"]);
 });

@@ -1,6 +1,11 @@
 import type { ClientStore } from "./store";
 import { migrateProviderCapabilitySettings } from "./provider-capability-migration";
-import { parseBuildWorkers, serializeBuildWorkers } from "./build-crew";
+import {
+  parseBuildFallbackReviewers,
+  parseBuildWorkers,
+  serializeBuildFallbackReviewers,
+  serializeBuildWorkers,
+} from "./build-crew";
 import {
   migrateFullModelId,
   migrateModelIdKeyedRecord,
@@ -88,6 +93,13 @@ export function migrateClientStoreModelSelections(
       | string
       | null
       | undefined;
+    const fallbackReviewers = parseBuildFallbackReviewers(discussion.buildFallbackReviewers);
+    if (fallbackReviewers.length > 0) {
+      const migrated = serializeBuildFallbackReviewers(
+        fallbackReviewers.map((reviewer) => ({ ...reviewer, modelId: migrateFull(reviewer.modelId) as string }))
+      );
+      if (migrated !== discussion.buildFallbackReviewers) discussion.buildFallbackReviewers = migrated;
+    }
     const workers = parseBuildWorkers(discussion.buildWorkers);
     if (workers) {
       const migrated = serializeBuildWorkers(

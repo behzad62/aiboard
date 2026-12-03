@@ -1351,13 +1351,10 @@ export class NativeBuildFactory {
       cliWorkerDriver: true,
     });
     const architectRouter = new RuntimeRouter({ candidates, health });
-    // The owner's Reviewer ranks first for every verifier role. Under the strict independence setting a
-    // Reviewer sharing the Architect's model would block a distinct candidate, so it stays priority-ordered.
+    // The owner's explicit Reviewer always ranks first for every verifier role unless it is unavailable;
+    // any alternative verifiers in `spec.verifierRuntimeIds` serve strictly as fallbacks.
     const reviewer = spec.reviewerRuntimeId ? candidates.find((candidate) => candidate.runtimeId === spec.reviewerRuntimeId) : undefined;
-    const architectCandidate = candidates.find((candidate) => candidate.runtimeId === spec.architectRuntimeId);
-    const preferredVerifierRuntimeId = reviewer && !(spec.alwaysRequireIndependentVerifier && architectCandidate &&
-      canonicalModelIdentity(reviewer.modelId) === canonicalModelIdentity(architectCandidate.modelId))
-      ? reviewer.runtimeId : undefined;
+    const preferredVerifierRuntimeId = reviewer?.runtimeId;
     const verifierRouter = new RuntimeRouter({ candidates, health, ...(preferredVerifierRuntimeId ? { preferredVerifierRuntimeId } : {}) });
     // Benchmark attempts freeze capability identity: no managed extensions and no management tools.
     const extensions = spec.benchmark ? undefined : this.options.extensions;

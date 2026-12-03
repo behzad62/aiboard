@@ -71,7 +71,7 @@ import { applyHomeBatch, keyHint, readAiboardHome, type AiboardHomeSnapshot, typ
 import { buildAllowedOriginSet, isAllowedBrowserOrigin, normalizeOrigin } from "./browser-origins.js";
 import { catalogVersion } from "./generated/model-catalog.js";
 import { snapshotProvider } from "./home-model-policy.js";
-import { loadStoredProviderConfigs, PushedConfigError, resolvePushedConfig, takesKeyFromHome } from "./home-provider-configs.js";
+import { isLoopbackAccountRunnerBaseUrl, loadStoredProviderConfigs, PushedConfigError, resolvePushedConfig, takesKeyFromHome } from "./home-provider-configs.js";
 import { MANUAL_PROXY_PRINCIPAL, type ModelProxy } from "./model-proxy.js";
 import { CliWorkerShutdownError, CliWorkerTestBusyError, CliWorkerTestRefusedError, type CliWorkerDetection } from "./cli-worker-detection.js";
 import { isCliWorkerProviderId } from "./cli-worker-config.js";
@@ -2329,10 +2329,24 @@ function credentialChanges(
   return next
     .filter((config) => {
       const old = before.get(config.runtimeId);
-      return old !== undefined && (
-        old.secret !== config.secret || old.runnerToken !== config.runnerToken ||
-        old.baseUrl !== config.baseUrl || old.transport !== config.transport
-      );
+      if (old === undefined) return false;
+      const secretOrTransportChanged =
+        old.secret !== config.secret ||
+        old.runnerToken !== config.runnerToken ||
+        old.transport !== config.transport;
+      if (secretOrTransportChanged) return true;
+      if (old.baseUrl === config.baseUrl) return false;
+      // Ephemeral loopback Account Runner port changes across Runner restarts are resolved dynamically
+      // per turn by AccountRunnerModel + HomeBackedProviderConfigStore and do not need a Build rebuild.
+      if (
+        old.transport === "account-runner" &&
+        config.transport === "account-runner" &&
+        isLoopbackAccountRunnerBaseUrl(old.baseUrl) &&
+        isLoopbackAccountRunnerBaseUrl(config.baseUrl)
+      ) {
+        return false;
+      }
+      return true;
     })
     .map((config) => ({ runtimeId: config.runtimeId, providerId: config.providerId }));
 }

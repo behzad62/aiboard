@@ -65,7 +65,11 @@ import {
 import { normalizeBuildTasksForResume } from "@/lib/orchestrator/build";
 import { chatTurns, nextChatRound } from "@/lib/orchestrator/chat";
 import { normalizeBuildSettings } from "@/lib/orchestrator/build-policy";
-import { serializeBuildWorkers, type BuildCrewMember } from "./build-crew";
+import {
+  serializeBuildFallbackReviewers,
+  serializeBuildWorkers,
+  type BuildCrewMember,
+} from "./build-crew";
 
 export { runClientDiscussion as runDiscussion, stopDiscussion };
 export type { OrchestratorEvent } from "./engine";
@@ -381,6 +385,7 @@ export interface DiscussionConfigInput {
   /** Build crew; omitted fields keep the saved value. */
   reviewerModelId?: string | null;
   buildReviewerReasoningEffort?: ReasoningEffort | null;
+  buildFallbackReviewers?: BuildCrewMember[];
   buildArchitectReasoningEffort?: ReasoningEffort | null;
   buildWorkers?: BuildCrewMember[];
   verbosity?: Verbosity;
@@ -517,6 +522,12 @@ export function updateDiscussionConfig(
       buildSettings.alwaysRequireIndependentVerifier;
     if (input.reviewerModelId !== undefined) patch.reviewerModelId = input.reviewerModelId;
     if (input.buildReviewerReasoningEffort !== undefined) patch.buildReviewerReasoningEffort = input.buildReviewerReasoningEffort;
+    if (input.buildFallbackReviewers !== undefined) {
+      patch.buildFallbackReviewers =
+        input.buildFallbackReviewers.length > 0
+          ? serializeBuildFallbackReviewers(input.buildFallbackReviewers)
+          : null;
+    }
     if (input.buildArchitectReasoningEffort !== undefined) patch.buildArchitectReasoningEffort = input.buildArchitectReasoningEffort;
     if (input.buildWorkers !== undefined) patch.buildWorkers = serializeBuildWorkers(input.buildWorkers);
   }
@@ -588,6 +599,7 @@ export interface CreateDiscussionInput {
   judgeModelId?: string | null;
   reviewerModelId?: string | null;
   buildReviewerReasoningEffort?: ReasoningEffort | null;
+  buildFallbackReviewers?: BuildCrewMember[];
   buildArchitectReasoningEffort?: ReasoningEffort | null;
   /** Build mode: explicit workers; omitted keeps the participants-minus-roles derivation. */
   buildWorkers?: BuildCrewMember[];
@@ -646,6 +658,10 @@ export function createDiscussion(input: CreateDiscussionInput): { id: string } {
     reviewerModelId: input.reviewerModelId ?? null,
     buildReviewerReasoningEffort:
       input.mode === "build" ? input.buildReviewerReasoningEffort ?? null : undefined,
+    buildFallbackReviewers:
+      input.mode === "build" && input.buildFallbackReviewers && input.buildFallbackReviewers.length > 0
+        ? serializeBuildFallbackReviewers(input.buildFallbackReviewers)
+        : undefined,
     buildArchitectReasoningEffort:
       input.mode === "build" ? input.buildArchitectReasoningEffort ?? null : undefined,
     buildWorkers:

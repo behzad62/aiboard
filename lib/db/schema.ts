@@ -415,6 +415,11 @@ export interface Discussion {
   reviewerModelId?: string | null;
   /** Build mode: reasoning effort for the reviewer; null/undefined = `reasoningEffort`. */
   buildReviewerReasoningEffort?: ReasoningEffort | null;
+  /**
+   * Build mode: optional JSON `{ modelId, reasoningEffort }[]` ordered list of alternative
+   * reviewers/verifiers used only when the primary reviewer is unavailable.
+   */
+  buildFallbackReviewers?: string | null;
   /** Build mode: reasoning effort for the Architect; null/undefined = `reasoningEffort`. */
   buildArchitectReasoningEffort?: ReasoningEffort | null;
   /**

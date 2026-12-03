@@ -225,7 +225,9 @@ export function BuildCrewPicker({
   const nameOf = (id: string) =>
     models.find((model) => model.fullId === id)?.name ?? cliOption(id)?.name ?? cliRuntimeDisplayName(id) ?? id;
   const [draftWorker, setDraftWorker] = useState<BuildCrewMember>({ modelId: "", reasoningEffort: "default" });
+  const [draftFallbackReviewer, setDraftFallbackReviewer] = useState<BuildCrewMember>({ modelId: "", reasoningEffort: "default" });
   const reviewer = value.reviewer;
+  const fallbackReviewers = value.fallbackReviewers ?? [];
   const reviewerSharesArchitect = reviewer?.modelId === value.architect.modelId;
   const reviewerAlsoWorks = reviewer ? value.workers.some((worker) => worker.modelId === reviewer.modelId) : false;
   const duties = reviewerDuties(planning);
@@ -237,6 +239,36 @@ export function BuildCrewPicker({
       ...value,
       reviewer: { modelId: reviewer?.modelId ?? value.architect.modelId, reasoningEffort: reviewer?.reasoningEffort ?? "default", ...patch },
     });
+  const setFallbackReviewer = (index: number, patch: Partial<BuildCrewMember>) =>
+    onChange({
+      ...value,
+      fallbackReviewers: fallbackReviewers.map((entry, i) => (i === index ? { ...entry, ...patch } : entry)),
+    });
+  const removeFallbackReviewer = (index: number) =>
+    onChange({
+      ...value,
+      fallbackReviewers: fallbackReviewers.filter((_, i) => i !== index),
+    });
+  const moveFallbackReviewer = (index: number, offset: -1 | 1) => {
+    const next = [...fallbackReviewers];
+    const [moved] = next.splice(index, 1);
+    next.splice(index + offset, 0, moved!);
+    onChange({ ...value, fallbackReviewers: next });
+  };
+  const duplicateFallbackReviewer = Boolean(draftFallbackReviewer.modelId) && (
+    (reviewer?.modelId === draftFallbackReviewer.modelId && reviewer.reasoningEffort === draftFallbackReviewer.reasoningEffort) ||
+    fallbackReviewers.some(
+      (entry) => entry.modelId === draftFallbackReviewer.modelId && entry.reasoningEffort === draftFallbackReviewer.reasoningEffort
+    )
+  );
+  const addFallbackReviewer = () => {
+    if (!draftFallbackReviewer.modelId || duplicateFallbackReviewer || isCliRuntimeId(draftFallbackReviewer.modelId)) return;
+    onChange({
+      ...value,
+      fallbackReviewers: [...fallbackReviewers, { ...draftFallbackReviewer }],
+    });
+    setDraftFallbackReviewer({ modelId: "", reasoningEffort: draftFallbackReviewer.reasoningEffort });
+  };
   const setWorker = (index: number, patch: Partial<BuildCrewMember>) =>
     onChange({ ...value, workers: value.workers.map((worker, i) => (i === index ? { ...worker, ...patch } : worker)) });
   const removeWorker = (index: number) =>
@@ -310,8 +342,8 @@ export function BuildCrewPicker({
         </div>
         <p className="text-xs text-muted-foreground">
           {full
-            ? "Preferred model for independent plan checks, task reviews when plan approval is enabled, and final integrated-build verification when required. It reports findings; the Architect decides on repairs and acceptance."
-            : "Preferred for enabled independent review gates; reports findings but does not approve work."}
+            ? "Primary model for independent plan checks, task reviews when plan approval is enabled, and final integrated-build verification. Always runs unless unavailable; alternative reviewers below are used only as fallbacks. Workers are never used as reviewers unless listed here."
+            : "Primary model for enabled review gates; runs unless unavailable. Alternative reviewers below are fallbacks."}
         </p>
         <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,14rem)]">
           <ModelSelect
@@ -331,16 +363,112 @@ export function BuildCrewPicker({
             disabled={disabled || !reviewer}
           />
         </div>
+        <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor={`${idPrefix}-fallback-reviewer-add`} className="text-xs">
+              Alternative reviewers (fallback order)
+            </Label>
+            <span className="text-xs text-muted-foreground">{fallbackReviewers.length}</span>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Tried in order only if the primary Reviewer is unavailable (out of credits, rate-limited, or unhealthy).
+          </p>
+          {fallbackReviewers.length > 0 && (
+            <ul className="space-y-2">
+              {fallbackReviewers.map((entry, index) => (
+                <li
+                  key={`${entry.modelId}:${entry.reasoningEffort}:${index}`}
+                  className="grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,14rem)_7.5rem]"
+                >
+                  <div className="flex min-w-0 items-center gap-2 rounded-md border bg-background/40 px-3 py-2 text-sm">
+                    <span className="w-4 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
+                    <span className="truncate">{nameOf(entry.modelId)}</span>
+                    <ProbeBadge status={probeStatus?.(entry.modelId)} />
+                  </div>
+                  <EffortSelect
+                    id={`${idPrefix}-fallback-reviewer-${index}-effort`}
+                    label={`${nameOf(entry.modelId)} fallback reviewer reasoning effort`}
+                    value={entry.reasoningEffort}
+                    onChange={(reasoningEffort) => setFallbackReviewer(index, { reasoningEffort })}
+                    disabled={disabled}
+                  />
+                  <div className="flex items-center justify-end">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => moveFallbackReviewer(index, -1)}
+                      disabled={disabled || index === 0}
+                      aria-label={`Move ${nameOf(entry.modelId)} up in alternative reviewers`}
+                    >
+                      <ArrowUp className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => moveFallbackReviewer(index, 1)}
+                      disabled={disabled || index === fallbackReviewers.length - 1}
+                      aria-label={`Move ${nameOf(entry.modelId)} down in alternative reviewers`}
+                    >
+                      <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => removeFallbackReviewer(index)}
+                      disabled={disabled}
+                      aria-label={`Remove ${nameOf(entry.modelId)} from alternative reviewers`}
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,14rem)_7.5rem]">
+            <ModelSelect
+              id={`${idPrefix}-fallback-reviewer-add`}
+              label="Alternative reviewer model to add"
+              models={apiModels}
+              value={draftFallbackReviewer.modelId}
+              onChange={(modelId) => setDraftFallbackReviewer((draft) => ({ ...draft, modelId }))}
+              disabled={disabled || !reviewer}
+              placeholder="Add an alternative reviewer"
+            />
+            <EffortSelect
+              id={`${idPrefix}-fallback-reviewer-add-effort`}
+              label="New alternative reviewer reasoning effort"
+              value={draftFallbackReviewer.reasoningEffort}
+              onChange={(reasoningEffort) => setDraftFallbackReviewer((draft) => ({ ...draft, reasoningEffort }))}
+              disabled={disabled || !reviewer}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              onClick={addFallbackReviewer}
+              disabled={disabled || !reviewer || !draftFallbackReviewer.modelId || duplicateFallbackReviewer}
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Add
+            </Button>
+          </div>
+          {duplicateFallbackReviewer && (
+            <p className="text-xs text-muted-foreground">
+              That model is already configured as a reviewer at this reasoning effort.
+            </p>
+          )}
+        </div>
         {reviewerSharesArchitect && (
           <p className="rounded-md border border-warning/40 bg-warning-soft px-3 py-2 text-xs">
-            {planning.alwaysRequireIndependentVerifier
-              ? `${nameOf(value.architect.modelId)} is also the Architect, and "Independently verify the final build" is on, so reviews go to a different model in this build whenever one is available. ${nameOf(value.architect.modelId)} reviews only when no other model is.`
-              : `${nameOf(value.architect.modelId)} is also the Architect. It reviews in a fresh session with no memory of the planning, which catches less than a different model would.`}
+            {`${nameOf(value.architect.modelId)} is also the Architect. It will still verify in a fresh session with no memory of the planning (recorded as fresh context) unless it becomes unavailable.`}
           </p>
         )}
         {reviewerAlsoWorks && reviewer && (
           <p className="rounded-md border border-warning/40 bg-warning-soft px-3 py-2 text-xs">
-            {nameOf(reviewer.modelId)} is also a worker. It never reviews its own tasks; those go to another model.
+            {`${nameOf(reviewer.modelId)} is also a worker. It will still verify at its configured reviewer effort in a fresh session (recorded as fresh context) unless it becomes unavailable.`}
           </p>
         )}
         <details className="rounded-md bg-muted/40 px-3 py-2 text-xs" open={full}>
@@ -353,9 +481,9 @@ export function BuildCrewPicker({
             ))}
           </ul>
           <p className="mt-2 text-muted-foreground">
-            If the Reviewer is unavailable (out of credits, rate-limited) or wrote the change itself, the runner
-            uses another model from this build instead, preferring one that isn&apos;t the Architect&apos;s.
-            These steps follow the planning and verification options below.
+            The primary Reviewer always runs unless it is unavailable (out of credits, rate-limited, or unhealthy),
+            in which case the runner falls back to your alternative reviewers in order. Worker models are never used
+            as reviewers unless you list them above.
           </p>
         </details>
       </section>

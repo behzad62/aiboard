@@ -540,6 +540,7 @@ export default function DashboardPage() {
         chatRunnerTools: singleChat && chatRunnerTools && Boolean(toolRunner),
         reviewerModelId: mode === "build" ? buildReviewerId : null,
         buildReviewerReasoningEffort: mode === "build" ? crew?.reviewer?.reasoningEffort ?? null : null,
+        buildFallbackReviewers: mode === "build" ? crew?.fallbackReviewers : undefined,
         buildArchitectReasoningEffort: mode === "build" ? crew?.architect.reasoningEffort ?? null : null,
         buildWorkers: mode === "build" ? crew?.workers : undefined,
         buildAnswerReview: mode === "build" ? planningOptions.answerReview : undefined,

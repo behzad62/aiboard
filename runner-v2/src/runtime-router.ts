@@ -95,8 +95,10 @@ export interface RuntimeRouterOptions {
   candidates: readonly AgentRuntimeCandidate[];
   health: ProviderHealthRegistry;
   /**
-   * The owner's Reviewer: chosen first by selectVerifier whenever it is an eligible candidate and did
-   * not author the change, even if it shares the Architect's model (recorded fresh_context).
+   * The owner's primary Reviewer: chosen first by selectVerifier whenever it is an eligible, healthy
+   * candidate in `candidateRuntimeIds`, even if it shares the Architect's or a worker's base model
+   * (honestly recorded as `fresh_context`). Alternative candidates are used only when the primary
+   * Reviewer is unavailable or excluded.
    */
   preferredVerifierRuntimeId?: string;
   /**
@@ -252,9 +254,7 @@ export class RuntimeRouter {
         !input.excludedRuntimeIds?.has(candidate.runtimeId),
     );
     const preferred = eligibleAllowed.find(
-      (candidate) =>
-        candidate.runtimeId === this.preferredVerifierRuntimeId &&
-        !authorModelIdentities.has(canonicalModelIdentity(candidate.modelId)),
+      (candidate) => candidate.runtimeId === this.preferredVerifierRuntimeId,
     );
     const distinct = eligibleAllowed.find(
       (candidate) =>

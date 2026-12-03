@@ -77,6 +77,7 @@ export interface DiscussionSessionSettingsValue {
   judgeModelId: string | null;
   reviewerModelId?: string | null;
   buildReviewerReasoningEffort?: ReasoningEffort | null;
+  buildFallbackReviewers?: BuildCrewMember[];
   buildArchitectReasoningEffort?: ReasoningEffort | null;
   buildWorkers?: BuildCrewMember[];
   verbosity: Verbosity;
@@ -193,6 +194,7 @@ export function DiscussionSessionSettings({
     discussion.reviewerModelId ?? null,
     discussion.buildArchitectReasoningEffort ?? null,
     discussion.buildReviewerReasoningEffort ?? null,
+    discussion.buildFallbackReviewers ?? null,
     discussion.buildWorkers ?? null,
     discussion.verbosity ?? "balanced",
     discussion.styleNote ?? "",
@@ -326,6 +328,7 @@ export function DiscussionSessionSettings({
         ? {
             reviewerModelId: crew.reviewer?.modelId ?? null,
             buildReviewerReasoningEffort: crew.reviewer?.reasoningEffort ?? null,
+            buildFallbackReviewers: crew.fallbackReviewers ?? [],
             buildArchitectReasoningEffort: crew.architect.reasoningEffort,
             buildWorkers: crew.workers,
           }

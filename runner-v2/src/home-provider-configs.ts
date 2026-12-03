@@ -105,7 +105,7 @@ export function fillFromHome(home: HomeModelSource, stored: RunnerProviderConfig
 
 const LOOPBACK_ACCOUNT_RUNNER_URL = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/?$/i;
 
-function isLoopbackAccountRunnerBaseUrl(baseUrl: string | undefined): baseUrl is string {
+export function isLoopbackAccountRunnerBaseUrl(baseUrl: string | undefined): baseUrl is string {
   return typeof baseUrl === "string" && LOOPBACK_ACCOUNT_RUNNER_URL.test(baseUrl);
 }
 
