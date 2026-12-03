@@ -934,6 +934,7 @@ export class ControlServer {
           authorizedBy?: unknown;
           reason?: unknown;
           syncId?: unknown;
+          resolvedFileOverrides?: unknown;
         }>(request);
         assertExactBodyKeys(body, [
           "targetIntegrationRevision",
@@ -943,8 +944,10 @@ export class ControlServer {
           "authorizedBy",
           "reason",
           "syncId",
+          "resolvedFileOverrides",
         ]);
         const shaPattern = /^[a-f0-9]{40,64}$/;
+        const sha256Pattern = /^[a-f0-9]{64}$/;
         if (
           typeof body.targetIntegrationRevision !== "string" || !shaPattern.test(body.targetIntegrationRevision) ||
           typeof body.sourceMainRevision !== "string" || !shaPattern.test(body.sourceMainRevision) ||
@@ -956,6 +959,52 @@ export class ControlServer {
         ) {
           invalidBody();
         }
+        let parsedOverrides: Array<{
+          readonly taskId: string;
+          readonly relativePath: string;
+          readonly expectedSourceBlobSha256: string;
+          readonly expectedTargetBlobSha256: string;
+          readonly resolvedContent: string;
+          readonly resolvedContentSha256: string;
+        }> | undefined;
+        if (body.resolvedFileOverrides !== undefined) {
+          if (!Array.isArray(body.resolvedFileOverrides) || body.resolvedFileOverrides.length > 20) {
+            invalidBody();
+          }
+          parsedOverrides = [];
+          for (const rawItem of body.resolvedFileOverrides as unknown[]) {
+            if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+              invalidBody();
+            }
+            const item = rawItem as Record<string, unknown>;
+            assertExactBodyKeys(item, [
+              "taskId",
+              "relativePath",
+              "expectedSourceBlobSha256",
+              "expectedTargetBlobSha256",
+              "resolvedContent",
+              "resolvedContentSha256",
+            ]);
+            if (
+              !isNonEmptyString(item.taskId) || (item.taskId as string).length > 160 ||
+              !isNonEmptyString(item.relativePath) || (item.relativePath as string).length > 512 ||
+              typeof item.expectedSourceBlobSha256 !== "string" || !sha256Pattern.test(item.expectedSourceBlobSha256) ||
+              typeof item.expectedTargetBlobSha256 !== "string" || !sha256Pattern.test(item.expectedTargetBlobSha256) ||
+              typeof item.resolvedContent !== "string" || Buffer.byteLength(item.resolvedContent, "utf8") > 512 * 1024 ||
+              typeof item.resolvedContentSha256 !== "string" || !sha256Pattern.test(item.resolvedContentSha256)
+            ) {
+              invalidBody();
+            }
+            parsedOverrides.push({
+              taskId: item.taskId as string,
+              relativePath: item.relativePath as string,
+              expectedSourceBlobSha256: item.expectedSourceBlobSha256 as string,
+              expectedTargetBlobSha256: item.expectedTargetBlobSha256 as string,
+              resolvedContent: item.resolvedContent as string,
+              resolvedContentSha256: item.resolvedContentSha256 as string,
+            });
+          }
+        }
         const syncRequest = {
           targetIntegrationRevision: body.targetIntegrationRevision as string,
           sourceMainRevision: body.sourceMainRevision as string,
@@ -964,6 +1013,7 @@ export class ControlServer {
           authorizedBy: body.authorizedBy as string,
           reason: body.reason as string,
           ...(typeof body.syncId === "string" ? { syncId: body.syncId } : {}),
+          ...(parsedOverrides ? { resolvedFileOverrides: parsedOverrides } : {}),
         };
         const result = await this.serializeRunCommand(runId, () =>
           builds.syncBuildBaseline!(runId, syncRequest),

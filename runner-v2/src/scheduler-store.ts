@@ -7012,6 +7012,13 @@ function advanceIntegrationRevision(
  * while code stayed at `projection.integrationRevision`). Any older revision
  * from before a code integration returns false (stale; rebase required).
  */
+export interface BaselineSyncResolvedFileAudit {
+  readonly relativePath: string;
+  readonly expectedSourceBlobSha256: string;
+  readonly expectedTargetBlobSha256: string;
+  readonly resolvedContentSha256: string;
+}
+
 export interface BaselineSyncMigratedTaskRecord {
   readonly taskId: string;
   readonly mode: "migrate_worktree" | "reset_to_planned";
@@ -7029,6 +7036,7 @@ export interface BaselineSyncMigratedTaskRecord {
   readonly preservedGuidanceRequestId?: string;
   readonly preservedDirtyFiles: readonly string[];
   readonly diffSha256?: string;
+  readonly resolvedFileOverrides?: readonly BaselineSyncResolvedFileAudit[];
 }
 
 export interface BaselineSyncRecord {
@@ -7041,6 +7049,71 @@ export interface BaselineSyncRecord {
   readonly reason: string;
   readonly syncedAt: string;
   readonly migratedTasks: readonly BaselineSyncMigratedTaskRecord[];
+}
+
+function isSha256HexText(value: string): boolean {
+  return /^[a-f0-9]{64}$/.test(value);
+}
+
+function isSafeRepoRelativePosixPath(value: string): boolean {
+  if (!value || value.length > 512 || value.includes("\0") || value.includes("\\") || value.startsWith("/")) {
+    return false;
+  }
+  const segments = value.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg.toLowerCase() === ".git")) {
+    return false;
+  }
+  return true;
+}
+
+function parseBaselineSyncResolvedFileAudits(
+  entry: Record<string, unknown>,
+  taskId: string,
+  preservedDirtyFiles: readonly string[],
+): readonly BaselineSyncResolvedFileAudit[] | undefined {
+  if (entry.resolvedFileOverrides === undefined) return undefined;
+  if (!Array.isArray(entry.resolvedFileOverrides)) {
+    throw new Error(`Baseline sync resolvedFileOverrides for ${taskId} must be an array.`);
+  }
+  if (entry.resolvedFileOverrides.length > 20) {
+    throw new Error(`Baseline sync resolvedFileOverrides for ${taskId} exceeds maximum count.`);
+  }
+  const preservedSet = new Set(preservedDirtyFiles);
+  const seenPaths = new Set<string>();
+  const audits: BaselineSyncResolvedFileAudit[] = [];
+  for (const raw of entry.resolvedFileOverrides) {
+    if (!isRecord(raw)) {
+      throw new Error(`Baseline sync resolvedFileOverrides entry for ${taskId} must be an object.`);
+    }
+    const relativePath = requiredString(raw, "relativePath");
+    if (!isSafeRepoRelativePosixPath(relativePath)) {
+      throw new Error(`Baseline sync resolvedFileOverrides path ${relativePath} for ${taskId} is invalid.`);
+    }
+    if (seenPaths.has(relativePath)) {
+      throw new Error(`Duplicate baseline sync resolvedFileOverrides path ${relativePath} for ${taskId}.`);
+    }
+    if (!preservedSet.has(relativePath)) {
+      throw new Error(`Baseline sync resolvedFileOverrides path ${relativePath} for ${taskId} is not in preservedDirtyFiles.`);
+    }
+    seenPaths.add(relativePath);
+    const expectedSourceBlobSha256 = requiredString(raw, "expectedSourceBlobSha256");
+    const expectedTargetBlobSha256 = requiredString(raw, "expectedTargetBlobSha256");
+    const resolvedContentSha256 = requiredString(raw, "resolvedContentSha256");
+    if (
+      !isSha256HexText(expectedSourceBlobSha256) ||
+      !isSha256HexText(expectedTargetBlobSha256) ||
+      !isSha256HexText(resolvedContentSha256)
+    ) {
+      throw new Error(`Baseline sync resolvedFileOverrides digests for ${taskId}:${relativePath} must be valid SHA-256 hex.`);
+    }
+    audits.push({
+      relativePath,
+      expectedSourceBlobSha256,
+      expectedTargetBlobSha256,
+      resolvedContentSha256,
+    });
+  }
+  return audits.length > 0 ? audits : undefined;
 }
 
 function isCommitShaText(value: string): boolean {
@@ -7223,6 +7296,7 @@ function applyIntegrationBaselineSynced(
         failureReason: undefined,
         conflictPaths: undefined,
       };
+      const resolvedFileOverrides = parseBaselineSyncResolvedFileAudits(entry, taskId, preservedDirtyFiles);
       migratedRecords.push({
         taskId,
         mode,
@@ -7240,8 +7314,12 @@ function applyIntegrationBaselineSynced(
         preservedGuidanceRequestId,
         preservedDirtyFiles,
         ...(diffSha256 ? { diffSha256 } : {}),
+        ...(resolvedFileOverrides ? { resolvedFileOverrides } : {}),
       });
     } else {
+      if (entry.resolvedFileOverrides !== undefined) {
+        throw new Error(`Baseline sync resolvedFileOverrides is not permitted on reset_to_planned task ${taskId}.`);
+      }
       if (!Number.isSafeInteger(newAttempt) || newAttempt !== previousAttempt) {
         throw new Error(
           `Baseline sync reset_to_planned for ${taskId} must keep attempt at ${previousAttempt} so the next dispatch increments it once.`,

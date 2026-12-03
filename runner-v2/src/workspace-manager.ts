@@ -1271,8 +1271,12 @@ export class WorkspaceManager {
    * based on `toBaselineRevision`, leaving `fromWorkspacePath` 100% untouched.
    * Refuses pre-existing destination paths or branches (never silently reuses orphaned worktrees).
    * Uses `git diff --binary <expectedFromHead>` + `git apply --3way` for tracked/staged/intent-to-add
-   * files and verified byte-for-byte copy for pure untracked files. Fails closed and cleans up only
-   * the newly staged worktree if any conflict, symlink, path escape, or hash mismatch occurs.
+   * files and verified byte-for-byte copy for pure untracked files.
+   * Optional owner-supplied `resolvedFileOverrides` are strictly scoped to genuine tracked 3-way
+   * conflicts: every override must pass exact source-blob SHA-256, target-blob SHA-256,
+   * resolved-content SHA-256, conflict-marker refusal, canonical non-symlink path confinement,
+   * and an explicit proof that `git apply --3way` actually conflicts on that path.
+   * Fails closed and cleans up only the newly staged worktree if any check fails.
    */
   async migrateDirtyTaskWorktreeToBaseline(input: {
     readonly taskId: string;
@@ -1280,14 +1284,71 @@ export class WorkspaceManager {
     readonly expectedFromHead: string;
     readonly toWorkspaceId: string;
     readonly toBaselineRevision: string;
+    readonly resolvedFileOverrides?: readonly {
+      readonly relativePath: string;
+      readonly expectedSourceBlobSha256: string;
+      readonly expectedTargetBlobSha256: string;
+      readonly resolvedContent: string;
+      readonly resolvedContentSha256: string;
+    }[];
   }): Promise<{
     readonly workspace: TaskWorkspace;
     readonly preservedFiles: readonly string[];
     readonly diffSha256: string;
+    readonly resolvedFileOverrides: readonly {
+      readonly relativePath: string;
+      readonly expectedSourceBlobSha256: string;
+      readonly expectedTargetBlobSha256: string;
+      readonly resolvedContentSha256: string;
+    }[];
   }> {
     if (!isCommitSha(input.expectedFromHead) || !isCommitSha(input.toBaselineRevision)) {
       throw new Error("Worktree migration requires valid commit SHAs.");
     }
+    const overrides = [...(input.resolvedFileOverrides ?? [])].sort((left, right) =>
+      left.relativePath.localeCompare(right.relativePath),
+    );
+    if (overrides.length > 20) {
+      throw new Error(`Too many conflict overrides for ${input.taskId} (maximum 20).`);
+    }
+    const seenOverridePaths = new Set<string>();
+    for (const override of overrides) {
+      if (!isSafeRepoRelativePosixPath(override.relativePath)) {
+        throw new Error(`Unsafe override path ${override.relativePath} for ${input.taskId}.`);
+      }
+      if (seenOverridePaths.has(override.relativePath)) {
+        throw new Error(`Duplicate conflict override path ${override.relativePath} for ${input.taskId}.`);
+      }
+      seenOverridePaths.add(override.relativePath);
+      if (
+        !isSha256Hex(override.expectedSourceBlobSha256) ||
+        !isSha256Hex(override.expectedTargetBlobSha256) ||
+        !isSha256Hex(override.resolvedContentSha256)
+      ) {
+        throw new Error(`Conflict override digests for ${input.taskId}:${override.relativePath} must be valid SHA-256 hex.`);
+      }
+      const resolvedBytes = Buffer.from(override.resolvedContent, "utf8");
+      if (resolvedBytes.byteLength > 512 * 1024) {
+        throw new Error(`Conflict override content for ${input.taskId}:${override.relativePath} exceeds 512 KiB.`);
+      }
+      const actualResolvedSha = createHash("sha256").update(resolvedBytes).digest("hex");
+      if (actualResolvedSha !== override.resolvedContentSha256) {
+        throw new Error(
+          `Conflict override digest mismatch for ${input.taskId}:${override.relativePath}: computed ${actualResolvedSha}, expected ${override.resolvedContentSha256}.`,
+        );
+      }
+      if (override.resolvedContentSha256 === override.expectedTargetBlobSha256) {
+        throw new Error(
+          `Conflict override for ${input.taskId}:${override.relativePath} matches target verbatim; refusing silent discard of task changes.`,
+        );
+      }
+      if (hasGitConflictMarkers(override.resolvedContent)) {
+        throw new Error(
+          `Conflict override for ${input.taskId}:${override.relativePath} contains unresolved Git conflict markers.`,
+        );
+      }
+    }
+
     const planned = this.planStagedTaskWorkspace(input.taskId, input.toWorkspaceId);
     if (await pathExists(planned.path)) {
       throw new Error(
@@ -1319,12 +1380,6 @@ export class WorkspaceManager {
         throw new Error(`Source task worktree ${input.taskId} has unresolved merge conflict at ${entry.path}.`);
       }
     }
-    const diffResult = await this.execute({
-      cwd: sourceRoot,
-      args: ["diff", "--binary", input.expectedFromHead],
-      maxOutputBytes: PROJECT_STATE_MAX_OUTPUT_BYTES,
-    });
-    const patchText = diffResult.stdout;
     const untrackedRaw = (
       await this.execute({
         cwd: sourceRoot,
@@ -1336,6 +1391,68 @@ export class WorkspaceManager {
       .split("\0")
       .filter((entry) => entry.length > 0)
       .sort();
+    const untrackedSet = new Set(untrackedPaths);
+
+    // Pre-validate every override against the read-only source worktree BEFORE creating any destination worktree.
+    const overridePatches = new Map<string, string>();
+    for (const override of overrides) {
+      if (untrackedSet.has(override.relativePath)) {
+        throw new Error(
+          `Conflict override path ${override.relativePath} is untracked in ${input.taskId}; overrides are permitted only for tracked conflicting modifications.`,
+        );
+      }
+      const trackedSource = await this.git(
+        sourceRoot,
+        ["ls-files", "--error-unmatch", "--", override.relativePath],
+        true,
+      );
+      if (trackedSource.exitCode !== 0) {
+        throw new Error(
+          `Conflict override path ${override.relativePath} is not tracked in source worktree ${input.taskId}.`,
+        );
+      }
+      const canonicalSrcFile = await assertCanonicalRegularFileInside(
+        sourceRoot,
+        override.relativePath,
+        `source worktree ${input.taskId}`,
+      );
+      const sourceBytes = await readFile(canonicalSrcFile);
+      const actualSourceSha = createHash("sha256").update(sourceBytes).digest("hex");
+      if (actualSourceSha !== override.expectedSourceBlobSha256) {
+        throw new Error(
+          `Conflict override source CAS mismatch for ${input.taskId}:${override.relativePath}: found ${actualSourceSha}, expected ${override.expectedSourceBlobSha256}.`,
+        );
+      }
+      const singleDiff = await this.execute({
+        cwd: sourceRoot,
+        args: ["diff", "--binary", input.expectedFromHead, "--", override.relativePath],
+        maxOutputBytes: PROJECT_STATE_MAX_OUTPUT_BYTES,
+      });
+      if (singleDiff.stdout.length === 0) {
+        throw new Error(
+          `Conflict override path ${override.relativePath} has no tracked diff against ${input.expectedFromHead} in ${input.taskId}.`,
+        );
+      }
+      overridePatches.set(override.relativePath, singleDiff.stdout);
+    }
+
+    const diffArgs =
+      overrides.length === 0
+        ? ["diff", "--binary", input.expectedFromHead]
+        : [
+            "diff",
+            "--binary",
+            input.expectedFromHead,
+            "--",
+            ".",
+            ...overrides.map((entry) => `:(exclude)${entry.relativePath}`),
+          ];
+    const diffResult = await this.execute({
+      cwd: sourceRoot,
+      args: diffArgs,
+      maxOutputBytes: PROJECT_STATE_MAX_OUTPUT_BYTES,
+    });
+    const patchText = diffResult.stdout;
 
     const digest = createHash("sha256");
     digest.update(patchText, "utf8");
@@ -1345,10 +1462,121 @@ export class WorkspaceManager {
       baselineRevision: input.toBaselineRevision,
     });
     const destRoot = await realpath(workspace.path);
+    const resolvedAudits: Array<{
+      readonly relativePath: string;
+      readonly expectedSourceBlobSha256: string;
+      readonly expectedTargetBlobSha256: string;
+      readonly resolvedContentSha256: string;
+    }> = [];
     try {
-      if (patchText.length > 0) {
-        const patchDir = resolve(this.stateDirectory, "baseline-sync");
+      const patchDir = resolve(this.stateDirectory, "baseline-sync");
+      if (overrides.length > 0 || patchText.length > 0) {
         await mkdir(patchDir, { recursive: true });
+      }
+
+      // First verify and apply each owner-supplied conflict override strictly on genuine 3-way conflicts.
+      for (const override of overrides) {
+        const trackedTarget = await this.git(
+          destRoot,
+          ["ls-files", "--error-unmatch", "--", override.relativePath],
+          true,
+        );
+        if (trackedTarget.exitCode !== 0) {
+          throw new Error(
+            `Conflict override path ${override.relativePath} is not tracked at target baseline ${input.toBaselineRevision}.`,
+          );
+        }
+        const canonicalTargetFile = await assertCanonicalRegularFileInside(
+          destRoot,
+          override.relativePath,
+          `target worktree ${input.toWorkspaceId}`,
+        );
+        const targetBytes = await readFile(canonicalTargetFile);
+        const actualTargetSha = createHash("sha256").update(targetBytes).digest("hex");
+        if (actualTargetSha !== override.expectedTargetBlobSha256) {
+          throw new Error(
+            `Conflict override target CAS mismatch for ${input.taskId}:${override.relativePath}: found ${actualTargetSha}, expected ${override.expectedTargetBlobSha256}.`,
+          );
+        }
+
+        // Anti-bypass check: prove that applying this single file's patch with --3way actually conflicts.
+        const singlePatchText = overridePatches.get(override.relativePath)!;
+        const singlePatchFile = resolve(
+          patchDir,
+          `conflict-check-${safeName(input.toWorkspaceId)}-${randomUUID()}.patch`,
+        );
+        if (!isStrictlyInside(patchDir, singlePatchFile, false)) {
+          throw new Error("Conflict-check patch path escaped runner state directory.");
+        }
+        await writeFile(singlePatchFile, singlePatchText, { encoding: "utf8", flag: "wx" });
+        let conflicted = false;
+        try {
+          const checkApplied = await this.git(
+            destRoot,
+            ["apply", "--3way", "--whitespace=nowarn", singlePatchFile],
+            true,
+          );
+          if (checkApplied.exitCode !== 0) {
+            conflicted = true;
+          } else {
+            const checkStatus = (
+              await this.git(destRoot, ["status", "--porcelain=v1", "-z", "--", override.relativePath])
+            ).stdout;
+            for (const entry of parsePorcelainZ(checkStatus)) {
+              if (isUnmergedPorcelainCode(entry.code)) {
+                conflicted = true;
+                break;
+              }
+            }
+          }
+        } finally {
+          await rm(singlePatchFile, { force: true }).catch(() => undefined);
+        }
+        // Always restore target file and index entry cleanly back to HEAD before refusing or writing override.
+        await this.git(destRoot, ["checkout", "--force", "HEAD", "--", override.relativePath]);
+        const unmergedAfterReset = (
+          await this.git(destRoot, ["ls-files", "--unmerged", "--", override.relativePath])
+        ).stdout.trim();
+        if (unmergedAfterReset.length > 0) {
+          throw new Error(`Failed to clear unmerged index state for ${override.relativePath} after conflict check.`);
+        }
+        if (!conflicted) {
+          throw new Error(
+            `Refusing conflict override for ${input.taskId}:${override.relativePath}: 3-way patch applied cleanly without conflict; overrides are permitted only for genuine conflicts.`,
+          );
+        }
+
+        // Re-verify canonical regular non-symlink target before writing resolved content.
+        const verifiedWriteTarget = await assertCanonicalRegularFileInside(
+          destRoot,
+          override.relativePath,
+          `target worktree ${input.toWorkspaceId}`,
+        );
+        const resolvedBytes = Buffer.from(override.resolvedContent, "utf8");
+        await writeFile(verifiedWriteTarget, resolvedBytes);
+        const postWriteTarget = await assertCanonicalRegularFileInside(
+          destRoot,
+          override.relativePath,
+          `target worktree ${input.toWorkspaceId}`,
+        );
+        const verifyBytes = await readFile(postWriteTarget);
+        const verifySha = createHash("sha256").update(verifyBytes).digest("hex");
+        if (verifySha !== override.resolvedContentSha256) {
+          throw new Error(`Byte verification mismatch after writing conflict override for ${override.relativePath}.`);
+        }
+        digest.update(
+          `override:${override.relativePath}:${override.expectedSourceBlobSha256}:${override.expectedTargetBlobSha256}:${override.resolvedContentSha256}\n`,
+          "utf8",
+        );
+        resolvedAudits.push({
+          relativePath: override.relativePath,
+          expectedSourceBlobSha256: override.expectedSourceBlobSha256,
+          expectedTargetBlobSha256: override.expectedTargetBlobSha256,
+          resolvedContentSha256: override.resolvedContentSha256,
+        });
+      }
+
+      if (patchText.length > 0) {
         const patchFile = resolve(patchDir, `migrate-${safeName(input.toWorkspaceId)}-${randomUUID()}.patch`);
         if (!isStrictlyInside(patchDir, patchFile, false)) {
           throw new Error("Migration patch path escaped runner state directory.");
@@ -1449,16 +1677,39 @@ export class WorkspaceManager {
         }
       }
 
+      // Final integrity check: every overridden file still matches resolvedContentSha256 and has zero unmerged state.
+      for (const override of overrides) {
+        const finalFile = await assertCanonicalRegularFileInside(
+          destRoot,
+          override.relativePath,
+          `target worktree ${input.toWorkspaceId}`,
+        );
+        const finalBytes = await readFile(finalFile);
+        const finalSha = createHash("sha256").update(finalBytes).digest("hex");
+        if (finalSha !== override.resolvedContentSha256) {
+          throw new Error(
+            `Post-migration integrity mismatch on overridden file ${override.relativePath} for ${input.taskId}.`,
+          );
+        }
+      }
+
       const finalStatus = (
         await this.git(destRoot, ["status", "--porcelain=v1", "-z"])
       ).stdout;
-      const preservedFiles = parsePorcelainZ(finalStatus)
+      const finalEntries = parsePorcelainZ(finalStatus);
+      for (const entry of finalEntries) {
+        if (isUnmergedPorcelainCode(entry.code)) {
+          throw new Error(`Post-migration worktree has unresolved conflict at ${entry.path} for ${input.taskId}.`);
+        }
+      }
+      const preservedFiles = finalEntries
         .map((entry) => entry.path)
         .sort();
       return {
         workspace,
         preservedFiles,
         diffSha256: digest.digest("hex"),
+        resolvedFileOverrides: resolvedAudits,
       };
     } catch (error) {
       await this.rollbackStagedMigrationWorkspace({
@@ -1570,6 +1821,58 @@ function normalizePathKey(path: string): string {
 
 function isCommitSha(value: string): boolean {
   return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+}
+
+function isSha256Hex(value: string): boolean {
+  return /^[a-f0-9]{64}$/.test(value);
+}
+
+function isSafeRepoRelativePosixPath(value: string): boolean {
+  if (!value || value.length > 512 || value.includes("\0") || value.includes("\\") || value.startsWith("/")) {
+    return false;
+  }
+  const segments = value.split("/");
+  return !segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg.toLowerCase() === ".git");
+}
+
+function hasGitConflictMarkers(content: string): boolean {
+  return /^(?:<{7}(?: |\r?$)|={7}\r?$|>{7}(?: |\r?$))/m.test(content);
+}
+
+async function assertCanonicalRegularFileInside(
+  canonicalRoot: string,
+  relPosixPath: string,
+  label: string,
+): Promise<string> {
+  const segments = relPosixPath.split("/");
+  let cursor = canonicalRoot;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    cursor = resolve(cursor, segments[i]!);
+    if (!isStrictlyInside(canonicalRoot, cursor, false)) {
+      throw new Error(`Path prefix ${segments[i]} for ${relPosixPath} escaped ${label}.`);
+    }
+    const dirStat = await lstat(cursor);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory prefix along ${relPosixPath} in ${label}.`);
+    }
+    const canonicalPrefix = await realpath(cursor);
+    if (!isStrictlyInside(canonicalRoot, canonicalPrefix, false)) {
+      throw new Error(`Canonical prefix for ${relPosixPath} escaped ${label}.`);
+    }
+  }
+  const target = resolve(canonicalRoot, relPosixPath);
+  if (!isStrictlyInside(canonicalRoot, target, false)) {
+    throw new Error(`Path ${relPosixPath} escaped ${label}.`);
+  }
+  const fileStat = await lstat(target);
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new Error(`Refusing symlink or non-regular file ${relPosixPath} in ${label}.`);
+  }
+  const canonicalTarget = await realpath(target);
+  if (!isStrictlyInside(canonicalRoot, canonicalTarget, false)) {
+    throw new Error(`Canonical path ${relPosixPath} escaped ${label}.`);
+  }
+  return canonicalTarget;
 }
 
 function isStrictlyInside(root: string, candidate: string, allowEqual: boolean): boolean {

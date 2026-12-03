@@ -58,17 +58,20 @@ const privateOwners = new Set([
   // node_modules and Windows junction fallback rm inside canonically verified non-symlink worktrees under workspaceRoot).
   // Never touches the user project tree.
   // Reviewed again 2026-12-03 (docs/runner-v2/filesystem-owner-review-2026-12-03-baseline-sync.md):
-  // workspace-manager.ts also stages temporary migration patches under <state>/baseline-sync/ (exclusive wx, deleted in
-  // finally) and copies verified non-symlink untracked files into newly allocated Runner-owned attempt worktrees.
+  // workspace-manager.ts also stages temporary migration/conflict-check patches under <state>/baseline-sync/
+  // (exclusive wx, deleted in finally), writes audited CAS-verified conflict overrides to canonically verified
+  // tracked non-symlink regular files inside newly allocated attempt worktrees, and copies verified non-symlink
+  // untracked files into those Runner-owned attempt worktrees.
   "workspace-manager.ts",
   // Reviewed again 2026-11-18 (docs/runner-v2/filesystem-owner-review-2026-11-18-job-record-retention.md): besides its
   // records, folders and fence locks under the Job host's state directory, it now deletes a released record, its
   // folder and its leftover fence lock once the run's own stores recorded the release and its stop is re-proven.
   // Every target derives from a validated process id inside that directory; a link in place of a folder is refused.
   "windows-job-process-host.ts",
-  // Reviewed 2026-11-16 (PR #221): renames a caller's own temporary over the caller's destination, retrying on Windows
-  // while another process holds the destination open. Its only caller is windows-job-process-host.ts (process records
-  // under the Job host's state directory). It creates, opens and removes nothing itself; never a tool target.
+  // Reviewed 2026-11-16 (PR #221) and 2026-12-03 (docs/runner-v2/filesystem-owner-review-2026-12-03-baseline-sync.md):
+  // renames a caller's own temporary over the caller's destination, retrying on Windows while another process holds the
+  // destination open. Callers: windows-job-process-host.ts (Job host records) and integration-manager.ts (baseline-sync
+  // journal under <state>/baseline-sync/). It creates, opens and removes nothing itself; never a tool target.
   "windows-file-replace.ts",
   // Reviewed 2026-10-31 (docs/runner-v2/filesystem-owner-review-2026-10-31.md). State and extension
   // home are refused at startup when they resolve into the project, lexically or through a link

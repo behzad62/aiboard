@@ -1281,3 +1281,650 @@ test("Sync Build with Main control plane: HTTP 409 on refusal, HTTP 200 on valid
     (err: unknown) => err instanceof BaselineSyncError && /historical|not supported/i.test(err.message),
   );
 });
+
+test("Sync Build with Main audited resolvedFileOverrides: resolves genuine 3-way conflict with CAS, refuses stale/non-conflict/unsafe overrides, preserves original worktree, and survives crash/reopen", async (t) => {
+  const f = await setupPausedBuildFixture(t, "override-pos");
+  // Introduce a genuine overlapping conflict on shared.ts line 3 AND a disjoint edit on existing.txt
+  const dx3ConflictingShared = [
+    "// line 1",
+    "// line 2",
+    "export const alpha = 999; // T-DX3 conflict",
+    "// line 4",
+    "// line 5",
+    "// line 6",
+    "// line 7",
+    "// line 8",
+    "// line 9",
+    "// line 10",
+    "export const beta = 200; // T-DX3 edit",
+    "",
+  ].join("\n");
+  writeFileSync(join(f.dx3Ws.path, "shared.ts"), dx3ConflictingShared, "utf8");
+  writeFileSync(join(f.dx3Ws.path, "existing.txt"), "base\n+ T-DX3 non-conflicting edit\n", "utf8");
+
+  const origSharedBytes = readFileSync(join(f.dx3Ws.path, "shared.ts"));
+  const origExistingBytes = readFileSync(join(f.dx3Ws.path, "existing.txt"));
+  const expectedSourceBlobSha256 = createHash("sha256").update(origSharedBytes).digest("hex");
+
+  // Compute target blob SHA-256 directly from M_reconciled
+  const targetSharedRaw = (
+    await runGit({ cwd: f.project, args: ["show", `${f.targetIntegrationRevision}:shared.ts`] })
+  ).stdout;
+  const expectedTargetBlobSha256 = sha256(targetSharedRaw);
+
+  const resolvedContent = [
+    "// main header updated",
+    "// line 2",
+    "export const alpha = 100 + 999; // merged main + T-DX3",
+    "// line 4",
+    "// line 5",
+    "// line 6",
+    "// line 7",
+    "// line 8",
+    "// line 9",
+    "// line 10",
+    "export const beta = 200; // T-DX3 edit",
+    "",
+  ].join("\n");
+  const resolvedContentSha256 = sha256(resolvedContent);
+
+  // 1. Without resolvedFileOverrides, sync MUST fail closed on the conflict
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "must fail without override",
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /3-way patch reapply failed/i.test(err.message),
+  );
+
+  // 2. Negative: stale source blob SHA-256 refused
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "stale source sha",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256: "0".repeat(64),
+            expectedTargetBlobSha256,
+            resolvedContent,
+            resolvedContentSha256,
+          },
+        ],
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /source CAS mismatch/i.test(err.message),
+  );
+
+  // 3. Negative: stale target blob SHA-256 refused & staged workspace rolled back cleanly
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "stale target sha",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256,
+            expectedTargetBlobSha256: "f".repeat(64),
+            resolvedContent,
+            resolvedContentSha256,
+          },
+        ],
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /target CAS mismatch/i.test(err.message),
+  );
+
+  // 4. Negative: mismatched resolvedContentSha256 refused
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "bad resolved digest",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256,
+            expectedTargetBlobSha256,
+            resolvedContent,
+            resolvedContentSha256: "a".repeat(64),
+          },
+        ],
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /digest mismatch/i.test(err.message),
+  );
+
+  // 5. Negative: conflict markers inside resolvedContent refused
+  const withMarkers = `${resolvedContent}\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> other\n`;
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "conflict markers refused",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256,
+            expectedTargetBlobSha256,
+            resolvedContent: withMarkers,
+            resolvedContentSha256: sha256(withMarkers),
+          },
+        ],
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /conflict markers/i.test(err.message),
+  );
+
+  // 6. Negative (anti-bypass): override targeting non-conflicting existing.txt is refused!
+  const existingSourceSha = createHash("sha256").update(origExistingBytes).digest("hex");
+  const existingTargetRaw = (
+    await runGit({ cwd: f.project, args: ["show", `${f.targetIntegrationRevision}:existing.txt`] })
+  ).stdout;
+  const smuggledExisting = "smuggled arbitrary content\n";
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "anti-bypass non-conflicting file",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256,
+            expectedTargetBlobSha256,
+            resolvedContent,
+            resolvedContentSha256,
+          },
+          {
+            taskId: "T-DX3",
+            relativePath: "existing.txt",
+            expectedSourceBlobSha256: existingSourceSha,
+            expectedTargetBlobSha256: sha256(existingTargetRaw),
+            resolvedContent: smuggledExisting,
+            resolvedContentSha256: sha256(smuggledExisting),
+          },
+        ],
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /applied cleanly without conflict/i.test(err.message),
+  );
+
+  // 7. Negative: unsafe paths, unknown task, and untracked file overrides refused
+  for (const badOverride of [
+    { taskId: "T-1", relativePath: "shared.ts" }, // accepted task, not waiting_guidance
+    { taskId: "T-DX3", relativePath: "../outside.ts" },
+    { taskId: "T-DX3", relativePath: ".git/config" },
+    { taskId: "T-DX3", relativePath: "dx3-untracked.txt" },
+  ]) {
+    await assert.rejects(
+      executeOwnerBaselineSync(
+        {
+          runId: f.runId,
+          schedulerStore: f.store,
+          integrationManager: f.integrationManager,
+          workspaceManager: f.workspaceManager,
+        },
+        {
+          targetIntegrationRevision: f.targetIntegrationRevision,
+          sourceMainRevision: f.sourceMainRevision,
+          expectedIntegrationRevision: f.r1,
+          expectedCanonicalHead: f.s1,
+          authorizedBy: "owner",
+          reason: `bad override ${badOverride.taskId}:${badOverride.relativePath}`,
+          resolvedFileOverrides: [
+            {
+              taskId: badOverride.taskId,
+              relativePath: badOverride.relativePath,
+              expectedSourceBlobSha256,
+              expectedTargetBlobSha256,
+              resolvedContent,
+              resolvedContentSha256,
+            },
+          ],
+        },
+      ),
+      BaselineSyncError,
+    );
+  }
+
+  // 8. Crash recovery after prepared WITH resolvedFileOverrides rolls back staged worktree cleanly
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+        faultHooks: {
+          afterPrepared() {
+            throw new BaselineSyncSimulatedCrashError("crash after prepared with override");
+          },
+        },
+      },
+      {
+        syncId: "override-crash-1",
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "crash test with override",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256,
+            expectedTargetBlobSha256,
+            resolvedContent,
+            resolvedContentSha256,
+          },
+        ],
+      },
+    ),
+    BaselineSyncSimulatedCrashError,
+  );
+  const rec = await recoverInterruptedBaselineSync({
+    runId: f.runId,
+    schedulerStore: f.store,
+    integrationManager: f.integrationManager,
+    workspaceManager: f.workspaceManager,
+  });
+  assert.equal(rec.recovered, true);
+  assert.equal(rec.action, "rolled_back_interrupted_sync");
+  assert.equal(f.integrationManager.revision, f.s1);
+
+  // 9. Positive path: valid owner-supplied conflict override succeeds cleanly
+  const ok = await executeOwnerBaselineSync(
+    {
+      runId: f.runId,
+      schedulerStore: f.store,
+      integrationManager: f.integrationManager,
+      workspaceManager: f.workspaceManager,
+    },
+    {
+      syncId: "override-sync-1",
+      targetIntegrationRevision: f.targetIntegrationRevision,
+      sourceMainRevision: f.sourceMainRevision,
+      expectedIntegrationRevision: f.r1,
+      expectedCanonicalHead: f.s1,
+      authorizedBy: "owner",
+      reason: "Option A audited conflict resolution on shared.ts",
+      resolvedFileOverrides: [
+        {
+          taskId: "T-DX3",
+          relativePath: "shared.ts",
+          expectedSourceBlobSha256,
+          expectedTargetBlobSha256,
+          resolvedContent,
+          resolvedContentSha256,
+        },
+      ],
+    },
+  );
+  assert.equal(ok.status, "paused");
+  assert.equal(ok.resumed, false);
+  assert.equal(ok.newIntegrationRevision, f.targetIntegrationRevision);
+  const dx3Migrated = ok.migratedTasks.find((m) => m.taskId === "T-DX3");
+  assert.ok(dx3Migrated);
+  assert.equal(dx3Migrated.resolvedFileOverrides?.length, 1);
+  assert.deepEqual(dx3Migrated.resolvedFileOverrides?.[0], {
+    relativePath: "shared.ts",
+    expectedSourceBlobSha256,
+    expectedTargetBlobSha256,
+    resolvedContentSha256,
+  });
+  // All dirty files preserved in staged T-DX3:attempt:2 with exact resolved content + clean existing.txt + untracked
+  assert.ok(dx3Migrated.newWorkspacePath);
+  assert.equal(readFileSync(join(dx3Migrated.newWorkspacePath, "shared.ts"), "utf8"), resolvedContent);
+  assert.equal(
+    readFileSync(join(dx3Migrated.newWorkspacePath, "existing.txt"), "utf8"),
+    "base\n+ T-DX3 non-conflicting edit\n",
+  );
+  assert.equal(existsSync(join(dx3Migrated.newWorkspacePath, "dx3-untracked.txt")), true);
+  // Original T-DX3:attempt:1 untouched byte-for-byte
+  assert.deepEqual(readFileSync(join(f.dx3Ws.path, "shared.ts")), origSharedBytes);
+  assert.deepEqual(readFileSync(join(f.dx3Ws.path, "existing.txt")), origExistingBytes);
+
+  // 10. Idempotent replay succeeds with identical override digests, and refuses different override digests
+  const replay = await executeOwnerBaselineSync(
+    {
+      runId: f.runId,
+      schedulerStore: f.store,
+      integrationManager: f.integrationManager,
+      workspaceManager: f.workspaceManager,
+    },
+    {
+      syncId: "override-sync-1",
+      targetIntegrationRevision: f.targetIntegrationRevision,
+      sourceMainRevision: f.sourceMainRevision,
+      expectedIntegrationRevision: f.r1,
+      expectedCanonicalHead: f.s1,
+      authorizedBy: "owner",
+      reason: "idempotent replay",
+      resolvedFileOverrides: [
+        {
+          taskId: "T-DX3",
+          relativePath: "shared.ts",
+          expectedSourceBlobSha256,
+          expectedTargetBlobSha256,
+          resolvedContent,
+          resolvedContentSha256,
+        },
+      ],
+    },
+  );
+  assert.equal(replay.idempotentReplay, true);
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        syncId: "override-sync-1",
+        targetIntegrationRevision: f.targetIntegrationRevision,
+        sourceMainRevision: f.sourceMainRevision,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "mismatched replay without overrides",
+      },
+    ),
+    /idempotency conflict/i,
+  );
+
+  // 11. Survives SQLite reopen with durable audit trail intact
+  f.store.close();
+  const reopened = new SqliteSchedulerStore(f.dbPath, {
+    evidenceStore: f.evidenceStore,
+    validateExecutionProfile: acceptFinalVerificationProfile,
+  });
+  f.onCleanup(() => reopened.close());
+  const proj = rebuildSchedulerProjection(reopened.readRun(f.runId));
+  assert.equal(proj.status, "paused");
+  assert.equal(proj.integrationRevision, f.targetIntegrationRevision);
+  assert.equal(proj.tasks["T-1"]?.status, "integrated");
+  assert.equal(proj.tasks["T-DX3"]?.attempt, 2);
+  assert.equal(proj.baselineSyncs?.[0]?.migratedTasks.find((m) => m.taskId === "T-DX3")?.resolvedFileOverrides?.[0]?.resolvedContentSha256, resolvedContentSha256);
+});
+
+test("Sync Build with Main refuses unexpected conflict in a second un-overridden file and validates resolvedFileOverrides over HTTP", async (t) => {
+  const f = await setupPausedBuildFixture(t, "override-http");
+  // Also make main modify existing.txt in a new target commit so BOTH shared.ts AND existing.txt conflict!
+  writeFileSync(join(f.project, "existing.txt"), "main-conflicting-base\n", "utf8");
+  await runGit({ cwd: f.project, args: ["add", "existing.txt"] });
+  await runGit({ cwd: f.project, args: ["commit", "-m", "main edits existing.txt"], env: GIT_ENV });
+  const main2 = await gitText(f.project, ["rev-parse", "HEAD"]);
+  const recDir = join(f.root, "rec-wt-2");
+  await runGit({ cwd: f.project, args: ["worktree", "add", "-b", "reconcile-http-2", recDir, f.s1] });
+  await runGit({ cwd: recDir, args: ["merge", "--no-ff", "-m", "reconcile S1 + main2", main2], env: GIT_ENV });
+  const target2 = await gitText(recDir, ["rev-parse", "HEAD"]);
+  await runGit({ cwd: f.project, args: ["worktree", "remove", "--force", recDir] });
+
+  // Conflicting edits in T-DX3 on BOTH shared.ts and existing.txt
+  writeFileSync(
+    join(f.dx3Ws.path, "shared.ts"),
+    [
+      "// line 1",
+      "// line 2",
+      "export const alpha = 777;",
+      "// line 4",
+      "// line 5",
+      "// line 6",
+      "// line 7",
+      "// line 8",
+      "// line 9",
+      "// line 10",
+      "export const beta = 200;",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(join(f.dx3Ws.path, "existing.txt"), "dx3-conflicting-base\n", "utf8");
+
+  const sharedSourceSha = createHash("sha256").update(readFileSync(join(f.dx3Ws.path, "shared.ts"))).digest("hex");
+  const sharedTargetRaw = (await runGit({ cwd: f.project, args: ["show", `${target2}:shared.ts`] })).stdout;
+  const sharedResolved = "// main header updated\nexport const alpha = 100 + 777;\nexport const beta = 200;\n";
+  const existingSourceSha = createHash("sha256").update(readFileSync(join(f.dx3Ws.path, "existing.txt"))).digest("hex");
+  const existingTargetRaw = (await runGit({ cwd: f.project, args: ["show", `${target2}:existing.txt`] })).stdout;
+  const existingResolved = "main-conflicting-base + dx3-conflicting-base\n";
+
+  // Supplying override ONLY for shared.ts MUST still fail closed because existing.txt conflicts unexpectedly!
+  await assert.rejects(
+    executeOwnerBaselineSync(
+      {
+        runId: f.runId,
+        schedulerStore: f.store,
+        integrationManager: f.integrationManager,
+        workspaceManager: f.workspaceManager,
+      },
+      {
+        targetIntegrationRevision: target2,
+        sourceMainRevision: main2,
+        expectedIntegrationRevision: f.r1,
+        expectedCanonicalHead: f.s1,
+        authorizedBy: "owner",
+        reason: "unexpected conflict in second file must fail closed",
+        resolvedFileOverrides: [
+          {
+            taskId: "T-DX3",
+            relativePath: "shared.ts",
+            expectedSourceBlobSha256: sharedSourceSha,
+            expectedTargetBlobSha256: sha256(sharedTargetRaw),
+            resolvedContent: sharedResolved,
+            resolvedContentSha256: sha256(sharedResolved),
+          },
+        ],
+      },
+    ),
+    (err: unknown) => err instanceof BaselineSyncError && /3-way patch reapply failed/i.test(err.message),
+  );
+
+  // Now test HTTP route with malformed override (400) and valid overrides for both conflicts (200)
+  const specs = new SqliteBuildSpecStore(join(f.state, "specs-ov.sqlite"));
+  const eventStore = new SqliteEventStore(join(f.state, "events-ov.sqlite"));
+  const supervisor = new RunSupervisor(eventStore);
+  const mockRuntime = {
+    id: f.runId,
+    projection: () => rebuildSchedulerProjection(f.store.readRun(f.runId)),
+  } as unknown as import("../src/build-runtime.js").BuildRuntime;
+  const manager = new NativeBuildManager({
+    specs,
+    createRuntime: async () => ({
+      runtime: mockRuntime,
+      usage: () => ({} as never),
+      observability: async () => ({} as never),
+      transcript: async () => ({} as never),
+      files: async () => ({} as never),
+      compact: () => undefined,
+      projectHandoff: async () => ({} as never),
+      syncBaseline: async (req) =>
+        await executeOwnerBaselineSync(
+          {
+            runId: f.runId,
+            schedulerStore: f.store,
+            integrationManager: f.integrationManager,
+            workspaceManager: f.workspaceManager,
+          },
+          req,
+        ),
+      cleanup: () => undefined,
+      close: () => undefined,
+    }),
+  });
+  await manager.create({
+    version: 2,
+    runId: f.runId,
+    projectId: "project-1",
+    objective: "HTTP override test",
+    permissionProfile: "full",
+    budgetLimits: {},
+    architectRuntimeId: "r-arch",
+    workerRuntimeIds: ["r-work"],
+    verifierRuntimeIds: ["r-ver"],
+    alwaysRequireIndependentVerifier: false,
+    maxConcurrency: 2,
+    runPolicy: "finish",
+    createdAt: "2026-12-03T00:00:00.000Z",
+    idempotencyKey: "spec-ov-1",
+  });
+  const server = new ControlServer({
+    token: "secret-ov-token",
+    supervisor,
+    builds: manager,
+    checkGit: async () => ({ available: true, version: "2.45.1", code: "git_ready", reason: null }),
+    bootstrapRun: async () => ({ baselineRevision: f.baselineRevision, baselineRef: `refs/aiboard/runs/${f.runId}/baseline` }),
+  });
+  const address = await server.start(0);
+  f.onCleanup(async () => {
+    await server.close();
+    await manager.close();
+    supervisor.close();
+    specs.close();
+  });
+  const createRes = await fetch(`${address.url}/v2/runs`, {
+    method: "POST",
+    headers: { Authorization: "Bearer secret-ov-token", "Content-Type": "application/json" },
+    body: JSON.stringify({ runId: f.runId, projectPath: f.project, permissionProfile: "full", idempotencyKey: "cr-ov-1" }),
+  });
+  assert.equal(createRes.status, 201);
+
+  // Extra unexpected key in override -> HTTP 400
+  const badHttp = await fetch(`${address.url}/v2/runs/${f.runId}/build/sync-baseline`, {
+    method: "POST",
+    headers: { Authorization: "Bearer secret-ov-token", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      targetIntegrationRevision: target2,
+      sourceMainRevision: main2,
+      expectedIntegrationRevision: f.r1,
+      expectedCanonicalHead: f.s1,
+      authorizedBy: "owner",
+      reason: "malformed override key",
+      resolvedFileOverrides: [
+        {
+          taskId: "T-DX3",
+          relativePath: "shared.ts",
+          expectedSourceBlobSha256: sharedSourceSha,
+          expectedTargetBlobSha256: sha256(sharedTargetRaw),
+          resolvedContent: sharedResolved,
+          resolvedContentSha256: sha256(sharedResolved),
+          extraBypassFlag: true,
+        },
+      ],
+    }),
+  });
+  assert.equal(badHttp.status, 400);
+
+  // Valid overrides for both conflicting files -> HTTP 200
+  const okHttp = await fetch(`${address.url}/v2/runs/${f.runId}/build/sync-baseline`, {
+    method: "POST",
+    headers: { Authorization: "Bearer secret-ov-token", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      syncId: "http-ov-ok-1",
+      targetIntegrationRevision: target2,
+      sourceMainRevision: main2,
+      expectedIntegrationRevision: f.r1,
+      expectedCanonicalHead: f.s1,
+      authorizedBy: "owner",
+      reason: "valid dual-conflict override via HTTP",
+      resolvedFileOverrides: [
+        {
+          taskId: "T-DX3",
+          relativePath: "shared.ts",
+          expectedSourceBlobSha256: sharedSourceSha,
+          expectedTargetBlobSha256: sha256(sharedTargetRaw),
+          resolvedContent: sharedResolved,
+          resolvedContentSha256: sha256(sharedResolved),
+        },
+        {
+          taskId: "T-DX3",
+          relativePath: "existing.txt",
+          expectedSourceBlobSha256: existingSourceSha,
+          expectedTargetBlobSha256: sha256(existingTargetRaw),
+          resolvedContent: existingResolved,
+          resolvedContentSha256: sha256(existingResolved),
+        },
+      ],
+    }),
+  });
+  assert.equal(okHttp.status, 200, await okHttp.clone().text());
+  const okJson = (await okHttp.json()) as {
+    status: string;
+    resumed: boolean;
+    migratedTasks: Array<{ taskId: string; resolvedFileOverrides?: unknown[] }>;
+  };
+  assert.equal(okJson.status, "paused");
+  assert.equal(okJson.resumed, false);
+  assert.equal(okJson.migratedTasks.find((m) => m.taskId === "T-DX3")?.resolvedFileOverrides?.length, 2);
+});

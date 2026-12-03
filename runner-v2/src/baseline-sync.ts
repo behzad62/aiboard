@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { IntegrationManager } from "./integration-manager.js";
 import type { WorkspaceManager } from "./workspace-manager.js";
@@ -7,6 +7,7 @@ import {
   isBaselineCurrentForIntegrationRevision,
   rebuildSchedulerProjection,
   type BaselineSyncMigratedTaskRecord,
+  type BaselineSyncResolvedFileAudit,
   type SchedulerStore,
 } from "./scheduler-store.js";
 import { isFinalVerificationTask } from "./task-contracts.js";
@@ -20,6 +21,15 @@ export class BaselineSyncError extends Error {
   }
 }
 
+export interface OwnerBaselineSyncFileOverride {
+  readonly taskId: string;
+  readonly relativePath: string;
+  readonly expectedSourceBlobSha256: string;
+  readonly expectedTargetBlobSha256: string;
+  readonly resolvedContent: string;
+  readonly resolvedContentSha256: string;
+}
+
 export interface OwnerBaselineSyncRequest {
   readonly targetIntegrationRevision: string;
   readonly sourceMainRevision: string;
@@ -28,6 +38,7 @@ export interface OwnerBaselineSyncRequest {
   readonly authorizedBy: string;
   readonly reason: string;
   readonly syncId?: string;
+  readonly resolvedFileOverrides?: readonly OwnerBaselineSyncFileOverride[];
 }
 
 export interface OwnerBaselineSyncResult {
@@ -205,6 +216,109 @@ export async function recoverInterruptedBaselineSync(
   };
 }
 
+function isSha256Hex(value: string): boolean {
+  return /^[a-f0-9]{64}$/.test(value);
+}
+
+function isSafeRepoRelativePosixPath(value: string): boolean {
+  if (!value || value.length > 512 || value.includes("\0") || value.includes("\\") || value.startsWith("/")) {
+    return false;
+  }
+  const segments = value.split("/");
+  return !segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg.toLowerCase() === ".git");
+}
+
+function hasGitConflictMarkers(content: string): boolean {
+  return /^(?:<{7}(?: |\r?$)|={7}\r?$|>{7}(?: |\r?$))/m.test(content);
+}
+
+function validateAndIndexOverrides(
+  overrides: readonly OwnerBaselineSyncFileOverride[] | undefined,
+): Map<string, OwnerBaselineSyncFileOverride[]> {
+  const byTask = new Map<string, OwnerBaselineSyncFileOverride[]>();
+  if (!overrides || overrides.length === 0) return byTask;
+  if (overrides.length > 20) {
+    throw new BaselineSyncError("Baseline sync resolvedFileOverrides exceeds maximum count (20).");
+  }
+  const seen = new Set<string>();
+  for (const entry of overrides) {
+    const taskId = entry.taskId.trim();
+    if (!taskId || taskId.length > 160) {
+      throw new BaselineSyncError("Baseline sync resolvedFileOverrides entry requires a valid taskId.");
+    }
+    if (!isSafeRepoRelativePosixPath(entry.relativePath)) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides path ${entry.relativePath} for ${taskId} is invalid.`,
+      );
+    }
+    const dedupeKey = `${taskId}\0${entry.relativePath}`;
+    if (seen.has(dedupeKey)) {
+      throw new BaselineSyncError(
+        `Duplicate baseline sync resolvedFileOverrides entry for ${taskId}:${entry.relativePath}.`,
+      );
+    }
+    seen.add(dedupeKey);
+    if (
+      !isSha256Hex(entry.expectedSourceBlobSha256) ||
+      !isSha256Hex(entry.expectedTargetBlobSha256) ||
+      !isSha256Hex(entry.resolvedContentSha256)
+    ) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides digests for ${taskId}:${entry.relativePath} must be valid SHA-256 hex.`,
+      );
+    }
+    const bytes = Buffer.from(entry.resolvedContent, "utf8");
+    if (bytes.byteLength > 512 * 1024) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides content for ${taskId}:${entry.relativePath} exceeds 512 KiB.`,
+      );
+    }
+    const computedSha = createHash("sha256").update(bytes).digest("hex");
+    if (computedSha !== entry.resolvedContentSha256) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides digest mismatch for ${taskId}:${entry.relativePath}: computed ${computedSha}, expected ${entry.resolvedContentSha256}.`,
+      );
+    }
+    if (entry.resolvedContentSha256 === entry.expectedTargetBlobSha256) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides for ${taskId}:${entry.relativePath} matches target verbatim; refusing silent discard.`,
+      );
+    }
+    if (hasGitConflictMarkers(entry.resolvedContent)) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides for ${taskId}:${entry.relativePath} contains unresolved Git conflict markers.`,
+      );
+    }
+    const list = byTask.get(taskId) ?? [];
+    list.push({ ...entry, taskId });
+    byTask.set(taskId, list);
+  }
+  for (const list of byTask.values()) {
+    list.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+  }
+  return byTask;
+}
+
+function serializeOverrideFingerprint(
+  entries: readonly { readonly taskId: string; readonly audit: BaselineSyncResolvedFileAudit }[],
+): string {
+  return JSON.stringify(
+    [...entries]
+      .sort((a, b) =>
+        a.taskId === b.taskId
+          ? a.audit.relativePath.localeCompare(b.audit.relativePath)
+          : a.taskId.localeCompare(b.taskId),
+      )
+      .map((item) => [
+        item.taskId,
+        item.audit.relativePath,
+        item.audit.expectedSourceBlobSha256,
+        item.audit.expectedTargetBlobSha256,
+        item.audit.resolvedContentSha256,
+      ]),
+  );
+}
+
 export async function executeOwnerBaselineSync(
   context: BaselineSyncContext,
   request: OwnerBaselineSyncRequest,
@@ -226,6 +340,8 @@ export async function executeOwnerBaselineSync(
     }
   }
 
+  const overridesByTask = validateAndIndexOverrides(request.resolvedFileOverrides);
+
   // First settle any interrupted journal before inspecting live state.
   await recoverInterruptedBaselineSync(context);
 
@@ -235,12 +351,33 @@ export async function executeOwnerBaselineSync(
   if (existingEvent) {
     const existingProjection = rebuildSchedulerProjection(initialEvents);
     const record = existingProjection.baselineSyncs?.find((entry) => entry.syncId === syncId);
+    const requestedOverrideFingerprint = serializeOverrideFingerprint(
+      [...overridesByTask.entries()].flatMap(([taskId, list]) =>
+        list.map((item) => ({
+          taskId,
+          audit: {
+            relativePath: item.relativePath,
+            expectedSourceBlobSha256: item.expectedSourceBlobSha256,
+            expectedTargetBlobSha256: item.expectedTargetBlobSha256,
+            resolvedContentSha256: item.resolvedContentSha256,
+          },
+        })),
+      ),
+    );
+    const recordedOverrideFingerprint = record
+      ? serializeOverrideFingerprint(
+          record.migratedTasks.flatMap((task) =>
+            (task.resolvedFileOverrides ?? []).map((audit) => ({ taskId: task.taskId, audit })),
+          ),
+        )
+      : "";
     if (
       !record ||
       record.newIntegrationRevision !== request.targetIntegrationRevision ||
       record.sourceMainRevision !== request.sourceMainRevision ||
       record.previousIntegrationRevision !== request.expectedIntegrationRevision ||
-      record.previousCanonicalHead !== request.expectedCanonicalHead
+      record.previousCanonicalHead !== request.expectedCanonicalHead ||
+      recordedOverrideFingerprint !== requestedOverrideFingerprint
     ) {
       throw new BaselineSyncError(`Baseline sync idempotency conflict for syncId ${syncId}.`);
     }
@@ -361,6 +498,18 @@ export async function executeOwnerBaselineSync(
     }
   }
 
+  // Ensure every owner-supplied conflict override targets an actual waiting_guidance task being migrated.
+  const waitingGuidanceTaskIds = new Set(
+    nonTerminalTasks.filter((task) => task.status === "waiting_guidance").map((task) => task.id),
+  );
+  for (const overrideTaskId of overridesByTask.keys()) {
+    if (!waitingGuidanceTaskIds.has(overrideTaskId)) {
+      throw new BaselineSyncError(
+        `Baseline sync resolvedFileOverrides references task ${overrideTaskId}, which is not an active waiting_guidance task undergoing worktree migration.`,
+      );
+    }
+  }
+
   const startedAt = clock();
   const stagedWorkspaces: BaselineSyncStagedWorkspace[] = [];
   const migratedTasks: BaselineSyncMigratedTaskRecord[] = [];
@@ -391,6 +540,7 @@ export async function executeOwnerBaselineSync(
       if (task.status === "waiting_guidance") {
         const newAttempt = task.attempt + 1;
         const newWorkspaceId = `${task.id}:attempt:${newAttempt}`;
+        const taskOverrides = overridesByTask.get(task.id);
         let migrated: Awaited<ReturnType<WorkspaceManager["migrateDirtyTaskWorktreeToBaseline"]>>;
         try {
           migrated = await context.workspaceManager.migrateDirtyTaskWorktreeToBaseline({
@@ -399,6 +549,7 @@ export async function executeOwnerBaselineSync(
             expectedFromHead: task.workspaceBaselineRevision!,
             toWorkspaceId: newWorkspaceId,
             toBaselineRevision: verifiedCandidate.targetRevision,
+            ...(taskOverrides ? { resolvedFileOverrides: taskOverrides } : {}),
           });
         } catch (error) {
           throw new BaselineSyncError(error instanceof Error ? error.message : String(error));
@@ -433,6 +584,9 @@ export async function executeOwnerBaselineSync(
           preservedGuidanceRequestId: task.guidanceRequestId!,
           preservedDirtyFiles: migrated.preservedFiles,
           diffSha256: migrated.diffSha256,
+          ...(migrated.resolvedFileOverrides.length > 0
+            ? { resolvedFileOverrides: migrated.resolvedFileOverrides }
+            : {}),
         });
       } else {
         migratedTasks.push({
