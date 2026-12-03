@@ -1103,11 +1103,16 @@ export class ControlServer {
         segments[4] === "observability" &&
         request.method === "GET"
       ) {
-        sendJson(
-          response,
-          200,
-          await this.requireBuilds().observability(runId)
-        );
+        const builds = this.requireBuilds();
+        if (builds.observabilityJson) {
+          sendPreencodedJson(response, 200, await builds.observabilityJson(runId));
+        } else {
+          sendJson(
+            response,
+            200,
+            await builds.observability(runId)
+          );
+        }
         return;
       }
       if (

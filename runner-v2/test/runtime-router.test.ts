@@ -410,6 +410,32 @@ test("verifier selection fails closed for unknown configured or author runtimes"
     }),
     /unknown accepted change author/i
   );
+  // Retired/disabled historical authors whose durable modelIdentity is recorded do not crash
+  // verifier selection, while still excluding their model identity for independence.
+  const retiredDistinct = router.selectVerifier({
+    requiredCapabilities: ["code"],
+    candidateRuntimeIds: ["anthropic:claude-code"],
+    architectRuntimeId: "openai:gpt-code",
+    acceptedChangeAuthorRuntimeIds: ["retired:other-model#default"],
+    knownAuthorModelIdentities: { "retired:other-model#default": "other-model" },
+  });
+  assert.equal(retiredDistinct.status, "assigned");
+  if (retiredDistinct.status === "assigned") {
+    assert.equal(retiredDistinct.runtime.runtimeId, "anthropic:claude-code");
+    assert.equal(retiredDistinct.independence, "distinct_model");
+  }
+  const retiredSameModel = router.selectVerifier({
+    requiredCapabilities: ["code"],
+    candidateRuntimeIds: ["anthropic:claude-code"],
+    architectRuntimeId: "openai:gpt-code",
+    acceptedChangeAuthorRuntimeIds: ["retired:claude-code#default"],
+    knownAuthorModelIdentities: { "retired:claude-code#default": "claude-code" },
+  });
+  assert.equal(retiredSameModel.status, "assigned");
+  if (retiredSameModel.status === "assigned") {
+    assert.equal(retiredSameModel.runtime.runtimeId, "anthropic:claude-code");
+    assert.equal(retiredSameModel.independence, "fresh_context");
+  }
 });
 
 test("provider failures are classified from transport metadata before routing", () => {

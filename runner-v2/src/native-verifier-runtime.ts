@@ -143,6 +143,8 @@ export interface NativeVerifierInspectionRequest {
   readonly reviews: readonly VerifierReviewSnapshot[];
   readonly guidance: readonly VerifierGuidanceSnapshot[];
   readonly changes: readonly VerifierChangeSnapshot[];
+  /** Durable `runtimeId -> modelIdentity` map for retired/disabled historical authors. */
+  readonly knownAuthorModelIdentities?: Readonly<Record<string, string>>;
   readonly finalVerification: VerifierFinalVerificationSnapshot;
   readonly riskReasons: readonly BuildRiskReason[];
   readonly baselineRevision?: string;
@@ -285,6 +287,9 @@ export class NativeVerifierRuntime {
         : this.options.verifierRuntimeIds,
       architectRuntimeId: request.architectRuntimeId,
       acceptedChangeAuthorRuntimeIds: authorRuntimeIds,
+      ...(request.knownAuthorModelIdentities
+        ? { knownAuthorModelIdentities: request.knownAuthorModelIdentities }
+        : {}),
       excludedRuntimeIds,
     });
     if (selection.status === "unavailable") {
@@ -339,6 +344,7 @@ export class NativeVerifierRuntime {
           this.candidateById,
           request.architectRuntimeId,
           authorRuntimeIds,
+          request.knownAuthorModelIdentities,
         )
       : [];
     let durableReview = this.options.verdictAuthority
@@ -1226,6 +1232,7 @@ export function verifierExcludedModels(
   candidates: ReadonlyMap<string, AgentRuntimeCandidate>,
   architectRuntimeId: string,
   authorRuntimeIds: readonly string[],
+  knownAuthorModelIdentities?: Readonly<Record<string, string>>,
 ): VerifierExcludedModel[] {
   const architect = candidates.get(architectRuntimeId);
   if (!architect) {
@@ -1238,14 +1245,24 @@ export function verifierExcludedModels(
   }];
   for (const runtimeId of [...new Set(authorRuntimeIds)].sort()) {
     const author = candidates.get(runtimeId);
-    if (!author) {
-      throw new Error(`Unknown accepted change author runtime ${runtimeId}.`);
+    if (author) {
+      excluded.push({
+        source: "accepted_change_author",
+        runtimeId: author.runtimeId,
+        modelIdentity: canonicalModelIdentity(author.modelId),
+      });
+      continue;
     }
-    excluded.push({
-      source: "accepted_change_author",
-      runtimeId: author.runtimeId,
-      modelIdentity: canonicalModelIdentity(author.modelId),
-    });
+    const recordedIdentity = knownAuthorModelIdentities?.[runtimeId];
+    if (typeof recordedIdentity === "string" && recordedIdentity.trim().length > 0) {
+      excluded.push({
+        source: "accepted_change_author",
+        runtimeId,
+        modelIdentity: canonicalModelIdentity(recordedIdentity),
+      });
+      continue;
+    }
+    throw new Error(`Unknown accepted change author runtime ${runtimeId}.`);
   }
   return excluded;
 }

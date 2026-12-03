@@ -72,6 +72,7 @@ export interface NativeBuildRuntimeHandle {
   usageJson?(): Buffer;
   eventsJson?(afterSequence?: number): Buffer;
   observability(): Promise<BuildObservabilitySnapshot>;
+  observabilityJson?(): Promise<Buffer>;
   /** Recorded context packs shown to models; empty when the handle has no store. */
   contextManifests?(): import("./context-manifest-store.js").ContextManifest[];
   /** Runner steps in progress outside model turns; empty on historical handles. */
@@ -492,6 +493,15 @@ export class NativeBuildManager implements BuildControlPlane {
   async observability(runId: string): Promise<BuildObservabilitySnapshot> {
     await this.retireSettledRuntime(runId);
     return await this.withRuntimeActivity(async () => await this.require(runId).observability(), runId);
+  }
+
+  async observabilityJson(runId: string): Promise<Buffer> {
+    await this.retireSettledRuntime(runId);
+    return await this.withRuntimeActivity(async () => {
+      const handle = this.require(runId);
+      if (handle.observabilityJson) return await handle.observabilityJson();
+      return Buffer.from(JSON.stringify(await handle.observability()), "utf8");
+    }, runId);
   }
 
   contextManifests(runId: string): import("./context-manifest-store.js").ContextManifest[] {

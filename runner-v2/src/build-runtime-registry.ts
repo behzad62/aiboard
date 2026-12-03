@@ -27,6 +27,8 @@ export interface BuildControlPlane {
   /** Optional pre-encoded UTF-8 JSON for HTTP polling (`GET /build/usage`). */
   usageJson?(runId: string): Buffer;
   observability(runId: string): Promise<BuildObservabilitySnapshot>;
+  /** Optional pre-encoded UTF-8 JSON for HTTP polling (`GET /build/observability`). */
+  observabilityJson?(runId: string): Promise<Buffer>;
   contextManifests?(runId: string): import("./context-manifest-store.js").ContextManifest[];
   /** Runner steps in progress outside model turns (checkouts, installs, checks). */
   activity?(runId: string): import("./run-activity.js").RunActivity[];

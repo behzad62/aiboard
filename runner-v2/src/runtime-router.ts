@@ -66,6 +66,12 @@ export interface VerifierSelectionInput {
   candidateRuntimeIds: readonly string[];
   architectRuntimeId: string;
   acceptedChangeAuthorRuntimeIds: readonly string[];
+  /**
+   * Durable `runtimeId -> modelIdentity` records for historical/retired authors whose
+   * provider configs are no longer active in this Runner, so independence checks can still
+   * exclude their model identity without crashing when an earlier provider is disabled.
+   */
+  knownAuthorModelIdentities?: Readonly<Record<string, string>>;
   excludedRuntimeIds?: ReadonlySet<string>;
 }
 
@@ -240,12 +246,21 @@ export class RuntimeRouter {
     let unresolvedAuthor = false;
     for (const runtimeId of new Set(input.acceptedChangeAuthorRuntimeIds)) {
       const author = this.byId.get(runtimeId);
-      if (!author) {
-        throw new Error(`Unknown accepted change author runtime ${runtimeId}.`);
+      if (author) {
+        if (author.workerOnly && isUnresolvedCliModelIdentity(author.modelId)) unresolvedAuthor = true;
+        excludedModelIdentities.add(canonicalModelIdentity(author.modelId));
+        authorModelIdentities.add(canonicalModelIdentity(author.modelId));
+        continue;
       }
-      if (author.workerOnly && isUnresolvedCliModelIdentity(author.modelId)) unresolvedAuthor = true;
-      excludedModelIdentities.add(canonicalModelIdentity(author.modelId));
-      authorModelIdentities.add(canonicalModelIdentity(author.modelId));
+      const recordedIdentity = input.knownAuthorModelIdentities?.[runtimeId];
+      if (typeof recordedIdentity === "string" && recordedIdentity.trim().length > 0) {
+        if (isUnresolvedCliModelIdentity(recordedIdentity)) unresolvedAuthor = true;
+        const canonical = canonicalModelIdentity(recordedIdentity);
+        excludedModelIdentities.add(canonical);
+        authorModelIdentities.add(canonical);
+        continue;
+      }
+      throw new Error(`Unknown accepted change author runtime ${runtimeId}.`);
     }
     const eligibleAllowed = this.eligible(required).filter(
       (candidate) =>

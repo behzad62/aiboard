@@ -459,8 +459,24 @@ export class NativeDeliverableReviewRuntime {
     const currentAttemptCoauthors = projection.reviewIntegrityPolicyVersion === 1
       ? (projection.runtime.workerAssignmentHistory?.[`${task.id}:${task.attempt}`] ?? []).map((assignment) => assignment.runtimeId)
       : [];
+    const latestProjection = this.projection(request.runId);
+    const knownAuthorModelIdentities: Record<string, string> = {
+      ...(latestProjection.delivery?.authorModelIdentities ?? {}),
+    };
+    for (const assignment of Object.values(latestProjection.runtime.workerAssignments)) {
+      if (assignment.modelIdentity && !knownAuthorModelIdentities[assignment.runtimeId]) {
+        knownAuthorModelIdentities[assignment.runtimeId] = assignment.modelIdentity;
+      }
+    }
+    for (const assignments of Object.values(latestProjection.runtime.workerAssignmentHistory ?? {})) {
+      for (const assignment of assignments) {
+        if (assignment.modelIdentity && !knownAuthorModelIdentities[assignment.runtimeId]) {
+          knownAuthorModelIdentities[assignment.runtimeId] = assignment.modelIdentity;
+        }
+      }
+    }
     const authors = [...new Set([
-      ...Object.keys(this.projection(request.runId).delivery?.authorModelIdentities ?? {}),
+      ...Object.keys(latestProjection.delivery?.authorModelIdentities ?? {}),
       ...currentAttemptCoauthors,
       inputs.authorRuntimeId,
     ])];
@@ -479,6 +495,7 @@ export class NativeDeliverableReviewRuntime {
         candidateRuntimeIds: remainingCandidateRuntimeIds(),
         architectRuntimeId,
         acceptedChangeAuthorRuntimeIds: authors,
+        knownAuthorModelIdentities,
       });
       if (selection.status === "unavailable") {
         return { status: "unavailable", reason: "delivery_reviewer_unavailable", detail: selection.reason };
@@ -623,6 +640,7 @@ export class NativeDeliverableReviewRuntime {
             candidateRuntimeIds: remaining,
             architectRuntimeId,
             acceptedChangeAuthorRuntimeIds: authors,
+            knownAuthorModelIdentities,
           });
           if (nextSelection.status === "assigned" && nextSelection.runtime.runtimeId !== candidate.runtimeId) {
             continue;

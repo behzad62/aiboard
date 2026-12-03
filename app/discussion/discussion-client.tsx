@@ -4169,7 +4169,7 @@ function statusMeta(status: string): {
   }
 }
 
-const OBSERVABILITY_REFRESH_MS = 10_000;
+const OBSERVABILITY_REFRESH_MS = 30_000;
 
 function verifierSelectionReasonText(reason: string): string {
   switch (reason) {
