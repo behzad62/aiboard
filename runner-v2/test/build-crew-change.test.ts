@@ -383,3 +383,206 @@ test("providerCredentialsChanged waits for in-flight files() activity before clo
     await f.close();
   }
 });
+
+test("providerCredentialsChanged keeps paused Build handle alive when a provider is disabled so owner can still switch crew", async () => {
+  const mkConfig = (runtimeId: string, providerId: string, modelId: string): RunnerProviderConfig => ({
+    runtimeId,
+    providerId,
+    modelId,
+    transport: "openai-compatible",
+    secret: "test-key",
+    capabilities: ["code"],
+    priority: 1,
+  });
+  const activeConfigs: RunnerProviderConfig[] = [
+    mkConfig("deepseek:flash", "deepseek", "deepseek-flash"),
+    mkConfig("openrouter:mimo", "openrouter", "mimo"),
+    mkConfig("openai:gpt-6.2-sol", "openai", "gpt-6.2-sol"),
+  ];
+  let recoveringCalls = 0;
+  let closedCount = 0;
+  const root = mkdtempSync(join(tmpdir(), "aiboard-disabled-provider-"));
+  const schedulerPath = join(root, "scheduler.sqlite");
+  const evidenceStore = new SqliteEvidenceStore(join(root, "evidence.sqlite"));
+  const seed = new SqliteSchedulerStore(schedulerPath, { evidenceStore });
+  seed.append({ runId: spec.runId, type: "run.initialized", occurredAt: "2026-10-25T00:00:00.500Z", actor: { role: "runner", id: "build-runtime" }, idempotencyKey: "run-initialized", payload: { objective: spec.objective } });
+  seed.append({ runId: spec.runId, type: "architect.runtime_assigned", occurredAt: "2026-10-25T00:00:01.000Z", actor: { role: "user", id: "local-user" }, idempotencyKey: "architect:assigned", payload: { runtimeId: "deepseek:flash" } });
+  seed.append({ runId: spec.runId, type: "run.paused", occurredAt: "2026-10-25T00:00:02.000Z", actor: { role: "user", id: "local-user" }, idempotencyKey: "run-paused", payload: { reason: "paused" } });
+  seed.close();
+  const specs = new SqliteBuildSpecStore(join(root, "builds.sqlite"));
+  specs.save(spec);
+  const manager = new NativeBuildManager({
+    specs,
+    shouldAutoRun: () => true,
+    validateCrewSpec: (next) => {
+      selectRuntimeCandidates(activeConfigs, next);
+    },
+    createRuntime: async (current, opts) => {
+      if (opts?.recovering) recoveringCalls += 1;
+      const liveIds = new Set(activeConfigs.map((c) => c.runtimeId));
+      const unavailable = [current.architectRuntimeId, ...current.workerRuntimeIds, ...current.verifierRuntimeIds]
+        .filter((id) => !liveIds.has(id));
+      if (unavailable.length > 0 && !opts?.recovering) {
+        throw new Error(`Provider runtime ${unavailable[0]} is not configured.`);
+      }
+      const store = new SqliteSchedulerStore(schedulerPath, { evidenceStore });
+      const runtime = new BuildRuntime({
+        runId: current.runId,
+        initialObjective: current.objective,
+        runPolicy: "finish",
+        store,
+        evidenceStore,
+        workerDriver: { run: async () => ({ type: "paused", reason: "unused" }) },
+        architectDriver: { run: async () => undefined },
+        integrationDriver: { integrate: async () => ({ status: "integrated", integrationRevision: "a".repeat(40) }) },
+        maxConcurrency: current.maxConcurrency,
+        workspaceFor: async () => "unused",
+      });
+      return {
+        runtime,
+        ...(unavailable.length > 0 ? { unavailableRuntimeIds: unavailable } : {}),
+        usage: () => { throw new Error("unused"); },
+        observability: async () => { throw new Error("unused"); },
+        transcript: async () => ({ turns: [], cursor: 0 }),
+        files: async () => { throw new Error("unused"); },
+        compact: () => undefined,
+        projectHandoff: async () => { throw new Error("unused"); },
+        cleanup: () => undefined,
+        close: () => { closedCount += 1; store.close(); },
+      };
+    },
+  });
+  try {
+    // 1. Recover normally while deepseek:flash is enabled
+    const rec1 = await manager.recover();
+    assert.equal(rec1.failures.length, 0);
+    assert.equal(recoveringCalls, 1);
+    assert.equal(manager.projection(spec.runId).status, "paused");
+
+    // 2. Owner disables deepseek:flash in Settings -> providerCredentialsChanged MUST NOT evict the paused Build!
+    activeConfigs.splice(0, 1); // remove deepseek:flash
+    const refreshed = await manager.providerCredentialsChanged([{ runtimeId: "deepseek:flash", providerId: "deepseek" }]);
+    assert.deepEqual(refreshed, [], "disabled provider skips rebuild instead of evicting the paused Build");
+    assert.equal(closedCount, 0, "existing paused handle must stay open and registered");
+    assert.equal(manager.projection(spec.runId).status, "paused", "paused Build stays readable (no 404 eviction)");
+
+    // 3. Owner switches crew to openai:gpt-6.2-sol -> succeeds cleanly and rebuilds handle
+    const updated = await manager.changeCrew(
+      spec.runId,
+      {
+        architectRuntimeId: "openai:gpt-6.2-sol",
+        workerRuntimeIds: ["openai:gpt-6.2-sol"],
+        verifierRuntimeIds: ["openai:gpt-6.2-sol"],
+      },
+      "crew:switch-to-openai",
+    );
+    assert.equal(updated.status, "paused");
+    assert.equal(closedCount, 1, "handle rebuilt cleanly once valid new crew was saved");
+    assert.equal(specs.get(spec.runId).architectRuntimeId, "openai:gpt-6.2-sol");
+  } finally {
+    await manager.close();
+    evidenceStore.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recover() loads a paused Build with a disabled provider without auto-running so owner can switch crew after restart", async () => {
+  const activeConfigs: RunnerProviderConfig[] = [
+    {
+      runtimeId: "openai:gpt-6.2-sol",
+      providerId: "openai",
+      modelId: "gpt-6.2-sol",
+      transport: "openai-compatible",
+      secret: "test-key",
+      capabilities: ["code"],
+      priority: 1,
+    },
+  ];
+  let stepped = false;
+  const root = mkdtempSync(join(tmpdir(), "aiboard-recover-disabled-"));
+  const schedulerPath = join(root, "scheduler.sqlite");
+  const evidenceStore = new SqliteEvidenceStore(join(root, "evidence.sqlite"));
+  const seed = new SqliteSchedulerStore(schedulerPath, { evidenceStore });
+  seed.append({ runId: spec.runId, type: "run.initialized", occurredAt: "2026-10-25T00:00:00.500Z", actor: { role: "runner", id: "build-runtime" }, idempotencyKey: "run-initialized", payload: { objective: spec.objective } });
+  seed.append({ runId: spec.runId, type: "architect.runtime_assigned", occurredAt: "2026-10-25T00:00:01.000Z", actor: { role: "user", id: "local-user" }, idempotencyKey: "architect:assigned", payload: { runtimeId: "deepseek:flash" } });
+  seed.append({ runId: spec.runId, type: "run.paused", occurredAt: "2026-10-25T00:00:02.000Z", actor: { role: "user", id: "local-user" }, idempotencyKey: "run-paused", payload: { reason: "paused" } });
+  seed.close();
+  const specs = new SqliteBuildSpecStore(join(root, "builds.sqlite"));
+  specs.save(spec);
+  const manager = new NativeBuildManager({
+    specs,
+    shouldAutoRun: () => true, // even if supervisor thought running, unavailable runtime must NOT auto-run
+    validateCrewSpec: (next) => {
+      selectRuntimeCandidates(activeConfigs, next);
+    },
+    createRuntime: async (current, opts) => {
+      const liveIds = new Set(activeConfigs.map((c) => c.runtimeId));
+      const unavailable = [current.architectRuntimeId, ...current.workerRuntimeIds, ...current.verifierRuntimeIds]
+        .filter((id) => !liveIds.has(id));
+      if (unavailable.length > 0 && !opts?.recovering) {
+        throw new Error(`Provider runtime ${unavailable[0]} is not configured.`);
+      }
+      const store = new SqliteSchedulerStore(schedulerPath, { evidenceStore });
+      const runtime = new BuildRuntime({
+        runId: current.runId,
+        initialObjective: current.objective,
+        runPolicy: "finish",
+        store,
+        evidenceStore,
+        workerDriver: { run: async () => { stepped = true; return { type: "paused", reason: "unused" }; } },
+        architectDriver: { run: async () => { stepped = true; } },
+        integrationDriver: { integrate: async () => ({ status: "integrated", integrationRevision: "a".repeat(40) }) },
+        maxConcurrency: current.maxConcurrency,
+        workspaceFor: async () => "unused",
+      });
+      return {
+        runtime,
+        ...(unavailable.length > 0 ? { unavailableRuntimeIds: unavailable } : {}),
+        usage: () => { throw new Error("unused"); },
+        observability: async () => { throw new Error("unused"); },
+        transcript: async () => ({ turns: [], cursor: 0 }),
+        files: async () => { throw new Error("unused"); },
+        compact: () => undefined,
+        projectHandoff: async () => { throw new Error("unused"); },
+        cleanup: () => undefined,
+        close: () => { store.close(); },
+      };
+    },
+  });
+  try {
+    const rec = await manager.recover();
+    assert.equal(rec.failures.length, 0);
+    assert.equal(stepped, false, "recovered Build with unavailable runtime must NOT auto-run");
+    assert.equal(manager.projection(spec.runId).status, "paused", "Build loads cleanly instead of 404");
+
+    // Switching crew to disabled deepseek:flash is still strictly refused
+    await assert.rejects(
+      manager.changeCrew(
+        spec.runId,
+        {
+          architectRuntimeId: "deepseek:flash",
+          workerRuntimeIds: ["openai:gpt-6.2-sol"],
+          verifierRuntimeIds: ["openai:gpt-6.2-sol"],
+        },
+        "crew:bad",
+      ),
+      /is not configured/,
+    );
+
+    // Switching crew to enabled openai:gpt-6.2-sol succeeds cleanly
+    await manager.changeCrew(
+      spec.runId,
+      {
+        architectRuntimeId: "openai:gpt-6.2-sol",
+        workerRuntimeIds: ["openai:gpt-6.2-sol"],
+        verifierRuntimeIds: ["openai:gpt-6.2-sol"],
+      },
+      "crew:ok",
+    );
+    assert.equal(specs.get(spec.runId).architectRuntimeId, "openai:gpt-6.2-sol");
+  } finally {
+    await manager.close();
+    evidenceStore.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

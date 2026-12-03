@@ -81,6 +81,8 @@ export interface NativeBuildRuntimeHandle {
   projectHandoff(choice: ProjectHandoffChoice): Promise<ProjectHandoffResult>;
   /** Narrow owner-authorized paused-run baseline reconciliation via trusted kernel. */
   syncBaseline?(request: OwnerBaselineSyncRequest): Promise<OwnerBaselineSyncResult>;
+  /** Required runtime IDs that were disabled/unconfigured in Settings when this Build recovered. */
+  readonly unavailableRuntimeIds?: readonly string[];
   /** Exceptional process recovery exists only on live handles, never historical readers. */
   processRecovery?: ProcessRecoveryCoordinator;
   /** Audited owner dead-supervisor recovery (present only on live execution-host handles). */
@@ -133,7 +135,10 @@ export interface NativeBuildRecoveryReport {
 export interface NativeBuildManagerOptions {
   specs: BuildSpecStore;
   localAgentsUnavailableNestedState?: boolean;
-  createRuntime(spec: NativeBuildSpec): Promise<NativeBuildRuntimeHandle>;
+  createRuntime(
+    spec: NativeBuildSpec,
+    options?: { readonly recovering?: boolean },
+  ): Promise<NativeBuildRuntimeHandle>;
   /** Stamps runner-owned durable identity before a new Build spec is persisted. */
   prepareSpec?(
     spec: NativeBuildSpec,
@@ -268,7 +273,7 @@ export class NativeBuildManager implements BuildControlPlane {
         }
         let handle: NativeBuildRuntimeHandle;
         try {
-          handle = await this.ensureRuntime(spec);
+          handle = await this.ensureRuntime(spec, { recovering: true });
         } catch (error) {
           failures.push({ runId: spec.runId, stage: "runtime_construction", error });
           this.options.onRecoverySpecError?.(spec.runId, error);
@@ -342,7 +347,10 @@ export class NativeBuildManager implements BuildControlPlane {
         if (status === "completed" && !quiesceFailed.has(spec.runId)) {
           settled.push([spec.runId, handle]);
         }
-        if (!quiesceFailed.has(spec.runId) && this.options.shouldAutoRun?.(spec.runId)) active.push(spec.runId);
+        const hasUnavailableRuntime = (handle.unavailableRuntimeIds?.length ?? 0) > 0;
+        if (!quiesceFailed.has(spec.runId) && !hasUnavailableRuntime && this.options.shouldAutoRun?.(spec.runId)) {
+          active.push(spec.runId);
+        }
       }
     });
     const compactAndCleanup = async () => {
@@ -810,6 +818,16 @@ export class NativeBuildManager implements BuildControlPlane {
           ]);
           const providerIds = [...new Set(changes.filter((change) => used.has(change.runtimeId)).map((change) => change.providerId))];
           if (providerIds.length === 0) return;
+          // Validate BEFORE closing or deleting the existing handle so disabling/removing a provider in Settings
+          // never evicts a paused Build from memory (it stays loaded so the owner can switch its crew or re-enable).
+          try {
+            await this.options.validateCrewSpec?.(spec);
+          } catch (error) {
+            console.warn(
+              `[runner] provider credentials saved; paused Build ${runId} kept its old session: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return;
+          }
           handle.runtime.clearProviderCooldowns(providerIds, `provider-credentials:${Date.now()}`);
           await this.rebuildRuntime(runId, handle, spec, "The new credentials are saved");
           refreshed.push(runId);
@@ -1178,11 +1196,14 @@ export class NativeBuildManager implements BuildControlPlane {
     }
   }
 
-  private async ensureRuntime(spec: NativeBuildSpec): Promise<NativeBuildRuntimeHandle> {
+  private async ensureRuntime(
+    spec: NativeBuildSpec,
+    options?: { readonly recovering?: boolean },
+  ): Promise<NativeBuildRuntimeHandle> {
     this.assertOpen();
     const existing = this.handles.get(spec.runId);
     if (existing) return existing;
-    const handle = await this.options.createRuntime(spec);
+    const handle = await this.options.createRuntime(spec, options);
     if (handle.runtime.id !== spec.runId) {
       await handle.close();
       throw new Error(`Build runtime identity mismatch for ${spec.runId}.`);

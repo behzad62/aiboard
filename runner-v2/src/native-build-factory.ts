@@ -25,6 +25,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { AccountRunnerModel } from "./account-runner-model.js";
+import { loadStoredProviderConfigs } from "./home-provider-configs.js";
 import { BuildUserMediaStore } from "./build-user-media.js";
 import { wrapModelWithBuildUserVisuals } from "./build-visual-model.js";
 import { AnthropicModel } from "./anthropic-model.js";
@@ -564,7 +565,10 @@ export class NativeBuildFactory {
     );
   }
 
-  async create(spec: NativeBuildSpec): Promise<NativeBuildRuntimeHandle> {
+  async create(
+    spec: NativeBuildSpec,
+    options?: { readonly recovering?: boolean },
+  ): Promise<NativeBuildRuntimeHandle> {
     if (this.closed) throw new Error("Native Build factory is closed.");
     await this.closeIncompleteConstructionResources();
     validateBuildSpec(spec);
@@ -747,8 +751,52 @@ export class NativeBuildFactory {
     await runCapabilities.preflight();
     await this.options.runtimeConstructionHooks?.afterAcquire?.("capabilities");
     initializationStage = "runtime_configuration";
+    const liveConfigs = this.options.providerConfigs.load();
+    const unavailableRuntimeIds = new Set<string>();
+    const configsForSelection: RunnerProviderConfig[] = [...liveConfigs];
+    if (options?.recovering) {
+      const liveIds = new Set(liveConfigs.map((config) => config.runtimeId));
+      const storedById = new Map(
+        loadStoredProviderConfigs(this.options.providerConfigs).map((config) => [config.runtimeId, config]),
+      );
+      const requiredIds = new Set([
+        spec.architectRuntimeId,
+        ...spec.workerRuntimeIds,
+        ...spec.verifierRuntimeIds,
+      ]);
+      for (const runtimeId of requiredIds) {
+        if (liveIds.has(runtimeId)) continue;
+        unavailableRuntimeIds.add(runtimeId);
+        const stored = storedById.get(runtimeId);
+        const colon = runtimeId.indexOf(":");
+        const providerId = stored?.providerId ?? (colon > 0 ? runtimeId.slice(0, colon) : "unknown");
+        const modelRaw = colon > 0 ? runtimeId.slice(colon + 1) : runtimeId;
+        const hashIdx = modelRaw.indexOf("#");
+        const modelId = stored?.modelId ?? (hashIdx > 0 ? modelRaw.slice(0, hashIdx) : modelRaw);
+        configsForSelection.push({
+          ...(stored ?? {
+            runtimeId,
+            providerId,
+            modelId,
+            transport: "openai-compatible" as const,
+            capabilities: ["code"],
+            priority: 99,
+          }),
+          runtimeId,
+          providerId,
+          modelId,
+          transport: stored?.transport ?? "openai-compatible",
+          secret: "",
+        });
+      }
+      if (unavailableRuntimeIds.size > 0) {
+        console.warn(
+          `[runner] recovered Build ${spec.runId} with disabled/unconfigured runtime(s): ${[...unavailableRuntimeIds].join(", ")}. Switch models in the Build crew or re-enable them in Settings before resuming.`,
+        );
+      }
+    }
     const selected = selectRuntimeCandidates(
-      this.options.providerConfigs.load(),
+      configsForSelection,
       spec,
       this.cliWorkerHost(),
     );
@@ -1345,9 +1393,11 @@ export class NativeBuildFactory {
     const models = new Map<string, AgentModel>(
       selectedConfigs.filter((config) => config.transport !== "cli").map((config) => [
         config.runtimeId,
-        wrapModelWithBuildUserVisuals(
-          withContextWindow(providerModelFactory(config, this.artifacts), config.contextWindowTokens ?? providerProtocolProfile(config.providerId)?.contextWindowTokens), userVisuals, spec.runId, config.inputCapabilities,
-        ),
+        unavailableRuntimeIds.has(config.runtimeId)
+          ? createUnavailableProviderModel(config.runtimeId)
+          : wrapModelWithBuildUserVisuals(
+              withContextWindow(providerModelFactory(config, this.artifacts), config.contextWindowTokens ?? providerProtocolProfile(config.providerId)?.contextWindowTokens), userVisuals, spec.runId, config.inputCapabilities,
+            ),
       ])
     );
     const recoveryModel = models.get(spec.architectRuntimeId);
@@ -2920,6 +2970,9 @@ export class NativeBuildFactory {
           },
           request,
         ),
+      ...(unavailableRuntimeIds.size > 0
+        ? { unavailableRuntimeIds: [...unavailableRuntimeIds] }
+        : {}),
       ...(executionHostBinding?.inspectOwnerRecovery && executionHostBinding?.acknowledgeOwnerRecovery && executionHostBinding?.setQuarantined
         ? {
             ownerRecovery: {
@@ -4678,6 +4731,20 @@ export function selectRuntimeCandidates(
     all,
     workers: all.filter((candidate) => workerIds.has(candidate.runtimeId)),
     verifiers: all.filter((candidate) => verifierIds.has(candidate.runtimeId)),
+  };
+}
+
+function createUnavailableProviderModel(runtimeId: string): AgentModel {
+  return {
+    async complete() {
+      const error = Object.assign(
+        new Error(
+          `Provider runtime ${runtimeId} is disabled or not configured in Settings. Re-enable it in Settings or switch models in this Build's crew before resuming.`,
+        ),
+        { status: 401, code: "provider_not_configured" },
+      );
+      throw error;
+    },
   };
 }
 

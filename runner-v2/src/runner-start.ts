@@ -446,7 +446,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
         list: () => [],
         close: () => undefined,
       } : new SqliteBuildSpecStore(join(options.stateDirectory, "build-specs.sqlite")),
-      createRuntime: (spec) => buildFactory.create(spec),
+      createRuntime: (spec, runtimeOptions) => buildFactory.create(spec, runtimeOptions),
       createHistoricalRuntime: (spec, terminalState) =>
         buildFactory.createHistorical(spec, terminalState),
       terminalStateForHistoricalSpec: (spec) => {
