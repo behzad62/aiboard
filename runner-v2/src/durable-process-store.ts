@@ -440,8 +440,12 @@ export interface CompactSettledRecordsOptions {
   readonly minRecordBytes?: number;
   /** Maximum rows to compact in one call. Defaults to 1000. */
   readonly maxRows?: number;
+  /** Exclusive lower rowid bound for paginated draining across large tables. Defaults to 0. */
+  readonly afterRowId?: number;
   /** Reclaim freed SQLite pages via VACUUM when >= 1 row was compacted. Defaults to false. */
   readonly vacuum?: boolean;
+  /** Run VACUUM if SQLite freelist bytes meet or exceed this threshold (even when compactedRows === 0). */
+  readonly vacuumIfFreelistAtLeastBytes?: number;
 }
 
 export interface CompactSettledRecordsResult {
@@ -452,6 +456,24 @@ export interface CompactSettledRecordsResult {
   readonly bytesAfter: number;
   readonly bytesSaved: number;
   readonly vacuumed: boolean;
+  readonly lastScannedRowId?: number;
+  readonly hasMore?: boolean;
+}
+
+export interface DurableProcessObservabilitySummary {
+  /** All unsettled or integrity-suspect row ids (must be fully inspected). */
+  readonly unsettledIds: readonly string[];
+  /** Most recent settled row ids up to recentSettledLimit, in rowid insertion order. */
+  readonly recentSettledIds: readonly string[];
+  /** Total rows in the store. */
+  readonly total: number;
+  /** Summary of older settled rows omitted from recentSettledIds (already HMAC-verified). */
+  readonly hiddenSettled: {
+    readonly count: number;
+    readonly incompleteOutputs: number;
+    readonly lossyBytes: number;
+    readonly latestIncomplete: readonly string[];
+  };
 }
 
 export interface DurableProcessStore {
@@ -484,6 +506,12 @@ export interface DurableProcessStore {
    * Never touches active, unsettled, or corrupt/tampered rows.
    */
   compactSettledRecords?(options?: CompactSettledRecordsOptions): CompactSettledRecordsResult;
+  /**
+   * Bounded observability summary: returns all unsettled/unverified row ids, the most recent
+   * settled row ids, and exact aggregate counts for omitted older settled rows using the
+   * HMAC-verified settled cache without re-reading or re-parsing tens of thousands of settled rows.
+   */
+  summarizeForObservability?(recentSettledLimit: number): DurableProcessObservabilitySummary;
   close(): void;
 }
 
@@ -494,16 +522,84 @@ export interface DurableProcessStore {
  */
 export const SETTLED_SUBPROCESS_STATES: ReadonlySet<DurableSubprocessState> = new Set(["reused", "cleaned", "launch_not_proven"]);
 
+interface SettledOutputSummary {
+  readonly logicalProcessId: string;
+  readonly incomplete: boolean;
+  readonly lossyBytes: number;
+  /** Matches `processIsSettled` in build-observability.ts: only cleaned rows with all required capabilities enforced may be omitted from the observability list. */
+  readonly observabilityHideable: boolean;
+}
+
 type StrictSettledInfo =
-  | { readonly settled: true; readonly cleanedBinding?: NonNullable<DurableSubprocessRecord["backendBinding"]> }
+  | {
+      readonly settled: true;
+      readonly cleanedBinding?: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+      readonly outputSummary?: SettledOutputSummary;
+    }
   | { readonly settled: false };
 
+function extractSettledOutputSummary(
+  record: {
+    readonly logicalProcessId?: unknown;
+    readonly state?: unknown;
+    readonly cleanup?: unknown;
+    readonly requiredCapabilities?: unknown;
+    readonly output?: unknown;
+  },
+  cleanedBinding?: NonNullable<DurableSubprocessRecord["backendBinding"]>,
+): SettledOutputSummary | undefined {
+  if (typeof record.logicalProcessId !== "string" || record.logicalProcessId.length === 0) {
+    return undefined;
+  }
+  const cleanup = record.cleanup && typeof record.cleanup === "object"
+    ? (record.cleanup as { readonly state?: unknown })
+    : undefined;
+  if (!Array.isArray(record.requiredCapabilities)) return undefined;
+  const capabilitiesEnforced = record.requiredCapabilities.every(
+    (capability) =>
+      typeof capability === "string" &&
+      cleanedBinding?.capabilities?.[capability as keyof typeof cleanedBinding.capabilities] === "enforced",
+  );
+  const observabilityHideable =
+    record.state === "cleaned" &&
+    (cleanup?.state === "verified_empty" || cleanup?.state === "not_required") &&
+    capabilitiesEnforced;
+  if (!Array.isArray(record.output) || record.output.length === 0) {
+    return {
+      logicalProcessId: record.logicalProcessId,
+      incomplete: false,
+      lossyBytes: 0,
+      observabilityHideable,
+    };
+  }
+  let incomplete = false;
+  let lossyBytes = 0;
+  for (const entry of record.output) {
+    if (!entry || typeof entry !== "object") continue;
+    const stream = entry as { readonly truncated?: unknown; readonly lossyBytes?: unknown };
+    const streamLossy = typeof stream.lossyBytes === "number" && Number.isFinite(stream.lossyBytes) && stream.lossyBytes > 0
+      ? stream.lossyBytes
+      : 0;
+    lossyBytes += streamLossy;
+    if (stream.truncated === true || streamLossy > 0) incomplete = true;
+  }
+  return {
+    logicalProcessId: record.logicalProcessId,
+    incomplete,
+    lossyBytes,
+    observabilityHideable,
+  };
+}
+
 function extractStrictSettled(record: {
+  readonly logicalProcessId?: unknown;
   readonly state?: unknown;
   readonly pendingEffect?: unknown;
   readonly pendingEffects?: unknown;
   readonly backendBinding?: unknown;
   readonly cleanup?: unknown;
+  readonly requiredCapabilities?: unknown;
+  readonly output?: unknown;
 }): StrictSettledInfo {
   if (!SETTLED_SUBPROCESS_STATES.has(record.state as DurableSubprocessState)) return { settled: false };
   if (record.pendingEffect !== undefined) return { settled: false };
@@ -515,11 +611,20 @@ function extractStrictSettled(record: {
     record.backendBinding === undefined &&
     (record.state === "reused" || record.state === "launch_not_proven") &&
     cleanup?.state === "not_required";
-  if (noLaunch) return { settled: true };
+  if (noLaunch) {
+    const outputSummary = extractSettledOutputSummary(record);
+    return { settled: true, ...(outputSummary ? { outputSummary } : {}) };
+  }
   const isCleaned = record.state === "cleaned" && cleanup?.state === "verified_empty";
   if (!isCleaned || record.backendBinding === undefined) return { settled: false };
   try {
-    return { settled: true, cleanedBinding: parseBinding(record.backendBinding) };
+    const cleanedBinding = parseBinding(record.backendBinding);
+    const outputSummary = extractSettledOutputSummary(record, cleanedBinding);
+    return {
+      settled: true,
+      cleanedBinding,
+      ...(outputSummary ? { outputSummary } : {}),
+    };
   } catch {
     return { settled: false };
   }
@@ -580,6 +685,9 @@ abstract class AuthorityStore implements DurableProcessStore {
   compactSettledRecords?(
     options?: CompactSettledRecordsOptions,
   ): CompactSettledRecordsResult;
+  abstract summarizeForObservability(
+    recentSettledLimit: number,
+  ): DurableProcessObservabilitySummary;
   abstract close(): void;
 }
 
@@ -651,10 +759,58 @@ class InMemoryDurableProcessStore extends AuthorityStore {
     }
     return { unsettledIds, cleanedEntries };
   }
+  summarizeForObservability(
+    recentSettledLimit: number,
+  ): DurableProcessObservabilitySummary {
+    const limit = Number.isFinite(recentSettledLimit)
+      ? Math.max(0, Math.floor(recentSettledLimit))
+      : 20;
+    const unsettledIds: string[] = [];
+    const settledEntries: Array<{
+      readonly invocationId: string;
+      readonly outputSummary?: SettledOutputSummary;
+    }> = [];
+    for (const record of this.records.values()) {
+      const settled = extractStrictSettled(record);
+      if (!settled.settled || !settled.outputSummary?.observabilityHideable) {
+        unsettledIds.push(record.invocationId);
+      } else {
+        settledEntries.push({
+          invocationId: record.invocationId,
+          outputSummary: settled.outputSummary,
+        });
+      }
+    }
+    const splitAt = Math.max(0, settledEntries.length - limit);
+    const hidden = settledEntries.slice(0, splitAt);
+    const recentSettledIds = settledEntries.slice(splitAt).map((entry) => entry.invocationId);
+    let incompleteOutputs = 0;
+    let lossyBytes = 0;
+    const latestIncomplete: string[] = [];
+    for (const entry of hidden) {
+      if (entry.outputSummary?.incomplete) {
+        incompleteOutputs += 1;
+        lossyBytes += entry.outputSummary.lossyBytes;
+        latestIncomplete.push(entry.outputSummary.logicalProcessId);
+      }
+    }
+    return {
+      unsettledIds,
+      recentSettledIds,
+      total: this.records.size,
+      hiddenSettled: {
+        count: hidden.length,
+        incompleteOutputs,
+        lossyBytes,
+        latestIncomplete: latestIncomplete.slice(-3),
+      },
+    };
+  }
   close(): void {}
 }
 
 interface ProcessRow {
+  rowid?: number;
   invocation_id: string;
   revision: number;
   record_json: string;
@@ -669,6 +825,7 @@ interface VerifiedSettledEntry {
   readonly revision: number;
   readonly integrity: string;
   readonly cleanedBinding?: NonNullable<DurableSubprocessRecord["backendBinding"]>;
+  readonly outputSummary?: SettledOutputSummary;
 }
 class SqliteDurableProcessStore extends AuthorityStore {
   readonly coordinationId: string;
@@ -784,6 +941,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
           revision: next.revision,
           integrity,
           ...(settled.cleanedBinding ? { cleanedBinding: structuredClone(settled.cleanedBinding) } : {}),
+          ...(settled.outputSummary ? { outputSummary: settled.outputSummary } : {}),
         });
       } else {
         this.verifiedSettled.delete(next.invocationId);
@@ -839,6 +997,61 @@ class SqliteDurableProcessStore extends AuthorityStore {
   listUnsettledAndCleanedBindings() {
     return this.scanSettledState(true);
   }
+  summarizeForObservability(
+    recentSettledLimit: number,
+  ): DurableProcessObservabilitySummary {
+    const limit = Number.isFinite(recentSettledLimit)
+      ? Math.max(0, Math.floor(recentSettledLimit))
+      : 20;
+    const { unsettledIds: scanUnsettled } = this.scanSettledState(false);
+    const unsettledSet = new Set(scanUnsettled);
+    const ordered = this.listRowRevisions();
+    const unsettledIds: string[] = [];
+    const settledEntries: Array<{
+      readonly invocationId: string;
+      readonly outputSummary?: SettledOutputSummary;
+    }> = [];
+    for (const row of ordered) {
+      const cached = this.verifiedSettled.get(row.invocationId);
+      if (
+        unsettledSet.has(row.invocationId) ||
+        !cached ||
+        cached.revision !== row.revision ||
+        !cached.outputSummary?.observabilityHideable
+      ) {
+        unsettledIds.push(row.invocationId);
+      } else {
+        settledEntries.push({
+          invocationId: row.invocationId,
+          outputSummary: cached.outputSummary,
+        });
+      }
+    }
+    const splitAt = Math.max(0, settledEntries.length - limit);
+    const hidden = settledEntries.slice(0, splitAt);
+    const recentSettledIds = settledEntries.slice(splitAt).map((entry) => entry.invocationId);
+    let incompleteOutputs = 0;
+    let lossyBytes = 0;
+    const latestIncomplete: string[] = [];
+    for (const entry of hidden) {
+      if (entry.outputSummary?.incomplete) {
+        incompleteOutputs += 1;
+        lossyBytes += entry.outputSummary.lossyBytes;
+        latestIncomplete.push(entry.outputSummary.logicalProcessId);
+      }
+    }
+    return {
+      unsettledIds,
+      recentSettledIds,
+      total: ordered.length,
+      hiddenSettled: {
+        count: hidden.length,
+        incompleteOutputs,
+        lossyBytes,
+        latestIncomplete: latestIncomplete.slice(-3),
+      },
+    };
+  }
   private scanSettledState(collectCleanedBindings: boolean): {
     readonly unsettledIds: string[];
     readonly cleanedEntries: readonly {
@@ -868,6 +1081,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
           revision: row.revision,
           integrity: row.integrity,
           ...(settled.cleanedBinding ? { cleanedBinding: structuredClone(settled.cleanedBinding) } : {}),
+          ...(settled.outputSummary ? { outputSummary: settled.outputSummary } : {}),
         });
         if (collectCleanedBindings && settled.cleanedBinding) {
           cleanedEntries.push({
@@ -967,11 +1181,17 @@ class SqliteDurableProcessStore extends AuthorityStore {
       typeof options.maxRows === "number" && Number.isFinite(options.maxRows)
         ? Math.max(1, Math.floor(options.maxRows))
         : 1_000;
+    const afterRowId =
+      typeof options.afterRowId === "number" && Number.isFinite(options.afterRowId)
+        ? Math.max(0, Math.floor(options.afterRowId))
+        : 0;
     let scannedRows = 0;
     let compactedRows = 0;
     let skippedInvalidOrUnsettled = 0;
     let bytesBefore = 0;
     let bytesAfter = 0;
+    let lastScannedRowId: number | undefined;
+    let hasMore = false;
     const committedCacheUpdates: Array<{
       readonly invocationId: string;
       readonly entry: VerifiedSettledEntry;
@@ -997,6 +1217,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
           bytesAfter: 0,
           bytesSaved: 0,
           vacuumed: false,
+          hasMore: false,
         };
       }
 
@@ -1004,15 +1225,16 @@ class SqliteDurableProcessStore extends AuthorityStore {
         maxEligibleRowId !== undefined
           ? this.database
               .prepare(
-                "SELECT invocation_id, revision, record_json, integrity FROM durable_processes WHERE rowid <= ? AND length(record_json) >= ? ORDER BY rowid ASC LIMIT ?",
+                "SELECT rowid, invocation_id, revision, record_json, integrity FROM durable_processes WHERE rowid > ? AND rowid <= ? AND length(record_json) >= ? ORDER BY rowid ASC LIMIT ?",
               )
-              .all(maxEligibleRowId, minRecordBytes, maxRows)
+              .all(afterRowId, maxEligibleRowId, minRecordBytes, maxRows)
           : this.database
               .prepare(
-                "SELECT invocation_id, revision, record_json, integrity FROM durable_processes WHERE length(record_json) >= ? ORDER BY rowid ASC LIMIT ?",
+                "SELECT rowid, invocation_id, revision, record_json, integrity FROM durable_processes WHERE rowid > ? AND length(record_json) >= ? ORDER BY rowid ASC LIMIT ?",
               )
-              .all(minRecordBytes, maxRows)
+              .all(afterRowId, minRecordBytes, maxRows)
       ) as unknown as ProcessRow[];
+      hasMore = candidates.length === maxRows;
 
       const updateStmt = this.database.prepare(
         "UPDATE durable_processes SET record_json = ?, integrity = ? WHERE invocation_id = ? AND revision = ? AND integrity = ?",
@@ -1020,6 +1242,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
 
       for (const row of candidates) {
         scannedRows += 1;
+        if (typeof row.rowid === "number") lastScannedRowId = row.rowid;
         // 1. Fail-closed HMAC verification BEFORE touching anything — never mask tampering.
         if (
           typeof row.integrity !== "string" ||
@@ -1103,6 +1326,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
         compactedRows += 1;
         bytesBefore += row.record_json.length;
         bytesAfter += nextJson.length;
+        const compactedSettled = extractStrictSettled(compacted);
         if (settled.cleanedBinding) {
           committedCacheUpdates.push({
             invocationId: compacted.invocationId,
@@ -1110,6 +1334,9 @@ class SqliteDurableProcessStore extends AuthorityStore {
               revision: compacted.revision,
               integrity: nextIntegrity,
               cleanedBinding: structuredClone(settled.cleanedBinding),
+              ...(compactedSettled.settled && compactedSettled.outputSummary
+                ? { outputSummary: compactedSettled.outputSummary }
+                : {}),
             },
           });
         }
@@ -1126,7 +1353,26 @@ class SqliteDurableProcessStore extends AuthorityStore {
     }
 
     let vacuumed = false;
-    if (options.vacuum === true && compactedRows > 0) {
+    let shouldVacuum = options.vacuum === true && compactedRows > 0;
+    if (
+      !shouldVacuum &&
+      typeof options.vacuumIfFreelistAtLeastBytes === "number" &&
+      Number.isFinite(options.vacuumIfFreelistAtLeastBytes) &&
+      options.vacuumIfFreelistAtLeastBytes > 0
+    ) {
+      const freelistRow = this.database.prepare("PRAGMA freelist_count").get() as
+        | { readonly freelist_count?: number }
+        | undefined;
+      const pageSizeRow = this.database.prepare("PRAGMA page_size").get() as
+        | { readonly page_size?: number }
+        | undefined;
+      const freelistBytes =
+        Number(freelistRow?.freelist_count ?? 0) * Number(pageSizeRow?.page_size ?? 4096);
+      if (freelistBytes >= options.vacuumIfFreelistAtLeastBytes) {
+        shouldVacuum = true;
+      }
+    }
+    if (shouldVacuum) {
       this.database.exec("VACUUM");
       vacuumed = true;
     }
@@ -1139,6 +1385,8 @@ class SqliteDurableProcessStore extends AuthorityStore {
       bytesAfter,
       bytesSaved: Math.max(0, bytesBefore - bytesAfter),
       vacuumed,
+      ...(lastScannedRowId !== undefined ? { lastScannedRowId } : {}),
+      hasMore,
     };
   }
   close(): void {
@@ -1203,6 +1451,7 @@ function kernelFor(store: AuthorityStore): DurableProcessStoreKernel {
     listRowRevisions: store.listRowRevisions.bind(store),
     listUnsettledRowIds: store.listUnsettledRowIds.bind(store),
     listUnsettledAndCleanedBindings: store.listUnsettledAndCleanedBindings.bind(store),
+    summarizeForObservability: store.summarizeForObservability.bind(store),
     ...(store.compactSettledRecords
       ? { compactSettledRecords: store.compactSettledRecords.bind(store) }
       : {}),
@@ -1216,6 +1465,88 @@ function kernelFor(store: AuthorityStore): DurableProcessStoreKernel {
     configurable: false,
   });
   return Object.freeze(kernel);
+}
+
+/**
+ * Drains settled subprocess compaction in bounded rowid-paginated batches and optionally runs
+ * a single VACUUM when freed SQLite pages exceed `vacuumIfFreelistAtLeastBytes`.
+ */
+export function drainCompactSettledRecords(
+  store: Pick<DurableProcessStore, "compactSettledRecords">,
+  options: {
+    readonly keepRecentCount?: number;
+    readonly minRecordBytes?: number;
+    readonly batchRows?: number;
+    readonly maxBatches?: number;
+    readonly vacuumIfFreelistAtLeastBytes?: number;
+  } = {},
+): CompactSettledRecordsResult {
+  if (!store.compactSettledRecords) {
+    return {
+      scannedRows: 0,
+      compactedRows: 0,
+      skippedInvalidOrUnsettled: 0,
+      bytesBefore: 0,
+      bytesAfter: 0,
+      bytesSaved: 0,
+      vacuumed: false,
+      hasMore: false,
+    };
+  }
+  const keepRecentCount = options.keepRecentCount ?? 100;
+  const minRecordBytes = options.minRecordBytes ?? 24_576;
+  const batchRows = options.batchRows ?? 500;
+  const maxBatches = options.maxBatches ?? 200;
+  let afterRowId = 0;
+  let scannedRows = 0;
+  let compactedRows = 0;
+  let skippedInvalidOrUnsettled = 0;
+  let bytesBefore = 0;
+  let bytesAfter = 0;
+  let lastScannedRowId: number | undefined;
+  let hasMore = false;
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const step = store.compactSettledRecords({
+      keepRecentCount,
+      minRecordBytes,
+      maxRows: batchRows,
+      afterRowId,
+      vacuum: false,
+    });
+    scannedRows += step.scannedRows;
+    compactedRows += step.compactedRows;
+    skippedInvalidOrUnsettled += step.skippedInvalidOrUnsettled;
+    bytesBefore += step.bytesBefore;
+    bytesAfter += step.bytesAfter;
+    if (step.lastScannedRowId !== undefined) lastScannedRowId = step.lastScannedRowId;
+    hasMore = step.hasMore === true && step.lastScannedRowId !== undefined && step.lastScannedRowId > afterRowId;
+    if (!hasMore) break;
+    afterRowId = step.lastScannedRowId!;
+  }
+  let vacuumed = false;
+  const vacuumThreshold = options.vacuumIfFreelistAtLeastBytes;
+  if (typeof vacuumThreshold === "number" && Number.isFinite(vacuumThreshold) && vacuumThreshold > 0) {
+    const vacuumPass = store.compactSettledRecords({
+      keepRecentCount: 0,
+      minRecordBytes,
+      maxRows: 1,
+      afterRowId: Number.MAX_SAFE_INTEGER,
+      vacuum: false,
+      vacuumIfFreelistAtLeastBytes: vacuumThreshold,
+    });
+    vacuumed = vacuumPass.vacuumed;
+  }
+  return {
+    scannedRows,
+    compactedRows,
+    skippedInvalidOrUnsettled,
+    bytesBefore,
+    bytesAfter,
+    bytesSaved: Math.max(0, bytesBefore - bytesAfter),
+    vacuumed,
+    ...(lastScannedRowId !== undefined ? { lastScannedRowId } : {}),
+    hasMore,
+  };
 }
 export function createInMemoryDurableProcessKernel(
   key: Uint8Array,

@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import {
+  drainCompactSettledRecords,
   openSqliteDurableProcessKernel,
   semanticRequestFingerprint,
   type DurableProcessRuntimeWriter,
@@ -14,6 +15,14 @@ import {
   type DurableSubprocessRecord,
   type PreparedSubprocessClaim,
 } from "../src/durable-process-store.js";
+import { createSubprocessProcessRecoveryRuntime } from "../src/process-recovery.js";
+import { projectExecutionSafetyObservability, SETTLED_PROCESSES_LISTED } from "../src/build-observability.js";
+import { createExecutionGrantAuthority } from "../src/execution-grants.js";
+import { createProcessBackendRegistration, createProcessBackendRegistry } from "../src/process-backend.js";
+import { createSubprocessRuntimeKernel, SubprocessRuntimeError } from "../src/subprocess-runtime.js";
+import { createChildEnvironmentFactory } from "../src/child-environment.js";
+import { createBoundedProcessOutputFactory } from "../src/one-shot-command-executor.js";
+import { ArtifactStore } from "../src/artifact-store.js";
 
 function writerFor(kernel: DurableProcessStoreKernel): {
   claim: DurableProcessRuntimeWriter["claim"];
@@ -93,6 +102,7 @@ function advanceToCleaned(
   invocationId: string,
   key: Uint8Array,
   tailPayload: string,
+  options: { readonly enforcedCapabilities?: boolean } = {},
 ): void {
   const claim = writer.claim(makePreparedClaim(invocationId, key));
   let rev = claim.record.revision;
@@ -130,6 +140,16 @@ function advanceToCleaned(
       opaqueIdentity: `job-${invocationId}`,
       birthFingerprint: { observedAt: "2026-12-02T00:00:03.000Z", discriminator: "birth" },
       startedAt: "2026-12-02T00:00:03.000Z",
+      ...(options.enforcedCapabilities
+        ? {
+            capabilities: {
+              tree_termination: "enforced",
+              crash_cleanup: "enforced",
+              verified_emptiness: "enforced",
+              write_confinement: "unavailable",
+            },
+          }
+        : {}),
     },
   });
   apply({
@@ -267,6 +287,261 @@ test("P2-2: compactSettledRecords shrinks settled cleaned rows >95%, preserves H
     if (!kernelClosed) kernel.store.close();
     compactKernel?.store.close();
     roKernel?.store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P2-2: drainCompactSettledRecords paginates past already-compact rows and vacuums freed pages", () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-p22-drain-"));
+  const dbPath = join(root, "subprocess-runtime.sqlite");
+  const key = randomBytes(32);
+  const kernel = openSqliteDurableProcessKernel(dbPath, key);
+  try {
+    const writer = writerFor(kernel);
+    // First 6 rows: small output tails (already compact, still >= 2 KiB JSON)
+    for (let i = 1; i <= 6; i += 1) {
+      advanceToCleaned(writer, `inv-small-${i}`, key, "");
+    }
+    // Next 4 rows: large 32 KiB output tails that sit past the first batch window
+    const bigTail = "Z".repeat(32 * 1024);
+    for (let i = 1; i <= 4; i += 1) {
+      advanceToCleaned(writer, `inv-big-${i}`, key, bigTail);
+    }
+    // Keep last 2 rows untouched by keepRecentCount=2 -> inv-small-1..6 + inv-big-1..2 compact first
+    const firstDrain = drainCompactSettledRecords(kernel.store, {
+      keepRecentCount: 2,
+      minRecordBytes: 1_000,
+      batchRows: 3,
+      maxBatches: 20,
+      vacuumIfFreelistAtLeastBytes: 4_096,
+    });
+    assert.equal(firstDrain.compactedRows, 8);
+    assert.equal(firstDrain.hasMore, false);
+    assert.equal(firstDrain.vacuumed, true);
+    assert.equal(kernel.store.readByInvocation("inv-big-1")!.output?.[0]?.tail, "");
+    assert.equal(kernel.store.readByInvocation("inv-big-2")!.output?.[0]?.tail, "");
+    assert.equal(kernel.store.readByInvocation("inv-big-3")!.output?.[0]?.tail, bigTail, "keepRecentCount must preserve newest rows");
+    assert.equal(kernel.store.readByInvocation("inv-big-4")!.output?.[0]?.tail, bigTail);
+
+    // Add 2 more rows so inv-big-3 and inv-big-4 become eligible; second drain MUST paginate past
+    // the 8 already-compacted rows (all >= 1_000 bytes) instead of getting stuck on rows 1..3!
+    advanceToCleaned(writer, "inv-big-5", key, bigTail);
+    advanceToCleaned(writer, "inv-big-6", key, bigTail);
+    const secondDrain = drainCompactSettledRecords(kernel.store, {
+      keepRecentCount: 2,
+      minRecordBytes: 1_000,
+      batchRows: 3,
+      maxBatches: 20,
+    });
+    assert.equal(secondDrain.compactedRows, 2, "must paginate past already-compacted rows and compact inv-big-3 and inv-big-4");
+    assert.equal(kernel.store.readByInvocation("inv-big-3")!.output?.[0]?.tail, "");
+    assert.equal(kernel.store.readByInvocation("inv-big-4")!.output?.[0]?.tail, "");
+    assert.equal(kernel.store.readByInvocation("inv-big-5")!.output?.[0]?.tail, bigTail);
+  } finally {
+    kernel.store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("observability: listForObservability matches full list() bit-for-bit and fails closed on external tampering", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-obs-bounded-"));
+  const dbPath = join(root, "subprocess-runtime.sqlite");
+  const key = randomBytes(32);
+  const kernel = openSqliteDurableProcessKernel(dbPath, key);
+  try {
+    const writer = writerFor(kernel);
+    const totalSettled = SETTLED_PROCESSES_LISTED + 15;
+    for (let i = 1; i <= totalSettled; i += 1) {
+      advanceToCleaned(writer, `inv-s-${String(i).padStart(3, "0")}`, key, i % 5 === 0 ? "T".repeat(128) : "", {
+        enforcedCapabilities: true,
+      });
+    }
+    // Add 1 cleaned row whose capabilities were NOT enforced (must stay visible, never hidden!)
+    advanceToCleaned(writer, "inv-unverified-cap", key, "", { enforcedCapabilities: false });
+    // Add 1 active unsettled row
+    const activeClaim = writer.claim(makePreparedClaim("inv-active-1", key));
+    writer.apply({
+      type: "mark_output_prepared",
+      invocationId: "inv-active-1",
+      expectedRevision: activeClaim.record.revision,
+      at: "2026-12-02T00:00:01.000Z",
+    });
+
+    const grants = createExecutionGrantAuthority();
+    const recovery = createSubprocessProcessRecoveryRuntime({
+      runtime: {
+        recoverExceptional: async () => {
+          throw new Error("not expected");
+        },
+      },
+      canRecoverExceptional: () => false,
+      store: kernel.store,
+      executionGrants: grants,
+      permissionProfile: "full",
+      workspacePath: root,
+    });
+
+    const isolation = {
+      version: 1 as const,
+      boundary: "provider_specific_not_universal_security_boundary" as const,
+      records: [],
+      recoverySummaries: [],
+    };
+    const fullTargets = recovery.list!();
+    const fullObs = projectExecutionSafetyObservability({
+      permissionProfile: "full",
+      isolation,
+      activeIsolationLeaseCount: 0,
+      grantStates: [],
+      processes: fullTargets,
+      recovery: {},
+    });
+
+    const bounded = await recovery.listForObservability!(SETTLED_PROCESSES_LISTED);
+    assert.equal(bounded.processes.length, SETTLED_PROCESSES_LISTED + 2, "should inspect unsettled + non-enforced + recent settled rows only");
+    const boundedObs = projectExecutionSafetyObservability({
+      permissionProfile: "full",
+      isolation,
+      activeIsolationLeaseCount: 0,
+      grantStates: [],
+      processes: bounded.processes,
+      hiddenSettledSummary: bounded.hiddenSettled,
+      recovery: {},
+    });
+
+    assert.deepEqual(boundedObs, fullObs, "bounded observability projection must match full-scan projection identically");
+
+    // Verify listUnsettled returns only the 1 unsettled row
+    const unsettled = await recovery.listUnsettled!();
+    assert.deepEqual(unsettled.map((t) => t.scope.invocationId), ["inv-active-1"]);
+
+    // Tamper an already-inspected recent settled row (same revision, modified record_json) AND an older settled row ->
+    // PRAGMA data_version invalidates cache and listForObservability MUST bypass the inspected revision cache and fail closed!
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb.prepare("UPDATE durable_processes SET record_json = replace(record_json, 'T-COMPACT', 'T-EVIL') WHERE invocation_id = ?").run("inv-s-035");
+      rawDb.prepare("UPDATE durable_processes SET record_json = replace(record_json, 'T-COMPACT', 'T-EVIL') WHERE invocation_id = ?").run("inv-s-001");
+    } finally {
+      rawDb.close();
+    }
+    const postTamperSummary = kernel.store.summarizeForObservability!(SETTLED_PROCESSES_LISTED);
+    assert.ok(postTamperSummary.unsettledIds.includes("inv-s-035"), "tampered recent cached settled row must be re-surfaced as unsettled fail-closed");
+    assert.ok(postTamperSummary.unsettledIds.includes("inv-s-001"), "tampered older settled row must be re-surfaced as unsettled fail-closed");
+    await assert.rejects(async () => await recovery.listForObservability!(SETTLED_PROCESSES_LISTED), /corrupt/i);
+    await assert.rejects(async () => await recovery.listUnsettled!(), /corrupt/i);
+  } finally {
+    kernel.store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("subprocess-runtime: concurrent escalate + observe failure never emits an unhandledRejection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-unhandled-obs-"));
+  const key = randomBytes(32);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const abort = new AbortController();
+    const backend = {
+      probe: async () => ({
+        attestationVersion: 2,
+        backendId: "test-backend",
+        verified: true,
+        platformLabel: process.platform,
+        lifecycle: { scope: "contained_workload", termination: "enforced", emptiness: "enforced" },
+        capabilities: {
+          tree_termination: "enforced",
+          crash_cleanup: "enforced",
+          verified_emptiness: "enforced",
+          write_confinement: "unavailable",
+        },
+      }),
+      launch: async () => {
+        // Trigger abort while launch is finishing so record.stopIntent is set before observe -> escalate_before_observe!
+        abort.abort();
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          opaqueIdentity: "opaque-unhandled-test",
+          birthFingerprint: { observedAt: new Date().toISOString(), discriminator: "disc-1" },
+          startedAt: new Date().toISOString(),
+          rootPid: 12345,
+        };
+      },
+      observe: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        throw new Error("connect ECONNREFUSED 127.0.0.1:56951 (observe)");
+      },
+      signal: async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        throw new Error("connect ECONNREFUSED 127.0.0.1:56951 (signal)");
+      },
+      reconcile: async () => ({ state: "unknown" }),
+      verifyEmpty: async () => ({ empty: true, verifiedAt: new Date().toISOString() }),
+      release: async () => ({ released: true }),
+    };
+    const registry = createProcessBackendRegistry([
+      createProcessBackendRegistration({
+        stableAdapterId: "test-adapter",
+        backendId: "test-backend",
+        codeDigest: "a".repeat(64),
+        configDigest: "b".repeat(64),
+        backend: backend as never,
+      }),
+    ]);
+    const kernel = createSubprocessRuntimeKernel({
+      registry,
+      state: { kind: "memory" },
+      stateKey: key,
+      clock: {
+        now: () => new Date(),
+        sleep: async (ms) => await new Promise((r) => setTimeout(r, ms)),
+      },
+      environments: createChildEnvironmentFactory({
+        credentialResolver: { consume: () => { throw new Error("none"); } },
+      }),
+      outputs: createBoundedProcessOutputFactory({
+        spillRoot: join(root, "spill"),
+        projectRoot: root,
+        allowNestedRunnerState: true,
+        artifacts: new ArtifactStore(join(root, "artifacts")),
+      }),
+    });
+    const grantId = "grant-unhandled-1";
+    kernel.grantsController.issue({
+      grantId,
+      runId: "run-unhandled",
+      invocationId: "inv-unhandled-1",
+      issuedAt: new Date().toISOString(),
+      access: [],
+    });
+    await assert.rejects(
+      async () =>
+        await kernel.runtime.invoke({
+          intent: {
+            runId: "run-unhandled",
+            invocationId: "inv-unhandled-1",
+            kind: "command",
+            executable: "git",
+            arguments: ["status"],
+            workingDirectory: root,
+            requiredLifecycleScope: "contained_workload",
+            requestedCapabilities: [],
+          },
+          grantId,
+          ambientEnvironment: {},
+          signal: abort.signal,
+        }),
+      (error: unknown) => error instanceof SubprocessRuntimeError && error.code === "backend_unavailable",
+    );
+    // Give observePromise time to reject on the next ticks and assert ZERO unhandledRejection events fired.
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(unhandled, [], "observePromise rejection must not escape as unhandledRejection");
+    kernel.readOnlyStore.close();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -37,6 +37,18 @@ class RecoveryEffectNotDispatchedError extends Error {
 /** Records inspected between event-loop yields in `listGradually`. */
 const LIST_BATCH = 200;
 
+export interface HiddenSettledProcessSummary {
+  readonly count: number;
+  readonly incompleteOutputs: number;
+  readonly lossyBytes: number;
+  readonly latestIncomplete: readonly string[];
+}
+
+export interface ProcessObservabilityListing {
+  readonly processes: readonly RecoveryTarget[];
+  readonly hiddenSettled?: HiddenSettledProcessSummary;
+}
+
 export interface ProcessRecoveryRuntime {
   inspect(invocationId: string): RecoveryTarget | undefined;
   list?(): readonly RecoveryTarget[];
@@ -46,6 +58,17 @@ export interface ProcessRecoveryRuntime {
    * synchronous pass that left the HTTP server unanswered for 94 s.
    */
   listGradually?(): Promise<readonly RecoveryTarget[]>;
+  /**
+   * Bounded observability listing: inspects all unsettled/unverified processes plus only the most
+   * recent `recentSettledLimit` settled processes, returning exact aggregate counts for omitted
+   * older settled rows without deserializing tens of thousands of historical rows.
+   */
+  listForObservability?(recentSettledLimit?: number): Promise<ProcessObservabilityListing>;
+  /**
+   * Fast fail-closed listing of only unsettled or integrity-suspect records, backed by the store's
+   * HMAC-verified settled cache.
+   */
+  listUnsettled?(): Promise<readonly RecoveryTarget[]>;
   execute(request: RecoveryAuditRecord, authority: RecoveryExecutionAuthority): Promise<RecoveryExecutionResult>;
 }
 /**
@@ -62,7 +85,7 @@ export function createSubprocessProcessRecoveryRuntime(options: {
    * per-record authority read for unchanged records in routine/terminal states.
    */
   readonly isRecoverableState?: (state: string) => boolean;
-  readonly store: Pick<DurableProcessStore, "readByInvocation"> & Partial<Pick<DurableProcessStore, "listRowIds" | "listRowRevisions">>;
+  readonly store: Pick<DurableProcessStore, "readByInvocation"> & Partial<Pick<DurableProcessStore, "listRowIds" | "listRowRevisions" | "listUnsettledRowIds" | "summarizeForObservability">>;
   readonly kind?: "subprocess" | "streaming";
   readonly capabilities?: (record: DurableSubprocessRecord) => ExecutionSafetyCapabilities;
   readonly executionGrants: ExecutionGrantAuthority;
@@ -168,6 +191,61 @@ export function createSubprocessProcessRecoveryRuntime(options: {
     forgetUnseen(rows);
     return targets;
   };
+  const listForObservability = async (recentSettledLimit = 20): Promise<ProcessObservabilityListing> => {
+    if (options.capabilities || !options.store.summarizeForObservability || !options.store.listRowRevisions) {
+      return Object.freeze({
+        processes: Object.freeze([...(await listInspectedGradually())]),
+      });
+    }
+    const summary = options.store.summarizeForObservability(recentSettledLimit);
+    const unsettledSet = new Set<string>(summary.unsettledIds);
+    const includedIds = new Set<string>([...summary.unsettledIds, ...summary.recentSettledIds]);
+    const rows = options.store.listRowRevisions();
+    const targets: RecoveryTarget[] = [];
+    for (const row of rows) {
+      if (!includedIds.has(row.invocationId)) continue;
+      let value: RecoveryTarget | undefined;
+      if (unsettledSet.has(row.invocationId)) {
+        // Bypass revision cache for unsettled / tamper-invalidated rows so external SQLite
+        // tampering (same revision, modified record_json) always fails closed via readByInvocation.
+        try {
+          value = inspect(row.invocationId);
+        } catch (error) {
+          inspected.delete(row.invocationId);
+          throw error;
+        }
+        if (value) inspected.set(row.invocationId, { revision: value.scope.revision, target: value });
+        else inspected.delete(row.invocationId);
+      } else {
+        value = listRow(row);
+      }
+      if (value) targets.push(value);
+    }
+    for (const invocationId of inspected.keys()) {
+      if (!includedIds.has(invocationId)) inspected.delete(invocationId);
+    }
+    return Object.freeze({
+      processes: Object.freeze(targets),
+      hiddenSettled: Object.freeze({
+        count: summary.hiddenSettled.count,
+        incompleteOutputs: summary.hiddenSettled.incompleteOutputs,
+        lossyBytes: summary.hiddenSettled.lossyBytes,
+        latestIncomplete: Object.freeze([...summary.hiddenSettled.latestIncomplete]),
+      }),
+    });
+  };
+  const listUnsettled = async (): Promise<readonly RecoveryTarget[]> => {
+    if (!options.store.listUnsettledRowIds) {
+      return Object.freeze([...(await listInspectedGradually())]);
+    }
+    const unsettledIds = options.store.listUnsettledRowIds();
+    const targets: RecoveryTarget[] = [];
+    for (const invocationId of unsettledIds) {
+      const value = inspect(invocationId);
+      if (value) targets.push(value);
+    }
+    return Object.freeze(targets);
+  };
   return Object.freeze({
     inspect,
     list: () => Object.freeze(listInspected()),
@@ -175,6 +253,8 @@ export function createSubprocessProcessRecoveryRuntime(options: {
     listGradually: () => gradualList ??= listInspectedGradually()
       .then((targets) => Object.freeze(targets))
       .finally(() => { gradualList = undefined; }),
+    listForObservability,
+    listUnsettled,
     async execute(
       request: RecoveryAuditRecord,
       authority: RecoveryExecutionAuthority,
@@ -371,6 +451,42 @@ export function combineProcessRecoveryRuntimes(
     listGradually: async () => Object.freeze([
       ...(subprocess.listGradually ? await subprocess.listGradually() : subprocess.list?.() ?? []),
       ...(streaming.listGradually ? await streaming.listGradually() : streaming.list?.() ?? []),
+    ]),
+    listForObservability: async (recentSettledLimit = 20): Promise<ProcessObservabilityListing> => {
+      const sub = subprocess.listForObservability
+        ? await subprocess.listForObservability(recentSettledLimit)
+        : { processes: subprocess.listGradually ? await subprocess.listGradually() : subprocess.list?.() ?? [] };
+      const str = streaming.listForObservability
+        ? await streaming.listForObservability(recentSettledLimit)
+        : { processes: streaming.listGradually ? await streaming.listGradually() : streaming.list?.() ?? [] };
+      const hiddenCount = (sub.hiddenSettled?.count ?? 0) + (str.hiddenSettled?.count ?? 0);
+      const hiddenIncomplete = (sub.hiddenSettled?.incompleteOutputs ?? 0) + (str.hiddenSettled?.incompleteOutputs ?? 0);
+      const hiddenLossyBytes = (sub.hiddenSettled?.lossyBytes ?? 0) + (str.hiddenSettled?.lossyBytes ?? 0);
+      const hiddenLatest = [
+        ...(sub.hiddenSettled?.latestIncomplete ?? []),
+        ...(str.hiddenSettled?.latestIncomplete ?? []),
+      ].slice(-3);
+      return Object.freeze({
+        processes: Object.freeze([...sub.processes, ...str.processes]),
+        ...(hiddenCount > 0 || hiddenIncomplete > 0 || hiddenLossyBytes > 0
+          ? {
+              hiddenSettled: Object.freeze({
+                count: hiddenCount,
+                incompleteOutputs: hiddenIncomplete,
+                lossyBytes: hiddenLossyBytes,
+                latestIncomplete: Object.freeze(hiddenLatest),
+              }),
+            }
+          : {}),
+      });
+    },
+    listUnsettled: async () => Object.freeze([
+      ...(subprocess.listUnsettled
+        ? await subprocess.listUnsettled()
+        : subprocess.listGradually ? await subprocess.listGradually() : subprocess.list?.() ?? []),
+      ...(streaming.listUnsettled
+        ? await streaming.listUnsettled()
+        : streaming.listGradually ? await streaming.listGradually() : streaming.list?.() ?? []),
     ]),
     execute: async (request: RecoveryAuditRecord, authority: RecoveryExecutionAuthority) => {
       const target = inspect(request.scope.invocationId);

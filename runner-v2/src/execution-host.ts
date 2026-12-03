@@ -67,6 +67,7 @@ import {
   type StreamingSessionRecord,
 } from "./streaming-session-store.js";
 import { createSubprocessRuntimeKernel, isExceptionalRecoveryState } from "./subprocess-runtime.js";
+import { drainCompactSettledRecords } from "./durable-process-store.js";
 import {
   combineProcessRecoveryRuntimes,
   createStreamingProcessRecoveryRuntime,
@@ -264,6 +265,8 @@ export interface ExecutionHostRunBinding {
   /** Mark/unmark a startup-quarantined run so Runner shutdown leaves untouched dead records intact on disk. */
   setQuarantined?(quarantined: boolean): void;
   isQuarantined?(): boolean;
+  /** P2-2: safely compact bulky output tails on older settled subprocess records (skipped while quarantined). */
+  compactSubprocessHistory?(): void;
   snapshot(): ExecutionHostRunBindingSnapshot;
   close(): Promise<void>;
 }
@@ -1020,12 +1023,45 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
         }
         const subprocess = await subprocessKernel.runtime.reconcileStartup();
         subprocessResidue ??= inheritedSubprocessResidue(subprocessKernel.readOnlyStore);
+        const allSubprocessSettled = subprocess.every(
+          (outcome) =>
+            outcome.state === "cleaned" ||
+            outcome.state === "reused" ||
+            outcome.state === "launch_not_proven",
+        );
+        if (!quarantined && allSubprocessSettled && subprocessResidue.size === 0) {
+          try {
+            drainCompactSettledRecords(subprocessKernel.readOnlyStore, {
+              keepRecentCount: 100,
+              minRecordBytes: 24_576,
+              batchRows: 500,
+              maxBatches: 200,
+              vacuumIfFreelistAtLeastBytes: 32 * 1024 * 1024,
+            });
+          } catch {
+            // Non-fatal startup compaction: recovery never fails closed because of maintenance.
+          }
+        }
         const isolationRecovery = await isolation.recoverOwnedLeases();
         return Object.freeze({
           subprocess: Object.freeze([...subprocess]),
           streaming,
           isolation: Object.freeze([...isolationRecovery]),
         });
+      },
+      compactSubprocessHistory() {
+        if (closed || quarantined) return;
+        try {
+          drainCompactSettledRecords(subprocessKernel.readOnlyStore, {
+            keepRecentCount: 100,
+            minRecordBytes: 24_576,
+            batchRows: 500,
+            maxBatches: 200,
+            vacuumIfFreelistAtLeastBytes: 32 * 1024 * 1024,
+          });
+        } catch {
+          // Non-fatal compaction.
+        }
       },
       setQuarantined(next: boolean) {
         quarantined = next;

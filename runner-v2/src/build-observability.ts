@@ -288,6 +288,12 @@ export function projectExecutionSafetyObservability(input: {
   activeIsolationLeaseCount: number;
   grantStates: readonly ("issued" | "consumed")[];
   processes: readonly RecoveryTarget[];
+  hiddenSettledSummary?: {
+    readonly count: number;
+    readonly incompleteOutputs: number;
+    readonly lossyBytes: number;
+    readonly latestIncomplete: readonly string[];
+  };
   recovery: Readonly<Record<string, RecoveryAuditRecord>>;
 }): ExecutionSafetyObservability {
   const fullBypass = input.permissionProfile === "full" && input.isolation.records.some(
@@ -335,12 +341,16 @@ export function projectExecutionSafetyObservability(input: {
   });
   const hiddenSettled = new Set(settledIndexes.slice(0, Math.max(0, settledIndexes.length - SETTLED_PROCESSES_LISTED)));
   const listed = input.processes.filter((_, index) => !hiddenSettled.has(index));
+  const priorHidden = input.hiddenSettledSummary;
   const processSummary: ExecutionSafetyObservability["processSummary"] = {
-    total: input.processes.length,
+    total: input.processes.length + (priorHidden?.count ?? 0),
     listed: listed.length,
-    incompleteOutputs: incomplete.length,
-    lossyBytes,
-    latestIncomplete: incomplete.slice(-3).map((process) => process.scope.logicalProcessId),
+    incompleteOutputs: incomplete.length + (priorHidden?.incompleteOutputs ?? 0),
+    lossyBytes: lossyBytes + (priorHidden?.lossyBytes ?? 0),
+    latestIncomplete: [
+      ...(priorHidden?.latestIncomplete ?? []),
+      ...incomplete.map((process) => process.scope.logicalProcessId),
+    ].slice(-3),
   };
   return {
     fullBypass,

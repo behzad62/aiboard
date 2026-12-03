@@ -293,6 +293,8 @@ class RunnerSubprocessRuntime implements SubprocessRuntime {
   private readonly ownerId = safeOwnerId(`owner-${randomUUID()}`);
   private readonly leaseMs: number;
   private readonly heartbeatMs: number;
+  private settledSinceCompaction = 0;
+  private lastAutoCompactRowId = 0;
   constructor(private readonly options: InternalRuntimeOptions) {
     this.writer = options.writer;
     this.createId =
@@ -766,6 +768,9 @@ class RunnerSubprocessRuntime implements SubprocessRuntime {
         },
       ),
     );
+    // Prevent an unhandledRejection crash if a concurrent stop path throws before `launchPromise`
+    // is awaited; awaiting `launchPromise` still propagates its rejection normally.
+    void launchPromise.catch(() => undefined);
     let rawLaunch: unknown;
     let first:
       { kind: "launch"; value: unknown } | { kind: "stop"; stop: StopTrigger };
@@ -888,6 +893,10 @@ class RunnerSubprocessRuntime implements SubprocessRuntime {
           fence,
         ),
     );
+    // Prevent an unhandledRejection crash if `this.escalate(record)` throws (e.g. backend_signal
+    // ECONNREFUSED) before `await observePromise` is reached; awaiting `observePromise` still
+    // propagates its rejection normally.
+    void observePromise.catch(() => undefined);
     lifecycleTrace("process.launched", { invocationId: record.invocationId, backend: binding.backendId, rootPid: binding.rootPid });
     let observedJournal: Awaited<typeof observePromise>;
     let observation: ReturnType<typeof parseProcessObservation>;
@@ -1240,7 +1249,30 @@ class RunnerSubprocessRuntime implements SubprocessRuntime {
       cleanup,
       result,
     });
+    this.maybeCompactSettledRecords();
     return resultFromRecord(record);
+  }
+
+  private maybeCompactSettledRecords(): void {
+    const compact = this.options.store.compactSettledRecords;
+    if (!compact) return;
+    this.settledSinceCompaction += 1;
+    if (this.settledSinceCompaction < 200) return;
+    this.settledSinceCompaction = 0;
+    try {
+      const step = compact({
+        keepRecentCount: 100,
+        minRecordBytes: 24_576,
+        maxRows: 100,
+        afterRowId: this.lastAutoCompactRowId,
+        vacuum: false,
+      });
+      if (step.lastScannedRowId !== undefined && step.lastScannedRowId > this.lastAutoCompactRowId) {
+        this.lastAutoCompactRowId = step.lastScannedRowId;
+      }
+    } catch {
+      // Non-fatal maintenance: active execution and fail-closed proofs never depend on compaction.
+    }
   }
 
   private async escalate(snapshot: DurableSubprocessRecord): Promise<void> {

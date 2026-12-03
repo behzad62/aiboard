@@ -76,6 +76,7 @@ import {
   projectFinalVerificationObservability,
   projectIndependentVerifierObservability,
   projectPlanningObservability,
+  SETTLED_PROCESSES_LISTED,
 } from "./build-observability.js";
 import { PlaywrightBrowserBackend } from "./browser-tools.js";
 import { cloneBuildSpec, validateBuildSpec, type NativeBuildSpec } from "./build-spec.js";
@@ -2838,15 +2839,23 @@ export class NativeBuildFactory {
         const schedulerEvents = schedulerStore.readRun(spec.runId);
         const schedulerProjection = rebuildSchedulerProjection(schedulerEvents);
         const executionEnforcement = await executionIsolation.enforcementState();
+        const processListing = processRecoveryRuntime.listForObservability
+          ? await processRecoveryRuntime.listForObservability(SETTLED_PROCESSES_LISTED)
+          : {
+              processes: processRecoveryRuntime.listGradually
+                ? await processRecoveryRuntime.listGradually()
+                : processRecoveryRuntime.list?.() ?? [],
+            };
         const executionSafety = projectExecutionSafetyObservability({
           permissionProfile: spec.permissionProfile,
           isolation: executionEnforcement,
           activeIsolationLeaseCount: executionIsolation.activeLeases().length,
           grantStates: executionGrants.activeSnapshots().flatMap((grant) =>
             grant.state === "revoked" ? [] : [grant.state]),
-          processes: processRecoveryRuntime.listGradually
-            ? await processRecoveryRuntime.listGradually()
-            : processRecoveryRuntime.list?.() ?? [],
+          processes: processListing.processes,
+          ...(processListing.hiddenSettled
+            ? { hiddenSettledSummary: processListing.hiddenSettled }
+            : {}),
           recovery: processRecovery.records(),
         });
         const finalGeneration = schedulerProjection.finalVerification?.current;
@@ -2944,12 +2953,21 @@ export class NativeBuildFactory {
           handoff.appliedToProject &&
           handoff.projectRevision
         ) {
-          return await integrationManager.files("project", handoff.projectRevision);
+          return await cachedIntegrationFiles(
+            integrationManager,
+            "project",
+            handoff.projectRevision,
+          );
         }
-        return await integrationManager.files("integration");
+        return await cachedIntegrationFiles(
+          integrationManager,
+          "integration",
+          integrationManager.revision,
+        );
       },
       compact: async () => {
         await sessions.compactRun(spec.runId);
+        executionHostBinding?.compactSubprocessHistory?.();
       },
       hasPendingArtifactCleanup: () => sessions.hasPendingArtifactCleanup(),
       projectHandoff: async (choice) =>
@@ -5508,4 +5526,80 @@ async function cachedIntegrationHistory<T>(
   const commits = await manager.history(limit);
   integrationHistoryCache.set(manager, { revision, at: Date.now(), commits });
   return commits;
+}
+
+// A Git commit's file tree (`git ls-tree <rev>`) is immutable for a given (source, revision).
+// Caching and deduplicating in-flight requests stops UI polling of `GET /build/files` from
+// spawning a supervised `git ls-tree` subprocess every few seconds on an unchanged revision.
+interface IntegrationFilesCacheEntry {
+  key: string;
+  at: number;
+  snapshot?: { readonly revision?: string; readonly files?: readonly unknown[] };
+  inFlight?: Promise<{ readonly revision?: string; readonly files?: readonly unknown[] }>;
+}
+const INTEGRATION_FILES_TTL_MS = 60_000;
+const integrationFilesCache = new WeakMap<object, IntegrationFilesCacheEntry>();
+function cloneIntegrationFilesSnapshot<T>(snapshot: T): T {
+  if (!snapshot || typeof snapshot !== "object") return snapshot;
+  const record = snapshot as { readonly files?: readonly unknown[] };
+  return Array.isArray(record.files)
+    ? ({ ...record, files: [...record.files] } as unknown as T)
+    : ({ ...record } as unknown as T);
+}
+async function cachedIntegrationFiles<T extends { readonly revision?: string; readonly files?: readonly unknown[] }>(
+  manager: {
+    readonly revision: string;
+    files(source: "integration" | "project", revision?: string): Promise<T>;
+  },
+  source: "integration" | "project",
+  revision: string,
+): Promise<T> {
+  if (!revision) {
+    return source === "project" ? await manager.files("project", revision) : await manager.files("integration");
+  }
+  const key = `${source}:${revision}`;
+  const cached = integrationFilesCache.get(manager);
+  if (
+    cached &&
+    cached.key === key &&
+    cached.snapshot !== undefined &&
+    Date.now() - cached.at < INTEGRATION_FILES_TTL_MS
+  ) {
+    return cloneIntegrationFilesSnapshot(cached.snapshot as T);
+  }
+  if (cached && cached.key === key && cached.inFlight) {
+    return cloneIntegrationFilesSnapshot((await cached.inFlight) as T);
+  }
+  const request = (
+    source === "project" ? manager.files("project", revision) : manager.files("integration")
+  ).then((snapshot) => {
+    const current = integrationFilesCache.get(manager);
+    if (current?.inFlight === request) {
+      if (snapshot?.revision === revision) {
+        integrationFilesCache.set(manager, { key, at: Date.now(), snapshot: cloneIntegrationFilesSnapshot(snapshot) });
+      } else if (current.snapshot !== undefined && current.key === key) {
+        integrationFilesCache.set(manager, { key: current.key, at: current.at, snapshot: current.snapshot });
+      } else {
+        integrationFilesCache.delete(manager);
+      }
+    }
+    return snapshot;
+  }).catch((error) => {
+    const current = integrationFilesCache.get(manager);
+    if (current?.inFlight === request) {
+      if (current.snapshot !== undefined) {
+        integrationFilesCache.set(manager, { key: current.key, at: current.at, snapshot: current.snapshot });
+      } else {
+        integrationFilesCache.delete(manager);
+      }
+    }
+    throw error;
+  });
+  integrationFilesCache.set(manager, {
+    key,
+    at: cached?.key === key ? cached.at : 0,
+    ...(cached?.key === key && cached.snapshot !== undefined ? { snapshot: cached.snapshot } : {}),
+    inFlight: request,
+  });
+  return cloneIntegrationFilesSnapshot((await request) as T);
 }

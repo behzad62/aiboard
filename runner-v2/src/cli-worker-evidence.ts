@@ -306,13 +306,17 @@ const ALWAYS_HOLD_CODES = new Set(["tool_timeout", "process_cleanup_unverified",
  * runtime's own reconciliation (a Runner restart) or the owner's process recovery settles a record; Resume checks again.
  */
 export function createCliOneShotSettlement(
-  recovery: Pick<ProcessRecoveryRuntime, "list" | "listGradually">,
+  recovery: Pick<ProcessRecoveryRuntime, "list" | "listGradually" | "listUnsettled">,
 ): (owner: Pick<CliWorkerOwner, "runId" | "sessionId">) => Promise<string | undefined> {
   return async (owner) => {
-    // listGradually shares a scan already in flight, which may have listed the rows before a re-run's record existed:
-    // the first call lets it finish, and the second is a scan that began after this check did.
     let targets: readonly RecoveryTarget[] | undefined;
-    if (recovery.listGradually) {
+    if (recovery.listUnsettled) {
+      // listUnsettled reads fresh HMAC-verified unsettled row ids directly (O(unsettled), never
+      // shares a stale gradual scan or walks tens of thousands of settled rows).
+      targets = await recovery.listUnsettled();
+    } else if (recovery.listGradually) {
+      // listGradually shares a scan already in flight, which may have listed the rows before a re-run's record existed:
+      // the first call lets it finish, and the second is a scan that began after this check did.
       await recovery.listGradually();
       targets = await recovery.listGradually();
     } else {
