@@ -235,6 +235,15 @@ export class SqliteBudgetLedger implements BudgetLedger {
     return structuredClone(this.mutableProjection(scopeId));
   }
 
+  /**
+   * Read-only view of the incrementally maintained projection without deep-cloning tens of
+   * thousands of historical reservation and active-segment entries on hot read paths. Callers
+   * must never mutate the returned object or its nested maps.
+   */
+  readonlySnapshot(scopeId: string): Readonly<BudgetProjection> {
+    return this.mutableProjection(scopeId);
+  }
+
   events(scopeId: string): BudgetEvent[] {
     return this.rowsAfter(scopeId, 0).map(decode);
   }

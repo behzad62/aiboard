@@ -83,6 +83,13 @@ export class SqliteContextManifestStore implements ContextManifestStore {
     return rows.map((row) => parseContextManifestPayload(row.payload_json, row.manifest_id));
   }
 
+  countRun(runId: string): number {
+    const row = this.database
+      .prepare(`SELECT COUNT(*) AS count FROM context_manifests WHERE run_id = ?`)
+      .get(runId) as { count?: number } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
   close(): void {
     this.database.close();
   }

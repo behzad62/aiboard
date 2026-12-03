@@ -308,6 +308,93 @@ export class SqliteAgentSessionStore {
     return await Promise.all(created.map((event) => this.load(event.sessionId)));
   }
 
+  /**
+   * Lightweight SQLite-only summary of every session in `runId` for observability.
+   * Avoids reading, SHA-256 verifying, and JSON-parsing hundreds of megabytes of checkpoint
+   * artifacts on every UI poll while preserving exact field parity with `listRun()`.
+   */
+  listRunSummaries(runId: string): Array<{
+    sessionId: string;
+    runId: string;
+    actor: AgentActor;
+    status: AgentSessionProjection["status"];
+    turns: number;
+    suspensionReason?: string;
+    error?: string;
+    changeSetId?: string;
+    lastSequence: number;
+  }> {
+    const rows = (
+      this.database
+        .prepare(
+          `SELECT sequence, session_id, event_type, occurred_at,
+                  idempotency_key, payload_json, artifact_hash
+           FROM agent_session_events
+           ORDER BY sequence ASC`
+        )
+        .all() as unknown as EventRow[]
+    ).map(decodeEvent);
+    const summaries = new Map<
+      string,
+      {
+        sessionId: string;
+        runId: string;
+        actor: AgentActor;
+        status: AgentSessionProjection["status"];
+        turns: number;
+        suspensionReason?: string;
+        error?: string;
+        changeSetId?: string;
+        lastSequence: number;
+      }
+    >();
+    for (const event of rows) {
+      if (event.type === "session.created") {
+        if (event.payload.runId !== runId) continue;
+        summaries.set(event.sessionId, {
+          sessionId: event.sessionId,
+          runId,
+          actor: { ...(event.payload.actor as AgentActor) },
+          status: "active",
+          turns: 0,
+          lastSequence: event.sequence,
+        });
+        continue;
+      }
+      const summary = summaries.get(event.sessionId);
+      if (!summary) continue;
+      summary.lastSequence = event.sequence;
+      if (event.type === "session.checkpointed") {
+        if (typeof event.payload.turns === "number" && Number.isFinite(event.payload.turns)) {
+          summary.turns = event.payload.turns;
+        }
+        summary.status = "active";
+        delete summary.suspensionReason;
+        delete summary.error;
+      } else if (event.type === "session.suspended") {
+        summary.status = "suspended";
+        summary.suspensionReason = requiredString(event.payload, "reason");
+        if (typeof event.payload.error === "string") {
+          summary.error = event.payload.error;
+        } else {
+          delete summary.error;
+        }
+      } else if (event.type === "session.submitted") {
+        summary.status = "submitted";
+        delete summary.suspensionReason;
+        delete summary.error;
+        summary.changeSetId = requiredString(event.payload, "changeSetId");
+      } else if (event.type === "session.completed") {
+        summary.status = "completed";
+        delete summary.suspensionReason;
+        delete summary.error;
+      }
+    }
+    return [...summaries.values()].sort((left, right) =>
+      left.sessionId < right.sessionId ? -1 : left.sessionId > right.sessionId ? 1 : 0
+    );
+  }
+
   async transcript(runId: string, afterSequence = 0): Promise<AgentTranscriptPage> {
     if (this.readOnly) {
       const analysis = await this.historicalTranscriptAnalysis(runId);

@@ -1663,7 +1663,7 @@ export class NativeBuildFactory {
           ...(signal ? { signal } : {}),
           providerRetryDeadlineMs: runnerProviderRetryDeadlineMs(
             spec.budgetLimits.maxActiveMs,
-            budgetLedger.snapshot(spec.runId).effective.activeMs,
+            budgetLedger.readonlySnapshot(spec.runId).effective.activeMs,
             Date.now(),
           ),
         }));
@@ -1706,7 +1706,7 @@ export class NativeBuildFactory {
             ...(request.signal ? { signal: request.signal } : {}),
             providerRetryDeadlineMs: runnerProviderRetryDeadlineMs(
               spec.budgetLimits.maxActiveMs,
-              budgetLedger.snapshot(spec.runId).effective.activeMs,
+              budgetLedger.readonlySnapshot(spec.runId).effective.activeMs,
               Date.now(),
             ),
           }),
@@ -1782,7 +1782,7 @@ export class NativeBuildFactory {
           ...input,
           providerRetryDeadlineMs: runnerProviderRetryDeadlineMs(
             spec.budgetLimits.maxActiveMs,
-            budgetLedger.snapshot(spec.runId).effective.activeMs,
+            budgetLedger.readonlySnapshot(spec.runId).effective.activeMs,
             Date.now(),
           ),
         });
@@ -1837,7 +1837,7 @@ export class NativeBuildFactory {
           ...input,
           providerRetryDeadlineMs: runnerProviderRetryDeadlineMs(
             spec.budgetLimits.maxActiveMs,
-            budgetLedger.snapshot(spec.runId).effective.activeMs,
+            budgetLedger.readonlySnapshot(spec.runId).effective.activeMs,
             Date.now(),
           ),
         });
@@ -2767,7 +2767,7 @@ export class NativeBuildFactory {
         });
       },
       providerRetryDeadlineMs: () => {
-        const usedActiveMs = budgetLedger.snapshot(spec.runId).effective.activeMs;
+        const usedActiveMs = budgetLedger.readonlySnapshot(spec.runId).effective.activeMs;
         return runnerProviderRetryDeadlineMs(
           spec.budgetLimits.maxActiveMs,
           usedActiveMs,
@@ -2796,6 +2796,8 @@ export class NativeBuildFactory {
     });
     let closed = false;
     let closing: Promise<void> | undefined;
+    let observabilityInFlight: Promise<BuildObservabilitySnapshot> | undefined;
+    const toolCallSummarizer = createIncrementalToolCallSummarizer(ledger, spec.runId);
     return {
       runtime,
       processRecovery,
@@ -2813,7 +2815,7 @@ export class NativeBuildFactory {
             ),
         }),
       usage: () => {
-        const budget = budgetLedger.snapshot(spec.runId);
+        const budget = budgetLedger.readonlySnapshot(spec.runId);
         return {
           ...budget,
           attributedModelReservationCount: Object.values(budget.reservations).filter(
@@ -2831,113 +2833,122 @@ export class NativeBuildFactory {
       endProviderCooldown: (providerId, source) =>
         endProviderCooldownInBuild(health, schedulerStore, spec.runId, providerId, source),
       observability: async (): Promise<BuildObservabilitySnapshot> => {
-        const agentSessions = await sessions.listRun(spec.runId);
-        const toolCalls = summarizeToolCalls(ledger.listRun(spec.runId));
-        const schedulerEvents = schedulerStore.readRun(spec.runId);
-        const schedulerProjection = rebuildSchedulerProjection(schedulerEvents);
-        const executionEnforcement = await executionIsolation.enforcementState();
-        const processListing = processRecoveryRuntime.listForObservability
-          ? await processRecoveryRuntime.listForObservability(SETTLED_PROCESSES_LISTED)
-          : {
-              processes: processRecoveryRuntime.listGradually
-                ? await processRecoveryRuntime.listGradually()
-                : processRecoveryRuntime.list?.() ?? [],
-            };
-        const executionSafety = projectExecutionSafetyObservability({
-          permissionProfile: spec.permissionProfile,
-          isolation: executionEnforcement,
-          activeIsolationLeaseCount: executionIsolation.activeLeases().length,
-          grantStates: executionGrants.activeSnapshots().flatMap((grant) =>
-            grant.state === "revoked" ? [] : [grant.state]),
-          processes: processListing.processes,
-          ...(processListing.hiddenSettled
-            ? { hiddenSettledSummary: processListing.hiddenSettled }
-            : {}),
-          recovery: processRecovery.records(),
-        });
-        const finalGeneration = schedulerProjection.finalVerification?.current;
-        const diagnostics = finalGeneration
-          ? await loadFinalVerificationDiagnostics({
-              stateDirectory: this.options.stateDirectory,
-              runId: spec.runId,
-              expectedRunSegment: safeSegment(spec.runId),
-              diagnosticsPath: finalGeneration.cleanup?.diagnosticsPath,
-              generationId: finalGeneration.generationId,
-              taskId: finalGeneration.taskId,
-              targetRevision: finalGeneration.targetRevision,
-            })
-          : undefined;
-        const observedBudget = budgetLedger.snapshot(spec.runId);
-        const agents = agentSessions.map((session) => ({
-          sessionId: session.sessionId,
-          actor: { ...session.actor },
-          status: session.status,
-          turns: session.checkpoint?.turns ?? 0,
-          ...(session.suspensionReason
-            ? { suspensionReason: session.suspensionReason }
-            : {}),
-          ...(session.error ? { error: session.error } : {}),
-          ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
-          lastSequence: session.lastSequence,
-        }));
-        return {
-          runId: spec.runId,
-          taskDecomposition: projectTaskDecompositionObservability(
-            schedulerProjection, schedulerEvents, observedBudget,
-          ),
-          budget: observedBudget,
-          toolCallCount: toolCalls.length,
-          agents,
-          tools: toolCalls.slice(-1_000),
-          evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
-          memories: [...rebuildProjectMemories(
-            this.liveMemoryStore().events(spec.projectId)
-          ).values()],
-          skills: await skillCatalog.discover(),
-          processes: (await this.liveManagedProcesses().listRun(spec.runId)).slice(-100).map(
-            (process) => ({
-              ...process,
-              stdout: process.stdout.slice(-8 * 1024),
-              stderr: process.stderr.slice(-8 * 1024),
-            })
-          ),
-          providers: Object.values(schedulerProjection.runtime.providerHealth),
-          events: schedulerEvents.slice(-1_000),
-          git: {
-            integrationBranch: integrationManager.integrationBranch,
-            integrationRevision: integrationManager.revision,
-            commits: executionHostBinding?.isQuarantined?.()
-              ? []
-              : await cachedIntegrationHistory(integrationManager, 50),
-          },
-          capabilities: {
-            extensions: runCapabilities.registry.manifests(),
-            languageProviders: runCapabilities.language.providerMetadata(),
-            languageRoutes: runCapabilities.language.auditRecords(),
-            executionEnforcement,
-          },
-          executionSafety: { availability: "live", ...executionSafety },
-          finalVerification: projectFinalVerificationObservability(
-            schedulerProjection,
-            diagnostics,
-          ),
-          independentVerifier:
-            projectIndependentVerifierObservability(schedulerProjection),
-          contextManifestCount: contextManifests.listRun(spec.runId).length,
-          planning: projectPlanningObservability(schedulerProjection),
-          performance: projectBuildPerformanceObservability({
+        if (observabilityInFlight) return await observabilityInFlight;
+        const compute = (async (): Promise<BuildObservabilitySnapshot> => {
+          const agents = sessions.listRunSummaries(spec.runId).map((session) => ({
+            sessionId: session.sessionId,
+            actor: { ...session.actor },
+            status: session.status,
+            turns: session.turns,
+            ...(session.suspensionReason
+              ? { suspensionReason: session.suspensionReason }
+              : {}),
+            ...(session.error ? { error: session.error } : {}),
+            ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
+            lastSequence: session.lastSequence,
+          }));
+          const toolCalls = toolCallSummarizer.list();
+          const schedulerEvents = schedulerStore.readRun(spec.runId);
+          const schedulerProjection = rebuildSchedulerProjection(schedulerEvents);
+          const executionEnforcement = await executionIsolation.enforcementState();
+          const processListing = processRecoveryRuntime.listForObservability
+            ? await processRecoveryRuntime.listForObservability(SETTLED_PROCESSES_LISTED)
+            : {
+                processes: processRecoveryRuntime.listGradually
+                  ? await processRecoveryRuntime.listGradually()
+                  : processRecoveryRuntime.list?.() ?? [],
+              };
+          const executionSafety = projectExecutionSafetyObservability({
+            permissionProfile: spec.permissionProfile,
+            isolation: executionEnforcement,
+            activeIsolationLeaseCount: executionIsolation.activeLeases().length,
+            grantStates: executionGrants.activeSnapshots().flatMap((grant) =>
+              grant.state === "revoked" ? [] : [grant.state]),
+            processes: processListing.processes,
+            ...(processListing.hiddenSettled
+              ? { hiddenSettledSummary: processListing.hiddenSettled }
+              : {}),
+            recovery: processRecovery.records(),
+          });
+          const finalGeneration = schedulerProjection.finalVerification?.current;
+          const diagnostics = finalGeneration
+            ? await loadFinalVerificationDiagnostics({
+                stateDirectory: this.options.stateDirectory,
+                runId: spec.runId,
+                expectedRunSegment: safeSegment(spec.runId),
+                diagnosticsPath: finalGeneration.cleanup?.diagnosticsPath,
+                generationId: finalGeneration.generationId,
+                taskId: finalGeneration.taskId,
+                targetRevision: finalGeneration.targetRevision,
+              })
+            : undefined;
+          const observedBudget = budgetLedger.readonlySnapshot(spec.runId);
+          const recentEvidence = evidenceStore.list({ runId: spec.runId, limit: 1_000 });
+          return {
             runId: spec.runId,
-            events: schedulerEvents,
-            evidence: evidenceStore.list({ runId: spec.runId, limit: 1_000 }),
+            taskDecomposition: projectTaskDecompositionObservability(
+              schedulerProjection, schedulerEvents, observedBudget,
+            ),
             budget: observedBudget,
-            tools: toolCalls,
+            toolCallCount: toolCalls.length,
             agents,
-            projection: schedulerProjection,
-            maxConcurrency: spec.maxConcurrency,
-            workerRuntimeCount: spec.workerRuntimeIds.length,
-            includeLiveEvidence: true,
-          }),
-        };
+            tools: toolCalls.slice(-1_000),
+            evidence: recentEvidence,
+            memories: [...rebuildProjectMemories(
+              this.liveMemoryStore().events(spec.projectId)
+            ).values()],
+            skills: await skillCatalog.discover(),
+            processes: (await this.liveManagedProcesses().listRun(spec.runId)).slice(-100).map(
+              (process) => ({
+                ...process,
+                stdout: process.stdout.slice(-8 * 1024),
+                stderr: process.stderr.slice(-8 * 1024),
+              })
+            ),
+            providers: Object.values(schedulerProjection.runtime.providerHealth),
+            events: schedulerEvents.slice(-1_000),
+            git: {
+              integrationBranch: integrationManager.integrationBranch,
+              integrationRevision: integrationManager.revision,
+              commits: executionHostBinding?.isQuarantined?.()
+                ? []
+                : await cachedIntegrationHistory(integrationManager, 50),
+            },
+            capabilities: {
+              extensions: runCapabilities.registry.manifests(),
+              languageProviders: runCapabilities.language.providerMetadata(),
+              languageRoutes: runCapabilities.language.auditRecords(),
+              executionEnforcement,
+            },
+            executionSafety: { availability: "live", ...executionSafety },
+            finalVerification: projectFinalVerificationObservability(
+              schedulerProjection,
+              diagnostics,
+            ),
+            independentVerifier:
+              projectIndependentVerifierObservability(schedulerProjection),
+            contextManifestCount: contextManifests.countRun(spec.runId),
+            planning: projectPlanningObservability(schedulerProjection),
+            performance: projectBuildPerformanceObservability({
+              runId: spec.runId,
+              events: schedulerEvents,
+              evidence: recentEvidence,
+              budget: observedBudget,
+              tools: toolCalls,
+              agents,
+              projection: schedulerProjection,
+              maxConcurrency: spec.maxConcurrency,
+              workerRuntimeCount: spec.workerRuntimeIds.length,
+              includeLiveEvidence: true,
+            }),
+          };
+        })();
+        observabilityInFlight = compute;
+        try {
+          return await compute;
+        } finally {
+          if (observabilityInFlight === compute) observabilityInFlight = undefined;
+        }
       },
       contextManifests: () => contextManifests.listRun(spec.runId),
       activity: () => runActivity.list(),
@@ -3414,26 +3425,28 @@ export class NativeBuildFactory {
             schedulerEvents,
             terminalState,
           );
-          const agentSessions = transcriptHistoryProvenance === "unavailable"
+          const agents = transcriptHistoryProvenance === "unavailable"
             ? []
-            : await sessions!.listRun(spec.runId);
+            : sessions!.listRunSummaries(spec.runId).map((session) => ({
+                sessionId: session.sessionId,
+                actor: { ...session.actor },
+                status: session.status,
+                turns: session.turns,
+                ...(session.suspensionReason
+                  ? { suspensionReason: session.suspensionReason }
+                  : {}),
+                ...(session.error ? { error: session.error } : {}),
+                ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
+                lastSequence: session.lastSequence,
+              }));
           const toolCalls = ledger ? summarizeToolCalls(ledger.listRun(spec.runId)) : [];
           const skillSnapshot = historicalSkills();
           const integrationRevision = schedulerProjection.projectHandoff?.integrationRevision
             ?? schedulerProjection.integrationRevision;
           const observedBudget = historicalUsage();
-          const agents = agentSessions.map((session) => ({
-            sessionId: session.sessionId,
-            actor: { ...session.actor },
-            status: session.status,
-            turns: session.checkpoint?.turns ?? 0,
-            ...(session.suspensionReason
-              ? { suspensionReason: session.suspensionReason }
-              : {}),
-            ...(session.error ? { error: session.error } : {}),
-            ...(session.changeSetId ? { changeSetId: session.changeSetId } : {}),
-            lastSequence: session.lastSequence,
-          }));
+          const recentEvidence = evidenceProvenance() === "unavailable"
+            ? []
+            : evidenceStore!.list({ runId: spec.runId, limit: 1_000 });
           return {
             runId: spec.runId,
             ...(schedulerStore ? {
@@ -3445,9 +3458,7 @@ export class NativeBuildFactory {
             toolCallCount: toolCalls.length,
             agents,
             tools: toolCalls.slice(-1_000),
-            evidence: evidenceProvenance() === "unavailable"
-              ? []
-              : evidenceStore!.list({ runId: spec.runId, limit: 1_000 }),
+            evidence: recentEvidence,
             memories: historicalMemories(),
             skills: skillSnapshot.skills,
             processes: processProvenance === "durable"
@@ -3504,12 +3515,12 @@ export class NativeBuildFactory {
             ),
             independentVerifier:
               projectIndependentVerifierObservability(schedulerProjection),
-            contextManifestCount: contextManifestStore?.listRun(spec.runId).length ?? 0,
+            contextManifestCount: contextManifestStore?.countRun(spec.runId) ?? 0,
             performance: projectBuildPerformanceObservability({
               runId: spec.runId,
               events: schedulerEvents,
-              evidence: evidenceStore ? evidenceStore.list({ runId: spec.runId, limit: 1_000 }) : [],
-              budget: historicalUsage(),
+              evidence: recentEvidence,
+              budget: observedBudget,
               tools: toolCalls,
               agents,
               projection: schedulerProjection,
@@ -4571,11 +4582,11 @@ function extractToolErrorDetails(
   };
 }
 
-function summarizeToolCalls(
-  events: ReturnType<SqliteToolLedger["listRun"]>
-): BuildToolObservation[] {
-  const calls = new Map<string, BuildToolObservation>();
-  const startedAtByKey = new Map<string, number>();
+function reduceToolCallSummaryEvents(
+  events: ReturnType<SqliteToolLedger["listRun"]>,
+  calls: Map<string, BuildToolObservation>,
+  startedAtByKey: Map<string, number>,
+): void {
   for (const event of events) {
     if (!event.sessionId || !event.callId || !event.toolName) continue;
     const eventMs = Date.parse(event.occurredAt);
@@ -4626,7 +4637,44 @@ function summarizeToolCalls(
           : {}),
     });
   }
+}
+
+function summarizeToolCalls(
+  events: ReturnType<SqliteToolLedger["listRun"]>
+): BuildToolObservation[] {
+  const calls = new Map<string, BuildToolObservation>();
+  const startedAtByKey = new Map<string, number>();
+  reduceToolCallSummaryEvents(events, calls, startedAtByKey);
   return [...calls.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
+/**
+ * Incrementally summarizes append-only tool_events for observability so repeated UI polls
+ * read only new rows since `lastSequence` instead of re-parsing tens of megabytes of historical
+ * tool results from SQLite on every poll.
+ */
+function createIncrementalToolCallSummarizer(
+  ledger: SqliteToolLedger,
+  runId: string,
+): { list(): BuildToolObservation[] } {
+  let lastSequence = 0;
+  const calls = new Map<string, BuildToolObservation>();
+  const startedAtByKey = new Map<string, number>();
+  let sortedCache: BuildToolObservation[] | undefined;
+  return {
+    list(): BuildToolObservation[] {
+      const delta = ledger.listRunAfter(runId, lastSequence);
+      if (delta.length > 0) {
+        lastSequence = delta[delta.length - 1]!.sequence;
+        reduceToolCallSummaryEvents(delta, calls, startedAtByKey);
+        sortedCache = undefined;
+      }
+      if (!sortedCache) {
+        sortedCache = [...calls.values()].sort((left, right) => left.sequence - right.sequence);
+      }
+      return sortedCache.slice();
+    },
+  };
 }
 
 export function defaultSharedSkillRoots(): SharedSkillRoot[] {

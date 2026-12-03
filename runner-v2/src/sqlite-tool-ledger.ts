@@ -129,15 +129,19 @@ export class SqliteToolLedger implements ToolInvocationLedger {
   }
 
   listRun(runId: string): ToolLedgerEvent[] {
+    return this.listRunAfter(runId, 0);
+  }
+
+  listRunAfter(runId: string, afterSequence: number): ToolLedgerEvent[] {
     const rows = (
       this.database
         .prepare(
           `SELECT sequence, invocation_key, event_type, fingerprint,
                   hex(invocation_key) AS invocation_key_hex,
                   occurred_at, payload_json
-           FROM tool_events ORDER BY sequence ASC`
+           FROM tool_events WHERE sequence > ? ORDER BY sequence ASC`
         )
-        .all() as unknown as EventRow[]
+        .all(afterSequence) as unknown as EventRow[]
     ).filter((row) => invocationKey(row).startsWith(`${runId}\0`));
     return decodeEvents(rows);
   }

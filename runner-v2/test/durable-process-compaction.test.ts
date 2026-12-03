@@ -25,6 +25,10 @@ import { createBoundedProcessOutputFactory } from "../src/one-shot-command-execu
 import { ArtifactStore } from "../src/artifact-store.js";
 import { NativeBuildManager, type NativeBuildRuntimeHandle } from "../src/native-build-manager.js";
 import type { NativeBuildSpec } from "../src/build-spec.js";
+import { SqliteAgentSessionStore } from "../src/sqlite-agent-session-store.js";
+import { SqliteToolLedger } from "../src/sqlite-tool-ledger.js";
+import { SqliteContextManifestStore } from "../src/sqlite-context-manifest-store.js";
+import { SqliteBudgetLedger } from "../src/sqlite-budget-ledger.js";
 
 function writerFor(kernel: DurableProcessStoreKernel): {
   claim: DurableProcessRuntimeWriter["claim"];
@@ -694,4 +698,111 @@ test("NativeBuildManager startup recovery compacts healthy running and stopped r
   assert.ok(!calls.some((c) => c.endsWith(":run-quarantined") && c.startsWith("compact")), "quarantined run must NEVER be compacted");
   assert.ok(!calls.some((c) => c.endsWith(":run-quiesce-failed") && c.startsWith("compact")), "quiescence-failed run must NEVER be compacted");
   await manager.close();
+});
+
+test("observability hot-path stores: listRunSummaries, listRunAfter, countRun, and readonlySnapshot match full reads", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-obs-hotpath-"));
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  const sessions = new SqliteAgentSessionStore(join(root, "sessions.sqlite"), artifacts);
+  const ledger = new SqliteToolLedger(join(root, "tool-ledger.sqlite"));
+  const manifests = new SqliteContextManifestStore(join(root, "manifests.sqlite"));
+  const budget = new SqliteBudgetLedger(join(root, "budget.sqlite"), {
+    limitsFor: () => ({ maxEstimatedCostMicros: 10_000_000, maxActiveMs: 600_000 }),
+  });
+  try {
+    // 1. SqliteAgentSessionStore.listRunSummaries matches listRun without touching checkpoint artifacts on disk
+    sessions.create({
+      sessionId: "sess-a",
+      runId: "run-1",
+      actor: { role: "architect", id: "arch-1" },
+      occurredAt: "2026-12-03T00:00:00.000Z",
+    });
+    await sessions.checkpoint(
+      "sess-a",
+      { messages: [{ id: "m1", role: "user", content: "hello" }], turns: 7, seenCallIds: [] },
+      "2026-12-03T00:00:01.000Z",
+    );
+    sessions.suspend("sess-a", "paused", "user paused", "2026-12-03T00:00:02.000Z");
+    const full = await sessions.listRun("run-1");
+    const summaries = sessions.listRunSummaries("run-1");
+    assert.deepEqual(
+      summaries.map((s) => ({
+        sessionId: s.sessionId,
+        actor: s.actor,
+        status: s.status,
+        turns: s.turns,
+        suspensionReason: s.suspensionReason,
+        error: s.error,
+        lastSequence: s.lastSequence,
+      })),
+      full.map((s) => ({
+        sessionId: s.sessionId,
+        actor: s.actor,
+        status: s.status,
+        turns: s.checkpoint?.turns ?? 0,
+        suspensionReason: s.suspensionReason,
+        error: s.error,
+        lastSequence: s.lastSequence,
+      })),
+    );
+
+    // 2. SqliteToolLedger.listRunAfter returns exact incremental events
+    const key1 = "run-1\0sess-a\0call-1";
+    ledger.begin({
+      key: key1,
+      runId: "run-1",
+      sessionId: "sess-a",
+      callId: "call-1",
+      toolName: "fs.read",
+      fingerprint: "fp1",
+      replaySafe: true,
+      effect: "none",
+      access: { capability: "fs.read" },
+      outsideWorkspace: false,
+      occurredAt: "2026-12-03T00:00:01.000Z",
+    });
+    const firstSlice = ledger.listRunAfter("run-1", 0);
+    assert.equal(firstSlice.length, 1);
+    ledger.complete(
+      key1,
+      "fp1",
+      { callId: "call-1", toolName: "fs.read", isError: false, content: [{ type: "text", text: "ok" }] },
+      "2026-12-03T00:00:02.000Z",
+    );
+    const secondSlice = ledger.listRunAfter("run-1", firstSlice[0]!.sequence);
+    assert.equal(secondSlice.length, 1);
+    assert.equal(secondSlice[0]!.type, "tool.completed");
+    assert.equal(ledger.listRunAfter("run-1", secondSlice[0]!.sequence).length, 0);
+
+    // 3. SqliteContextManifestStore.countRun matches listRun.length
+    assert.equal(manifests.countRun("run-1"), 0);
+    manifests.record({
+      runId: "run-1",
+      sessionId: "sess-a",
+      actor: { role: "architect", id: "arch-1" },
+      role: "architect",
+      purpose: "architect:plan",
+      limits: { maxBytes: 1000, maxEstimatedTokens: 250 },
+      pack: { text: "hello", sections: [], omissions: [], digest: "d1", byteLength: 5, estimatedTokens: 2 },
+      recordedAt: "2026-12-03T00:00:01.000Z",
+    });
+    assert.equal(manifests.countRun("run-1"), manifests.listRun("run-1").length);
+    assert.equal(manifests.countRun("run-1"), 1);
+
+    // 4. SqliteBudgetLedger.readonlySnapshot matches snapshot identically
+    budget.startActive({
+      scopeId: "run-1",
+      segmentId: "seg-1",
+      reserveMs: 100,
+      occurredAt: "2026-12-03T00:00:01.000Z",
+      idempotencyKey: "k1",
+    });
+    assert.deepEqual(budget.readonlySnapshot("run-1"), budget.snapshot("run-1"));
+  } finally {
+    sessions.close();
+    ledger.close();
+    manifests.close();
+    budget.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

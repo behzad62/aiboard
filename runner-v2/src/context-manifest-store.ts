@@ -53,6 +53,7 @@ export interface ContextManifestStore {
   record(input: ContextManifestInput): ContextManifest;
   get(manifestId: string): ContextManifest | undefined;
   listRun(runId: string): ContextManifest[];
+  countRun?(runId: string): number;
   close(): void;
 }
 
