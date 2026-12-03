@@ -469,3 +469,88 @@ test("GET /v2/home says the home has the cliWorkers section, and its entries are
     await fx.close();
   }
 });
+
+test("HomeBackedProviderConfigStore tracks the live loopback Account Runner peer port without altering custom URLs or loadStored", async () => {
+  const fx = await fixture();
+  try {
+    await seedOpenAi(fx);
+    let liveAccountPeer: string | undefined = "http://127.0.0.1:56673";
+    const storedConfigs = [
+      {
+        runtimeId: "chatgpt:gpt-6.2-sol",
+        providerId: "chatgpt",
+        modelId: "gpt-6.2-sol",
+        transport: "account-runner" as const,
+        baseUrl: "http://127.0.0.1:65405",
+        secret: "persisted-account-token",
+        capabilities: ["*"],
+        priority: 0,
+      },
+      {
+        runtimeId: "copilot:gpt-5.4",
+        providerId: "copilot",
+        modelId: "gpt-5.4",
+        transport: "account-runner" as const,
+        baseUrl: "http://localhost:65405/",
+        secret: "persisted-copilot-token",
+        capabilities: ["*"],
+        priority: 1,
+      },
+      {
+        runtimeId: "chatgpt:custom-remote",
+        providerId: "chatgpt",
+        modelId: "custom-remote",
+        transport: "account-runner" as const,
+        baseUrl: "https://proxy.example.com",
+        secret: "remote-token",
+        capabilities: ["*"],
+        priority: 2,
+      },
+    ];
+    let current = [...storedConfigs];
+    const inner = {
+      load: () => current.map((entry) => ({ ...entry })),
+      save: (next: readonly (typeof storedConfigs)[number][]) => { current = [...next]; },
+      close: () => undefined,
+    };
+    const store = new HomeBackedProviderConfigStore(
+      inner,
+      () => readAiboardHomeSync(fx.location),
+      () => liveAccountPeer,
+    );
+
+    // Works when no secretSource:"home" entries are stored (the early-return path).
+    const withoutHome = store.load();
+    assert.equal(withoutHome.find((c) => c.runtimeId === "chatgpt:gpt-6.2-sol")?.baseUrl, "http://127.0.0.1:56673");
+    assert.equal(withoutHome.find((c) => c.runtimeId === "copilot:gpt-5.4")?.baseUrl, "http://127.0.0.1:56673");
+    assert.equal(withoutHome.find((c) => c.runtimeId === "chatgpt:custom-remote")?.baseUrl, "https://proxy.example.com");
+    assert.equal(store.loadStored().find((c) => c.runtimeId === "chatgpt:gpt-6.2-sol")?.baseUrl, "http://127.0.0.1:65405");
+
+    // Dynamic peer update (e.g. after registerPair) takes effect immediately, including alongside home-backed configs.
+    liveAccountPeer = "http://127.0.0.1:59999";
+    current = [
+      ...storedConfigs,
+      {
+        runtimeId: "openai:gpt-5",
+        providerId: "openai",
+        modelId: "gpt-5",
+        transport: "openai-compatible" as const,
+        baseUrl: `http://127.0.0.1:${fx.upstream.port}/v1`,
+        secret: "__home__",
+        secretSource: "home" as const,
+        capabilities: ["*"],
+        priority: 3,
+      } as unknown as (typeof storedConfigs)[number],
+    ];
+    const withHome = store.load();
+    assert.equal(withHome.find((c) => c.runtimeId === "chatgpt:gpt-6.2-sol")?.baseUrl, "http://127.0.0.1:59999");
+    assert.equal(withHome.find((c) => c.runtimeId === "chatgpt:custom-remote")?.baseUrl, "https://proxy.example.com");
+    assert.equal(withHome.find((c) => c.runtimeId === "openai:gpt-5")?.secret, readAiboardHomeSync(fx.location).secret("credentials.providers.openai"));
+
+    // If no live peer is known, stored loopback baseUrl is preserved as-is.
+    liveAccountPeer = undefined;
+    assert.equal(store.load().find((c) => c.runtimeId === "chatgpt:gpt-6.2-sol")?.baseUrl, "http://127.0.0.1:65405");
+  } finally {
+    await fx.close();
+  }
+});

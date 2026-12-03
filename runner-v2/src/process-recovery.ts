@@ -200,7 +200,7 @@ export function createSubprocessProcessRecoveryRuntime(options: {
     const summary = options.store.summarizeForObservability(recentSettledLimit);
     const unsettledSet = new Set<string>(summary.unsettledIds);
     const includedIds = new Set<string>([...summary.unsettledIds, ...summary.recentSettledIds]);
-    const rows = options.store.listRowRevisions();
+    const rows = summary.includedRows ?? options.store.listRowRevisions();
     const targets: RecoveryTarget[] = [];
     for (const row of rows) {
       if (!includedIds.has(row.invocationId)) continue;

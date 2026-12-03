@@ -23,6 +23,8 @@ import { createSubprocessRuntimeKernel, SubprocessRuntimeError } from "../src/su
 import { createChildEnvironmentFactory } from "../src/child-environment.js";
 import { createBoundedProcessOutputFactory } from "../src/one-shot-command-executor.js";
 import { ArtifactStore } from "../src/artifact-store.js";
+import { NativeBuildManager, type NativeBuildRuntimeHandle } from "../src/native-build-manager.js";
+import type { NativeBuildSpec } from "../src/build-spec.js";
 
 function writerFor(kernel: DurableProcessStoreKernel): {
   claim: DurableProcessRuntimeWriter["claim"];
@@ -544,4 +546,152 @@ test("subprocess-runtime: concurrent escalate + observe failure never emits an u
     process.off("unhandledRejection", onUnhandled);
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("compaction cursor advances across empty ranges and listForObservability avoids redundant listRowRevisions scan", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-cursor-obs-"));
+  const dbPath = join(root, "subprocess-runtime.sqlite");
+  const key = randomBytes(32);
+  const kernel = openSqliteDurableProcessKernel(dbPath, key);
+  try {
+    const writer = writerFor(kernel);
+    for (let i = 1; i <= 10; i += 1) {
+      advanceToCleaned(writer, `inv-small-${i}`, key, "ok", { enforcedCapabilities: true });
+    }
+    // Zero rows exceed minRecordBytes=50_000, yet lastScannedRowId must advance to maxEligibleRowId (8)
+    // so incremental auto-compaction does not repeatedly re-scan from rowid 0.
+    const emptyPass = kernel.store.compactSettledRecords!({
+      keepRecentCount: 2,
+      minRecordBytes: 50_000,
+      maxRows: 50,
+      afterRowId: 0,
+      vacuum: false,
+    });
+    assert.equal(emptyPass.compactedRows, 0);
+    assert.equal(emptyPass.hasMore, false);
+    assert.equal(emptyPass.lastScannedRowId, 8);
+
+    // listForObservability must use summary.includedRows without calling listRowRevisions() directly.
+    let directListRowRevisionsCalls = 0;
+    const instrumentedStore = {
+      ...kernel.store,
+      readByInvocation: kernel.store.readByInvocation.bind(kernel.store),
+      listRowIds: kernel.store.listRowIds.bind(kernel.store),
+      listRowRevisions: () => {
+        directListRowRevisionsCalls += 1;
+        return kernel.store.listRowRevisions!();
+      },
+      summarizeForObservability: kernel.store.summarizeForObservability!.bind(kernel.store),
+    };
+    const recovery = createSubprocessProcessRecoveryRuntime({
+      runtime: { recoverExceptional: async () => { throw new Error("not expected"); } },
+      canRecoverExceptional: () => false,
+      store: instrumentedStore,
+      executionGrants: createExecutionGrantAuthority(),
+      permissionProfile: "full",
+      workspacePath: root,
+    });
+    const listing = await recovery.listForObservability!(3);
+    assert.equal(listing.processes.length, 3);
+    assert.equal(listing.hiddenSettled?.count, 7);
+    assert.equal(directListRowRevisionsCalls, 0, "listForObservability must reuse summary.includedRows without a second full-table scan");
+  } finally {
+    kernel.store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("NativeBuildManager startup recovery compacts healthy running and stopped runs post-quarantine and never compacts quarantined or quiesce-failed runs", async () => {
+  const makeSpec = (runId: string): NativeBuildSpec => ({
+    version: 2,
+    runId,
+    projectId: "proj-compact",
+    objective: "Test startup compaction gating.",
+    architectRuntimeId: "chatgpt:gpt-6.2-sol",
+    workerRuntimeIds: ["chatgpt:gpt-6.2-sol"],
+    verifierRuntimeIds: ["chatgpt:gpt-6.2-sol"],
+    alwaysRequireIndependentVerifier: false,
+    maxConcurrency: 1,
+    permissionProfile: "full",
+    runPolicy: "budgeted",
+    budgetLimits: { maxEstimatedCostMicros: 1_000_000, maxActiveMs: 60_000 },
+    createdAt: "2026-12-03T00:00:00.000Z",
+    idempotencyKey: `spec:${runId}`,
+  });
+  const specs = [
+    makeSpec("run-running-healthy"),
+    makeSpec("run-stopped-healthy"),
+    makeSpec("run-quarantined"),
+    makeSpec("run-quiesce-failed"),
+  ];
+  const calls: string[] = [];
+  const makeHandle = (
+    runId: string,
+    status: "running" | "stopped",
+    mode: "healthy" | "quarantined" | "quiesce_failed",
+  ): NativeBuildRuntimeHandle => ({
+    runtime: {
+      id: runId,
+      projection: () => ({ status, userGuidance: {}, finalVerification: undefined }) as unknown as ReturnType<NativeBuildRuntimeHandle["runtime"]["projection"]>,
+      step: async () => {
+        calls.push(`step:${runId}`);
+        return { status: "waiting", action: "noop" };
+      },
+      completeManagedUserGuidanceInterruption: () => undefined,
+    } as unknown as NativeBuildRuntimeHandle["runtime"],
+    usage: () => ({}) as ReturnType<NativeBuildRuntimeHandle["usage"]>,
+    observability: async () => ({}) as Awaited<ReturnType<NativeBuildRuntimeHandle["observability"]>>,
+    transcript: async () => ({ events: [], lastSequence: 0 }) as unknown as Awaited<ReturnType<NativeBuildRuntimeHandle["transcript"]>>,
+    files: async () => ({ files: [], revision: "abc" }) as unknown as Awaited<ReturnType<NativeBuildRuntimeHandle["files"]>>,
+    compact: () => { calls.push(`compact:${runId}`); },
+    compactSubprocessHistory: () => { calls.push(`compactSubprocessHistory:${runId}`); },
+    hasPendingArtifactCleanup: () => false,
+    projectHandoff: async () => ({}) as Awaited<ReturnType<NativeBuildRuntimeHandle["projectHandoff"]>>,
+    finalVerificationCleanup: {
+      quiesceRun: async () => {
+        if (mode !== "healthy") throw new Error(`quiesce failed for ${runId}`);
+      },
+    } as unknown as NativeBuildRuntimeHandle["finalVerificationCleanup"],
+    ...(mode === "quarantined"
+      ? {
+          ownerRecovery: {
+            inspect: async () => [{ processId: "p1", supportedForOwnerRecovery: true }] as unknown as Awaited<ReturnType<NonNullable<NativeBuildRuntimeHandle["ownerRecovery"]>["inspect"]>>,
+            acknowledge: async () => ({ acknowledgedProcessIds: [], remaining: [] }),
+            setQuarantined: (next: boolean) => { calls.push(`setQuarantined:${runId}:${next}`); },
+          },
+        }
+      : {}),
+    cleanup: () => undefined,
+    close: () => undefined,
+  });
+
+  const manager = new NativeBuildManager({
+    specs: {
+      list: () => specs,
+      get: (id) => {
+        const found = specs.find((s) => s.runId === id);
+        if (!found) throw new Error(`Unknown Build spec ${id}.`);
+        return found;
+      },
+      save: (s) => s,
+      close: () => undefined,
+    },
+    createRuntime: async (s) => {
+      if (s.runId === "run-running-healthy") return makeHandle(s.runId, "running", "healthy");
+      if (s.runId === "run-stopped-healthy") return makeHandle(s.runId, "stopped", "healthy");
+      if (s.runId === "run-quarantined") return makeHandle(s.runId, "stopped", "quarantined");
+      return makeHandle(s.runId, "stopped", "quiesce_failed");
+    },
+    shouldAutoRun: () => false,
+  });
+
+  const report = await manager.recover();
+  assert.equal(report.failures.length, 1);
+  assert.equal(report.failures[0]?.runId, "run-quiesce-failed");
+  assert.ok(calls.includes("compact:run-stopped-healthy"), "healthy stopped run compacts via compact()");
+  assert.ok(calls.includes("compactSubprocessHistory:run-running-healthy"), "healthy running run compacts subprocess history post-quarantine");
+  assert.ok(calls.includes("setQuarantined:run-quarantined:true"), "quarantined run must be marked quarantined");
+  assert.ok(!calls.some((c) => c.endsWith(":run-quarantined") && c.startsWith("compact")), "quarantined run must NEVER be compacted");
+  assert.ok(!calls.some((c) => c.endsWith(":run-quiesce-failed") && c.startsWith("compact")), "quiescence-failed run must NEVER be compacted");
+  await manager.close();
 });

@@ -76,6 +76,8 @@ export interface NativeBuildRuntimeHandle {
   transcript(afterSequence?: number): Promise<BuildTranscriptPage>;
   files(): Promise<IntegrationFileSnapshot>;
   compact(): void | Promise<void>;
+  /** Post-quarantine startup subprocess-history compaction for recovered live runs. */
+  compactSubprocessHistory?(): void;
   /** After compact(): whether an artifact still waits on a reachability proof. Absent means assume yes. */
   hasPendingArtifactCleanup?(): boolean;
   projectHandoff(choice: ProjectHandoffChoice): Promise<ProjectHandoffResult>;
@@ -354,13 +356,31 @@ export class NativeBuildManager implements BuildControlPlane {
       }
     });
     const compactAndCleanup = async () => {
-      await this.compactEligibleRuns();
-      if (this.options.prepareArtifactCleanup && this.eligibleRunsAwaitArtifactCleanup()) {
+      await this.compactEligibleRuns(quiesceFailed);
+      if (this.options.prepareArtifactCleanup && this.eligibleRunsAwaitArtifactCleanup(quiesceFailed)) {
         try {
           await this.options.prepareArtifactCleanup();
-          await this.compactEligibleRuns();
+          await this.compactEligibleRuns(quiesceFailed);
         } catch (error) {
           this.options.onPumpError?.("startup-artifact-reachability", error);
+        }
+      }
+      // Compact settled subprocess history on recovered "running" runs too, strictly AFTER
+      // startup quiescence and quarantine classification and BEFORE any pump activates.
+      // Non-running runs already compacted via handle.compact() in compactEligibleRuns() above.
+      for (const [runId, handle] of this.handles.entries()) {
+        if (
+          handle.historical ||
+          quiesceFailed.has(runId) ||
+          this.quarantinedRuns.has(runId) ||
+          handle.runtime.projection().status !== "running"
+        ) {
+          continue;
+        }
+        try {
+          handle.compactSubprocessHistory?.();
+        } catch (error) {
+          this.options.onPumpError?.(runId, error);
         }
       }
       for (const [runId, handle] of settled) {
@@ -1657,13 +1677,17 @@ export class NativeBuildManager implements BuildControlPlane {
     }
   }
 
-  private async compactEligibleRuns(): Promise<void> {
-    await this.compactRuns(this.compactionEligibleRuns());
+  private async compactEligibleRuns(excludedRunIds?: ReadonlySet<string>): Promise<void> {
+    await this.compactRuns(this.compactionEligibleRuns(excludedRunIds));
   }
 
-  private compactionEligibleRuns(): Array<[string, NativeBuildRuntimeHandle]> {
+  private compactionEligibleRuns(excludedRunIds?: ReadonlySet<string>): Array<[string, NativeBuildRuntimeHandle]> {
     return [...this.handles.entries()].filter(
-      ([runId, handle]) => !handle.historical && !this.quarantinedRuns.has(runId) && handle.runtime.projection().status !== "running"
+      ([runId, handle]) =>
+        !handle.historical &&
+        !this.quarantinedRuns.has(runId) &&
+        !(excludedRunIds?.has(runId) ?? false) &&
+        handle.runtime.projection().status !== "running"
     );
   }
 
@@ -1672,8 +1696,8 @@ export class NativeBuildManager implements BuildControlPlane {
    * of a 110s tunnel-run startup, rebuilt on every start though no artifact was waiting on it. Build
    * it only when compaction left one.
    */
-  private eligibleRunsAwaitArtifactCleanup(): boolean {
-    return this.compactionEligibleRuns().some(([runId, handle]) => {
+  private eligibleRunsAwaitArtifactCleanup(excludedRunIds?: ReadonlySet<string>): boolean {
+    return this.compactionEligibleRuns(excludedRunIds).some(([runId, handle]) => {
       try {
         return handle.hasPendingArtifactCleanup?.() ?? true;
       } catch (error) {

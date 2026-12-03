@@ -103,28 +103,57 @@ export function fillFromHome(home: HomeModelSource, stored: RunnerProviderConfig
   return { ...withoutConnection(stored), ...connectionFields(resolved) };
 }
 
+const LOOPBACK_ACCOUNT_RUNNER_URL = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/?$/i;
+
+function isLoopbackAccountRunnerBaseUrl(baseUrl: string | undefined): baseUrl is string {
+  return typeof baseUrl === "string" && LOOPBACK_ACCOUNT_RUNNER_URL.test(baseUrl);
+}
+
 /**
  * A provider config store whose home-backed configs take their key from the AIBoard home on every
  * `load()`. A config the home can no longer serve (its key removed, its provider disabled, the home
  * unreadable) is left out, so the places that build runtimes report it as not configured instead of
- * sending a request without a key. `loadStored()` returns the configs as stored, with no secret, for
- * the control server's list and merge.
+ * sending a request without a key. Loopback `account-runner` configs also track the live launcher
+ * Account Runner peer port across restarts (its `runnerToken` is already persisted across restarts)
+ * so auto-resumed Builds do not stall on a dead pre-restart ephemeral port before a browser re-pairs.
+ * `loadStored()` returns the configs as stored, with no secret, for the control server's list and merge.
  */
 export class HomeBackedProviderConfigStore implements ProviderConfigStore {
   private readonly reported = new Map<string, string>();
 
-  constructor(private readonly inner: ProviderConfigStore, private readonly readHome: () => HomeModelSource) {}
+  constructor(
+    private readonly inner: ProviderConfigStore,
+    private readonly readHome: () => HomeModelSource,
+    private readonly getAccountPeerBaseUrl?: () => string | undefined,
+  ) {}
+
+  private applyLiveAccountPeer(config: RunnerProviderConfig): RunnerProviderConfig {
+    if (config.transport !== "account-runner" || !isLoopbackAccountRunnerBaseUrl(config.baseUrl)) {
+      return config;
+    }
+    const liveBaseUrl = this.getAccountPeerBaseUrl?.();
+    if (!liveBaseUrl || !isLoopbackAccountRunnerBaseUrl(liveBaseUrl)) {
+      return config;
+    }
+    const normalizedLive = liveBaseUrl.replace(/\/+$/, "");
+    if (config.baseUrl.replace(/\/+$/, "") === normalizedLive) {
+      return config;
+    }
+    return { ...config, baseUrl: normalizedLive };
+  }
 
   load(): RunnerProviderConfig[] {
     const stored = this.inner.load();
-    if (!stored.some((config) => config.secretSource === "home")) return stored;
+    if (!stored.some((config) => config.secretSource === "home")) {
+      return stored.map((config) => this.applyLiveAccountPeer(config));
+    }
     let home: HomeModelSource | undefined;
     let homeProblem = "";
     try { home = this.readHome(); }
     catch (error) { homeProblem = error instanceof Error ? error.message : "the AIBoard home could not be read"; }
     const filled: RunnerProviderConfig[] = [];
     for (const config of stored) {
-      if (config.secretSource !== "home") { filled.push(config); continue; }
+      if (config.secretSource !== "home") { filled.push(this.applyLiveAccountPeer(config)); continue; }
       if (!home) { this.report(config.runtimeId, homeProblem); continue; }
       try {
         filled.push(fillFromHome(home, config));

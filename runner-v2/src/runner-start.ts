@@ -80,7 +80,7 @@ import { assertExternalState, canonicalFuturePath, prepareUserDirectory, project
 import { WorkspaceStorageStore } from "./workspace-storage-store.js";
 import { receiveLauncherHandshake, startLauncherControl, type LauncherHandshake } from "./launcher-ipc.js";
 import { LocalMcpSessions } from "./local-stdio-mcp.js";
-import { LocalPairing } from "./local-pairing.js";
+import { LocalPairing, type LocalPairPeer } from "./local-pairing.js";
 import { commandApprovalsMessage, type CommandApprovalSummary } from "./remote-approval.js";
 import { RemoteService } from "./remote-service.js";
 import { StubRemoteSessionIssuer, type RemoteSessionIssuer } from "./remote-auth.js";
@@ -244,6 +244,17 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
     try { homeLocation = resolveAiboardHome(location); }
     catch (error) { console.warn(`[runner] the AIBoard home is unavailable: ${error instanceof Error ? error.message : String(error)}`); }
     const homeReader = homeLocation ? new CachedHomeReader(homeLocation) : undefined;
+    const accountPeerBaseUrl = (peers: readonly LocalPairPeer[] | undefined): string | undefined => {
+      const peer = peers?.find(
+        (candidate) =>
+          candidate.kind === "accounts" &&
+          Number.isInteger(candidate.port) &&
+          candidate.port >= 1 &&
+          candidate.port <= 65_535,
+      );
+      return peer ? `http://127.0.0.1:${peer.port}` : undefined;
+    };
+    let liveAccountPeerBaseUrl = accountPeerBaseUrl(launcher?.peers);
     let providerConfigs: HomeBackedProviderConfigStore;
     let extensionCredentials: ExtensionCredentialStore;
     try {
@@ -251,10 +262,14 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
       const storedProviderConfigs = new EncryptedProviderConfigStore(credentialStorage.providerPath, credentialStorage.providerKey, storeOptions);
       resources.providerConfigs = storedProviderConfigs;
       const home = homeReader;
-      providerConfigs = new HomeBackedProviderConfigStore(storedProviderConfigs, () => {
-        if (!home) throw new Error("the AIBoard home is unavailable on this Runner");
-        return home.readSync();
-      });
+      providerConfigs = new HomeBackedProviderConfigStore(
+        storedProviderConfigs,
+        () => {
+          if (!home) throw new Error("the AIBoard home is unavailable on this Runner");
+          return home.readSync();
+        },
+        () => liveAccountPeerBaseUrl,
+      );
       extensionCredentials = new ExtensionCredentialStore(credentialStorage.extensionPath, credentialStorage.extensionKey, storeOptions);
       resources.extensionCredentials = extensionCredentials;
     } finally {
@@ -745,7 +760,11 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
         registerPair: (digest, peers) => {
           if (!localPairing) throw new Error("Pairing unavailable.");
           localPairing.register(digest);
-          if (peers?.length) localPairing.setPeers(peers);
+          if (peers?.length) {
+            localPairing.setPeers(peers);
+            const nextAccountBaseUrl = accountPeerBaseUrl(peers);
+            if (nextAccountBaseUrl) liveAccountPeerBaseUrl = nextAccountBaseUrl;
+          }
         },
         registerLocalMcp: (depth) => {
           if (!localMcp) throw new Error("Local MCP is unavailable.");

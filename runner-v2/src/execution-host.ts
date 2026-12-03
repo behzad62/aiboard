@@ -1023,25 +1023,6 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
         }
         const subprocess = await subprocessKernel.runtime.reconcileStartup();
         subprocessResidue ??= inheritedSubprocessResidue(subprocessKernel.readOnlyStore);
-        const allSubprocessSettled = subprocess.every(
-          (outcome) =>
-            outcome.state === "cleaned" ||
-            outcome.state === "reused" ||
-            outcome.state === "launch_not_proven",
-        );
-        if (!quarantined && allSubprocessSettled && subprocessResidue.size === 0) {
-          try {
-            drainCompactSettledRecords(subprocessKernel.readOnlyStore, {
-              keepRecentCount: 100,
-              minRecordBytes: 24_576,
-              batchRows: 500,
-              maxBatches: 200,
-              vacuumIfFreelistAtLeastBytes: 32 * 1024 * 1024,
-            });
-          } catch {
-            // Non-fatal startup compaction: recovery never fails closed because of maintenance.
-          }
-        }
         const isolationRecovery = await isolation.recoverOwnedLeases();
         return Object.freeze({
           subprocess: Object.freeze([...subprocess]),

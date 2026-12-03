@@ -465,6 +465,8 @@ export interface DurableProcessObservabilitySummary {
   readonly unsettledIds: readonly string[];
   /** Most recent settled row ids up to recentSettledLimit, in rowid insertion order. */
   readonly recentSettledIds: readonly string[];
+  /** Exact rowid-ordered (invocationId, revision) pairs for unsettledIds ∪ recentSettledIds. */
+  readonly includedRows?: readonly { readonly invocationId: string; readonly revision: number }[];
   /** Total rows in the store. */
   readonly total: number;
   /** Summary of older settled rows omitted from recentSettledIds (already HMAC-verified). */
@@ -784,6 +786,13 @@ class InMemoryDurableProcessStore extends AuthorityStore {
     const splitAt = Math.max(0, settledEntries.length - limit);
     const hidden = settledEntries.slice(0, splitAt);
     const recentSettledIds = settledEntries.slice(splitAt).map((entry) => entry.invocationId);
+    const includedSet = new Set<string>([...unsettledIds, ...recentSettledIds]);
+    const includedRows: Array<{ readonly invocationId: string; readonly revision: number }> = [];
+    for (const record of this.records.values()) {
+      if (includedSet.has(record.invocationId)) {
+        includedRows.push({ invocationId: record.invocationId, revision: record.revision });
+      }
+    }
     let incompleteOutputs = 0;
     let lossyBytes = 0;
     const latestIncomplete: string[] = [];
@@ -797,6 +806,7 @@ class InMemoryDurableProcessStore extends AuthorityStore {
     return {
       unsettledIds,
       recentSettledIds,
+      includedRows,
       total: this.records.size,
       hiddenSettled: {
         count: hidden.length,
@@ -1030,6 +1040,8 @@ class SqliteDurableProcessStore extends AuthorityStore {
     const splitAt = Math.max(0, settledEntries.length - limit);
     const hidden = settledEntries.slice(0, splitAt);
     const recentSettledIds = settledEntries.slice(splitAt).map((entry) => entry.invocationId);
+    const includedSet = new Set<string>([...unsettledIds, ...recentSettledIds]);
+    const includedRows = ordered.filter((row) => includedSet.has(row.invocationId));
     let incompleteOutputs = 0;
     let lossyBytes = 0;
     const latestIncomplete: string[] = [];
@@ -1043,6 +1055,7 @@ class SqliteDurableProcessStore extends AuthorityStore {
     return {
       unsettledIds,
       recentSettledIds,
+      includedRows,
       total: ordered.length,
       hiddenSettled: {
         count: hidden.length,
@@ -1339,6 +1352,18 @@ class SqliteDurableProcessStore extends AuthorityStore {
                 : {}),
             },
           });
+        }
+      }
+      if (!hasMore) {
+        if (maxEligibleRowId !== undefined && maxEligibleRowId > afterRowId) {
+          lastScannedRowId = Math.max(lastScannedRowId ?? 0, maxEligibleRowId);
+        } else if (maxEligibleRowId === undefined) {
+          const maxRow = this.database
+            .prepare("SELECT MAX(rowid) AS rowid FROM durable_processes")
+            .get() as { readonly rowid?: number | null } | undefined;
+          if (typeof maxRow?.rowid === "number" && maxRow.rowid > afterRowId) {
+            lastScannedRowId = Math.max(lastScannedRowId ?? 0, maxRow.rowid);
+          }
         }
       }
       this.database.exec("COMMIT");

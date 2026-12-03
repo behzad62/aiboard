@@ -2969,6 +2969,9 @@ export class NativeBuildFactory {
         await sessions.compactRun(spec.runId);
         executionHostBinding?.compactSubprocessHistory?.();
       },
+      compactSubprocessHistory: () => {
+        executionHostBinding?.compactSubprocessHistory?.();
+      },
       hasPendingArtifactCleanup: () => sessions.hasPendingArtifactCleanup(),
       projectHandoff: async (choice) =>
         choice === "apply_to_project"
