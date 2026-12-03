@@ -1986,7 +1986,9 @@ test("a provider-config save that changes a credential refreshes the paused Buil
     assert.equal(refreshes.length, 1, "a non-credential change does not rebuild");
     assert.equal((await put({ ...chatgpt, runnerToken: "token-after-restart", priority: 3, baseUrl: "http://127.0.0.1:59804" })).status, 200);
     assert.equal(refreshes.length, 1, "an ephemeral loopback Account Runner port sync does not rebuild paused Builds");
-    assert.equal((await put({ ...chatgpt, runnerToken: "token-after-restart", priority: 3, baseUrl: "https://proxy.example.com" })).status, 200);
+    assert.equal((await put({ ...chatgpt, runnerToken: "token-after-second-restart", priority: 3, baseUrl: "http://127.0.0.1:63007" })).status, 200);
+    assert.equal(refreshes.length, 1, "an ephemeral loopback Account Runner port + token rotation across restarts does not rebuild paused Builds");
+    assert.equal((await put({ ...chatgpt, runnerToken: "token-after-second-restart", priority: 3, baseUrl: "https://proxy.example.com" })).status, 200);
     assert.equal(refreshes.length, 2, "a non-loopback endpoint change still refreshes paused Builds");
   } finally {
     await server.close();

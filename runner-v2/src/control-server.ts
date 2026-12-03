@@ -1053,7 +1053,12 @@ export class ControlServer {
         segments[3] === "build" &&
         request.method === "GET"
       ) {
-        sendJson(response, 200, this.requireBuilds().projection(runId));
+        const builds = this.requireBuilds();
+        if (builds.projectionJson) {
+          sendPreencodedJson(response, 200, builds.projectionJson(runId));
+        } else {
+          sendJson(response, 200, builds.projection(runId));
+        }
         return;
       }
       if (
@@ -1084,7 +1089,12 @@ export class ControlServer {
         segments[4] === "usage" &&
         request.method === "GET"
       ) {
-        sendJson(response, 200, this.requireBuilds().usage(runId));
+        const builds = this.requireBuilds();
+        if (builds.usageJson) {
+          sendPreencodedJson(response, 200, builds.usageJson(runId));
+        } else {
+          sendJson(response, 200, builds.usage(runId));
+        }
         return;
       }
       if (
@@ -1545,11 +1555,13 @@ export class ControlServer {
         segments[4] === "events" &&
         request.method === "GET"
       ) {
-        sendJson(
-          response,
-          200,
-          this.requireBuilds().events(runId, readAfterSequence(url))
-        );
+        const builds = this.requireBuilds();
+        const afterSequence = readAfterSequence(url);
+        if (builds.eventsJson) {
+          sendPreencodedJson(response, 200, builds.eventsJson(runId, afterSequence));
+        } else {
+          sendJson(response, 200, builds.events(runId, afterSequence));
+        }
         return;
       }
       if (
@@ -2330,22 +2342,23 @@ function credentialChanges(
     .filter((config) => {
       const old = before.get(config.runtimeId);
       if (old === undefined) return false;
+      const loopbackAccountRunnerPortRotated =
+        old.transport === "account-runner" &&
+        config.transport === "account-runner" &&
+        old.secret === config.secret &&
+        isLoopbackAccountRunnerBaseUrl(old.baseUrl) &&
+        isLoopbackAccountRunnerBaseUrl(config.baseUrl) &&
+        old.baseUrl !== config.baseUrl;
+      // Ephemeral loopback Account Runner port + runnerToken changes across Runner restarts are
+      // resolved dynamically per turn by AccountRunnerModel + HomeBackedProviderConfigStore and do
+      // not need a Build rebuild. Same-port token rotations or secret/non-loopback changes still rebuild.
+      if (loopbackAccountRunnerPortRotated) return false;
       const secretOrTransportChanged =
         old.secret !== config.secret ||
         old.runnerToken !== config.runnerToken ||
         old.transport !== config.transport;
       if (secretOrTransportChanged) return true;
       if (old.baseUrl === config.baseUrl) return false;
-      // Ephemeral loopback Account Runner port changes across Runner restarts are resolved dynamically
-      // per turn by AccountRunnerModel + HomeBackedProviderConfigStore and do not need a Build rebuild.
-      if (
-        old.transport === "account-runner" &&
-        config.transport === "account-runner" &&
-        isLoopbackAccountRunnerBaseUrl(old.baseUrl) &&
-        isLoopbackAccountRunnerBaseUrl(config.baseUrl)
-      ) {
-        return false;
-      }
       return true;
     })
     .map((config) => ({ runtimeId: config.runtimeId, providerId: config.providerId }));
@@ -2435,6 +2448,13 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
   response.statusCode = status;
   response.setHeader("Content-Type", "application/json; charset=utf-8");
   response.end(JSON.stringify(value));
+}
+
+function sendPreencodedJson(response: ServerResponse, status: number, body: Buffer): void {
+  response.statusCode = status;
+  response.setHeader("Content-Type", "application/json; charset=utf-8");
+  response.setHeader("Content-Length", body.byteLength);
+  response.end(body);
 }
 
 async function readRawBytes(request: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Uint8Array> {

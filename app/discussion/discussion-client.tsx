@@ -440,6 +440,7 @@ function DiscussionPageInner() {
   const notifiedRef = useRef(false);
   const streamingRef = useRef<Map<string, string>>(new Map());
   const nativeTranscriptRef = useRef<NativeBuildTranscriptAttachment | null>(null);
+  const nativeEventsRef = useRef<{ runId: string; cursor: number; events: NativeBuildEvent[] } | null>(null);
   const nativeAttachmentControllerRef = useRef<{ wake: () => void } | null>(null);
   const noteDeliveryIdentityRef = useRef<BuildGuidanceDeliveryIdentity | null>(null);
   const discussionRef = useRef<Discussion | null>(discussion);
@@ -965,6 +966,7 @@ function DiscussionPageInner() {
     const discoveryController = new AbortController();
     requestNotificationPermission();
     nativeTranscriptRef.current = null;
+    nativeEventsRef.current = null;
     setDiscussion(null);
     setStatus("loading");
     setNotFoundRunnerBuilds([]);
@@ -1330,6 +1332,9 @@ function DiscussionPageInner() {
         const cursor = nativeTranscriptRef.current?.runId === runId
           ? nativeTranscriptRef.current.cursor
           : 0;
+        const eventsCursor = nativeEventsRef.current?.runId === runId
+          ? nativeEventsRef.current.cursor
+          : 0;
         // Observability is a large safety/audit snapshot (scanning durable process records on long builds);
         // like files, it loads in the background so it never holds back initial run status, tasks, or model badges.
         const observability = cachedObservability?.runId === runId ? cachedObservability.value : null;
@@ -1357,7 +1362,7 @@ function DiscussionPageInner() {
             getNativeBuild(connection, runId),
             getNativeBuildUsage(connection, runId),
             getNativeRun(connection, runId),
-            getNativeBuildEvents(connection, runId, 0),
+            getNativeBuildEvents(connection, runId, eventsCursor),
             getNativeBuildTranscript(connection, runId, cursor),
             // Checkouts, installs and checks run for minutes with no event; show them as they run.
             getNativeBuildActivity(connection, runId).catch(() => [] as NativeBuildActivity[]),
@@ -1452,9 +1457,21 @@ function DiscussionPageInner() {
         setNativeRunPermissionProfile(run.permissionProfile);
         if (observability) setNativeObservability(observability);
         setNativeActivity(activity);
-        setNativeEvents(events);
+        const priorEvents = nativeEventsRef.current?.runId === runId ? nativeEventsRef.current.events : [];
+        const mergedEvents = events.length === 0 && nativeEventsRef.current?.runId === runId
+          ? priorEvents
+          : (() => {
+              const bySeq = new Map<number, NativeBuildEvent>();
+              for (const ev of priorEvents) bySeq.set(ev.sequence, ev);
+              for (const ev of events) bySeq.set(ev.sequence, ev);
+              return [...bySeq.values()].sort((a, b) => a.sequence - b.sequence);
+            })();
+        const nextEventsCursor = mergedEvents.length > 0 ? mergedEvents[mergedEvents.length - 1]!.sequence : 0;
+        const eventsChanged = mergedEvents !== priorEvents || nativeEventsRef.current?.runId !== runId;
+        nativeEventsRef.current = { runId, cursor: nextEventsCursor, events: mergedEvents };
+        if (eventsChanged) setNativeEvents(mergedEvents);
         // CLI workers (CW9): each recorded CLI run, with the Runner's re-runs of the checks it reported.
-        setNativeCliAttempts(cliAttemptViews(events, {
+        setNativeCliAttempts(cliAttemptViews(mergedEvents, {
           taskTitles: Object.fromEntries(Object.values(projection.tasks).map((task) => [task.id, task.objective])),
           evidence: observability?.evidence,
         }));
@@ -1691,6 +1708,7 @@ function DiscussionPageInner() {
     setNativeProjection(null);
     setNativeRunPermissionProfile(null);
     nativeTranscriptRef.current = null;
+    nativeEventsRef.current = null;
     setNativeTranscript(null);
     setNativeFiles(null);
     setBuildContextState(EMPTY_BUILD_CONTEXT_PANEL_STATE);
@@ -1778,6 +1796,7 @@ function DiscussionPageInner() {
     setNativeProjection(null);
     setNativeRunPermissionProfile(null);
     nativeTranscriptRef.current = null;
+    nativeEventsRef.current = null;
     setNativeTranscript(null);
     setNativeFiles(null);
     startedRef.current = false;

@@ -68,6 +68,9 @@ export interface NativeBuildRuntimeHandle {
   /** A durable terminal projection with no mutable runtime authority. */
   historical?: true;
   usage(): NativeBuildUsageProjection;
+  projectionJson?(): Buffer;
+  usageJson?(): Buffer;
+  eventsJson?(afterSequence?: number): Buffer;
   observability(): Promise<BuildObservabilitySnapshot>;
   /** Recorded context packs shown to models; empty when the handle has no store. */
   contextManifests?(): import("./context-manifest-store.js").ContextManifest[];
@@ -464,8 +467,26 @@ export class NativeBuildManager implements BuildControlPlane {
     return this.require(runId).runtime.projection();
   }
 
+  projectionJson(runId: string): Buffer {
+    const handle = this.require(runId);
+    if (handle.projectionJson) return handle.projectionJson();
+    return Buffer.from(JSON.stringify(handle.runtime.projection()), "utf8");
+  }
+
   usage(runId: string): NativeBuildUsageProjection {
     return this.require(runId).usage();
+  }
+
+  usageJson(runId: string): Buffer {
+    const handle = this.require(runId);
+    if (handle.usageJson) return handle.usageJson();
+    return Buffer.from(JSON.stringify(handle.usage()), "utf8");
+  }
+
+  eventsJson(runId: string, afterSequence = 0): Buffer {
+    const handle = this.require(runId);
+    if (handle.eventsJson) return handle.eventsJson(afterSequence);
+    return Buffer.from(JSON.stringify(handle.runtime.events(afterSequence)), "utf8");
   }
 
   async observability(runId: string): Promise<BuildObservabilitySnapshot> {

@@ -21,7 +21,11 @@ import type {
 
 export interface BuildControlPlane {
   projection(runId: string): SchedulerProjection;
+  /** Optional pre-encoded UTF-8 JSON for HTTP polling (`GET /build`) without cloning multi-MB state. */
+  projectionJson?(runId: string): Buffer;
   usage(runId: string): NativeBuildUsageProjection;
+  /** Optional pre-encoded UTF-8 JSON for HTTP polling (`GET /build/usage`). */
+  usageJson?(runId: string): Buffer;
   observability(runId: string): Promise<BuildObservabilitySnapshot>;
   contextManifests?(runId: string): import("./context-manifest-store.js").ContextManifest[];
   /** Runner steps in progress outside model turns (checkouts, installs, checks). */
@@ -29,6 +33,8 @@ export interface BuildControlPlane {
   transcript(runId: string, afterSequence?: number): Promise<BuildTranscriptPage>;
   files(runId: string): Promise<IntegrationFileSnapshot>;
   events(runId: string, afterSequence?: number): SchedulerEvent[];
+  /** Optional pre-encoded UTF-8 JSON for HTTP polling (`GET /build/events`). */
+  eventsJson?(runId: string, afterSequence?: number): Buffer;
   step(runId: string): Promise<BuildStepResult>;
   runUntilBlocked(runId: string, maxSteps?: number): Promise<BuildStepResult>;
   activate(runId: string): void;

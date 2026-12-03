@@ -2797,7 +2797,25 @@ export class NativeBuildFactory {
     let closed = false;
     let closing: Promise<void> | undefined;
     let observabilityInFlight: Promise<BuildObservabilitySnapshot> | undefined;
+    let cachedProjectionJson: { projection: SchedulerProjection; body: Buffer } | undefined;
+    let cachedEventsAllJson: { events: readonly SchedulerEvent[]; body: Buffer } | undefined;
+    let cachedUsageJson: { lastSequence: number; healthKey: string; body: Buffer } | undefined;
+    const EMPTY_JSON_ARRAY = Buffer.from("[]", "utf8");
     const toolCallSummarizer = createIncrementalToolCallSummarizer(ledger, spec.runId);
+    const computeUsage = () => {
+      const budget = budgetLedger.readonlySnapshot(spec.runId);
+      return {
+        ...compactBudgetForWire(budget),
+        attributedModelReservationCount: Object.values(budget.reservations).filter(
+          (reservation) => reservation.kind === "model" && reservation.attribution
+        ).length,
+        models: projectNativeModelUsage({
+          budget,
+          runtimes: modelUsageRuntimes,
+          providerHealth: health.snapshot(),
+        }),
+      };
+    };
     return {
       runtime,
       processRecovery,
@@ -2814,9 +2832,50 @@ export class NativeBuildFactory {
               targetRevision,
             ),
         }),
-      usage: () => {
+      usage: computeUsage,
+      projectionJson: () => {
+        const snap = schedulerStore.readRunSnapshot?.(spec.runId);
+        const projection = snap?.projection ?? runtime.projection();
+        if (cachedProjectionJson && cachedProjectionJson.projection === projection) {
+          return cachedProjectionJson.body;
+        }
+        const body = Buffer.from(JSON.stringify(projection), "utf8");
+        cachedProjectionJson = { projection, body };
+        return body;
+      },
+      eventsJson: (afterSequence = 0) => {
+        const snap = schedulerStore.readRunSnapshot?.(spec.runId);
+        if (!snap) {
+          return Buffer.from(JSON.stringify(runtime.events(afterSequence)), "utf8");
+        }
+        const events = snap.events;
+        const lastSeq = events.length > 0 ? events[events.length - 1]!.sequence : 0;
+        if (afterSequence >= lastSeq) return EMPTY_JSON_ARRAY;
+        if (afterSequence <= 0) {
+          if (cachedEventsAllJson && cachedEventsAllJson.events === events) {
+            return cachedEventsAllJson.body;
+          }
+          const body = Buffer.from(JSON.stringify(events), "utf8");
+          cachedEventsAllJson = { events, body };
+          return body;
+        }
+        const filtered = events.filter((event) => event.sequence > afterSequence);
+        return filtered.length === 0 ? EMPTY_JSON_ARRAY : Buffer.from(JSON.stringify(filtered), "utf8");
+      },
+      usageJson: () => {
         const budget = budgetLedger.readonlySnapshot(spec.runId);
-        return {
+        const healthSnapshot = health.snapshot();
+        const healthKey = healthSnapshot
+          .map((item) => `${item.providerId}:${item.status}:${item.consecutiveFailures}:${item.cooldownUntil ?? ""}:${item.updatedAt}`)
+          .join("|");
+        if (
+          cachedUsageJson &&
+          cachedUsageJson.lastSequence === budget.lastSequence &&
+          cachedUsageJson.healthKey === healthKey
+        ) {
+          return cachedUsageJson.body;
+        }
+        const payload = {
           ...compactBudgetForWire(budget),
           attributedModelReservationCount: Object.values(budget.reservations).filter(
             (reservation) => reservation.kind === "model" && reservation.attribution
@@ -2824,9 +2883,12 @@ export class NativeBuildFactory {
           models: projectNativeModelUsage({
             budget,
             runtimes: modelUsageRuntimes,
-            providerHealth: health.snapshot(),
+            providerHealth: healthSnapshot,
           }),
         };
+        const body = Buffer.from(JSON.stringify(payload), "utf8");
+        cachedUsageJson = { lastSequence: budget.lastSequence, healthKey, body };
+        return body;
       },
       // CLI workers §3.4 (CW3), CWD-4: a passing Settings test ends this provider's cooldown in the live registry
       // the routers read, and records it durably, so a resume or a restart reads the same health.
