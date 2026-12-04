@@ -15,6 +15,7 @@ import {
   type DeliveryBoundaryDriver,
   type IntegrationRuntimeDriver,
 } from "../src/build-runtime.js";
+import { cliAttemptSubmissionSummary } from "../src/delivery-execution.js";
 import { inspectEncodingDelta } from "../src/encoding-safety.js";
 import {
   NativeDeliverableReviewRuntime,
@@ -504,4 +505,59 @@ test("kernel refuses an empty changed-file list for a submission whose diff is n
   } finally {
     harness.close();
   }
+});
+
+test("cliAttemptSubmissionSummary resolves completed CLI worker summary and fails closed otherwise", () => {
+  const mkEvent = (sequence: number, payload: Record<string, unknown>) => ({
+    sequence,
+    eventId: `ev-${sequence}`,
+    runId: RUN_ID,
+    type: "worker.cli_attempt_recorded" as const,
+    occurredAt: "2026-12-04T03:39:25.716Z",
+    actor: { role: "runner" as const, id: "native-worker-driver" },
+    idempotencyKey: `cli-${sequence}`,
+    payload,
+  });
+  const basePayload = {
+    version: 1,
+    taskId: "T-DX2-SNAPSHOT",
+    attempt: 6,
+    workerId: "worker_T-DX2-SNAPSHOT_6",
+    sessionId: "worker:run:T-DX2-SNAPSHOT:6",
+    runtimeId: "agy:gemini-4-hydrogen-high",
+    providerId: "agy",
+    cliVersion: "1.5.23",
+    model: "gemini-4-hydrogen-high",
+    exitCode: null,
+    collected: true,
+    outcome: "done",
+    summary: "Implemented owner-dead recovery snapshot finalization.",
+  };
+
+  // Non-done outcomes and mismatched attempt/session/task must not be accepted.
+  assert.equal(
+    cliAttemptSubmissionSummary(
+      [
+        mkEvent(1, { ...basePayload, outcome: "stopped", summary: "timed out" }),
+        mkEvent(2, { ...basePayload, attempt: 5, sessionId: "worker:run:T-DX2-SNAPSHOT:5" }),
+        mkEvent(3, { ...basePayload, taskId: "OTHER" }),
+        mkEvent(4, { ...basePayload, summary: "   " }),
+      ],
+      { taskId: "T-DX2-SNAPSHOT", attempt: 6, sessionId: "worker:run:T-DX2-SNAPSHOT:6" },
+    ),
+    undefined,
+  );
+
+  // Matching completed CLI attempt resolves cleanly and prefers the latest matching done record.
+  assert.equal(
+    cliAttemptSubmissionSummary(
+      [
+        mkEvent(1, { ...basePayload, summary: "First pass summary." }),
+        mkEvent(2, { ...basePayload, outcome: "failure", failureKind: "provider_error", summary: "ignored failure" }),
+        mkEvent(3, { ...basePayload, summary: "Final verified summary." }),
+      ],
+      { taskId: "T-DX2-SNAPSHOT", attempt: 6, sessionId: "worker:run:T-DX2-SNAPSHOT:6" },
+    ),
+    "agy worker reports: Final verified summary.",
+  );
 });

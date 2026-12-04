@@ -37,6 +37,7 @@ import {
 } from "./budget-ledger.js";
 import { ArtifactStore } from "./artifact-store.js";
 import {
+  cliAttemptSubmissionSummary,
   createDeliveryBoundaryDriver,
   createDeliveryDepthRunner,
   createDeliveryWorkspaceSlot,
@@ -1886,17 +1887,25 @@ export class NativeBuildFactory {
       if (!task) throw new Error(`Unknown task ${taskId}.`);
       const author = currentWorkerAuthor(projection, task);
       if (!author) throw new Error(`Task ${taskId} has no recorded author runtime.`);
-      const session = await sessions.load(resolveWorkerSessionId(
+      const sessionId = resolveWorkerSessionId(
         spec.runId,
         task.id,
         task.attempt,
         task.assignedWorkerId ?? standardWorkerId(task.id, task.attempt),
         projection.runtime.workerAssignments[`${task.id}:${task.attempt}`]?.sessionId,
-      ));
+      );
+      const session = await sessions.load(sessionId);
       if (!session.changeSet || session.changeSet.id !== task.changeSetId) {
         throw new Error(`Submitted change set ${task.changeSetId} is unavailable.`);
       }
-      const summary = submitTaskSummary(session.checkpoint?.messages ?? []);
+      const summary =
+        submitTaskSummary(session.checkpoint?.messages ?? []) ??
+        cliAttemptSubmissionSummary(
+          schedulerStore.readRunSnapshot
+            ? schedulerStore.readRunSnapshot(spec.runId).events
+            : schedulerStore.readRun(spec.runId),
+          { taskId: task.id, attempt: task.attempt, sessionId },
+        );
       if (!summary) throw new Error(`Task ${taskId} submit_task summary is not in its durable session.`);
       return { changeSet: session.changeSet, summary, authorRuntimeId: author };
     };

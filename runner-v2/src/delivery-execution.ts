@@ -47,7 +47,11 @@ import type { BudgetLedger } from "./budget-ledger.js";
 import { recordValidationBoundarySegment } from "./validation-budget.js";
 import { planLanguageTestReport } from "./language-execution-profile.js";
 import { isDirectNodeTestCommand } from "./flaky-rerun.js";
-import { effectiveTestIntegrityException, readyPlanIdentity, type SchedulerProjection } from "./scheduler-store.js";
+import {
+  CLI_ATTEMPT_RECORDED_EVENT_TYPE,
+  parseCliAttemptRecord,
+} from "./cli-worker-attempt-record.js";
+import { effectiveTestIntegrityException, readyPlanIdentity, type SchedulerEvent, type SchedulerProjection } from "./scheduler-store.js";
 import { inspectTestIntegrityPin } from "./test-integrity-profile.js";
 import { testIntegrityBaselineFindings, assertNoConfiguredTestSuite, executedTestCount, testIntegrityPinDigest, testIntegrityExceptionMatches, unresolvedTestIntegrityFindings } from "./test-integrity.js";
 import type { TestIntegrityBaselineInput, TestIntegrityBoundary } from "./test-integrity-contracts.js";
@@ -192,6 +196,40 @@ export function submitTaskSummary(messages: readonly { role: string; content: un
       if (block.type !== "tool_call" || block.name !== "submit_task") continue;
       const args = block.arguments as { summary?: unknown } | undefined;
       if (typeof args?.summary === "string" && args.summary.trim()) summary = args.summary.trim();
+    }
+  }
+  return summary;
+}
+
+/**
+ * The last durable `worker.cli_attempt_recorded` summary for a CLI worker's completed submission.
+ * CLI workers submit through `cli-worker-runtime.ts` (`sessions.submit`) rather than an agent-loop
+ * `submit_task` tool checkpoint, so their durable worker claim lives on `worker.cli_attempt_recorded`.
+ */
+export function cliAttemptSubmissionSummary(
+  events: readonly SchedulerEvent[],
+  target: { readonly taskId: string; readonly attempt: number; readonly sessionId: string },
+): string | undefined {
+  let summary: string | undefined;
+  for (const event of events) {
+    if (event.type !== CLI_ATTEMPT_RECORDED_EVENT_TYPE) continue;
+    let record: ReturnType<typeof parseCliAttemptRecord>;
+    try {
+      record = parseCliAttemptRecord(event.payload);
+    } catch {
+      continue;
+    }
+    if (
+      record.taskId !== target.taskId ||
+      record.attempt !== target.attempt ||
+      record.sessionId !== target.sessionId ||
+      record.outcome !== "done"
+    ) {
+      continue;
+    }
+    const trimmed = record.summary?.trim();
+    if (trimmed) {
+      summary = `${record.providerId} worker reports: ${trimmed}`;
     }
   }
   return summary;
