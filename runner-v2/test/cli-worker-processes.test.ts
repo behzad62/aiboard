@@ -392,6 +392,16 @@ test("a free probe whose live reads skipped its start is read again once it exit
   assert.deepEqual(running.rewinds, []);
   assert.equal(running.result.modelsSource, "catalog");
 
+  // A complete-looking JSON response is still untrusted when a durable output loss was reported.
+  const lossy = await check({ live: exited(list, { lost: ["spill_root_invalid"] }) });
+  assert.deepEqual(lossy.rewinds, []);
+  assert.equal(lossy.result.modelsSource, "catalog");
+
+  // A successful-looking rewind must not hide loss in the finalized record.
+  const lossyRewind = await check({ live: exited(tail, { gap: true }), whole: exited(list, { lost: ["spill_root_invalid"] }) });
+  assert.deepEqual(lossyRewind.rewinds, ["debug models"]);
+  assert.equal(lossyRewind.result.modelsSource, "catalog");
+
   // No gap: read once, as before.
   const whole = await check({ live: exited(list) });
   assert.deepEqual(whole.rewinds, []);

@@ -358,7 +358,7 @@ test("startup reads a bounded slice at once and recovers the rest in the backgro
   const f = fixture();
   try {
     const ids = ["process_a", "process_b", "process_c", "process_d", "process_e"];
-    for (const processId of ids) f.write({ processId, spare: "unclaimed", supervisorStatus: "missing" });
+    for (const processId of ids) f.write({ processId, spare: "unclaimed", supervisorStatus: "missing", released: false });
     const host = f.host({ maxRecordScan: 2 });
     const remaining = () => ids.filter((processId) => f.present(processId).record);
     assert.deepEqual(remaining(), ["process_c", "process_d", "process_e"], "the constructor reads only the first two records");
@@ -372,7 +372,7 @@ test("a previous Runner's claim-window spare past the startup slice still gets i
   try {
     f.write({ processId: "process_a_call", released: false });
     f.write({ processId: "process_b_call", released: false });
-    f.write({ processId: "process_c_claim", spare: "claim-window", supervisorStatus: "missing" });
+    f.write({ processId: "process_c_claim", spare: "claim-window", supervisorStatus: "missing", released: false });
     const host = f.host({ maxRecordScan: 1 });
     await (host as unknown as { startupRecovery?: Promise<void> }).startupRecovery;
     const record = JSON.parse(readFileSync(join(f.root, "process_c_claim.json"), "utf8")) as { spareReapedAt?: unknown };

@@ -181,9 +181,9 @@ async function fixture(h: Harness, browser: "chromium" | null, onClose: (close: 
   // CW6's seam, stubbed with the real run_evidence_command as the assigned worker: a re-run whose exit is not 0 links
   // nothing, and a browser check without a browser is not run.
   const rerun: CliCheckRerunner = async ({ owner, workspace, attempt, result, browserUnavailable }) => {
-    // Without the run's git context: its working-tree captures cost about 10 s per call in a Linux container, and the
-    // re-run itself is the same one-shot command as the owner either way.
-    const [tool] = createEvidenceTools({ store: h.evidence, artifacts: h.artifacts, taskId: TASK, attempt, execution: run.commandExecution });
+    // Evidence must prove the current worktree before and after each real check.
+    // Use the fixture's actual Git repository, not an unknown or fabricated tree identity.
+    const [tool] = createEvidenceTools({ store: h.evidence, artifacts: h.artifacts, taskId: TASK, attempt, execution: run.commandExecution, git: { ...asyncFixtureGitContext("full", run.commandExecution), workingTreeForCall: (_context, cwd) => captureWorkingTreeIdentity(cwd, join(h.state, "tree-index"), runGitAsync) } });
     const links: Awaited<ReturnType<CliCheckRerunner>>["criterionEvidenceLinks"] = [];
     const notRun: { what: string; why: string }[] = [];
     for (const check of result.checks) {
