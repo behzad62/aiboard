@@ -1582,16 +1582,46 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       // settled, so no launch of it is in flight to race; a later launch of the run clears the mark itself anyway.
       this.retiredSpareRuns.delete(closedRun.runId);
       const seen = new Set<string>();
+      // Snapshot the existing record/folder names in stateDirectory once so a large run with
+      // tens of thousands of already-retired released records skips absent entries in memory
+      // instead of issuing 100k+ ENOENT filesystem probes during shutdown. Fall back to
+      // checking every entry if the directory cannot be listed.
+      let presentLower: Set<string> | undefined;
+      try {
+        presentLower = new Set<string>();
+        for (const name of readdirSync(this.stateDirectory)) {
+          const lower = name.toLowerCase();
+          presentLower.add(lower.endsWith(".json") ? lower.slice(0, -5) : lower);
+        }
+      } catch {
+        presentLower = undefined;
+      }
       // First every named record is proven and marked, deleting those whose supervisor is already gone; then the ones
       // still held wait together under one deadline for the pass, never one ceiling each. Yield to the event loop after
       // each record on disk (or a small batch of already-absent ones) so background retention never starves timers,
       // child-process exit notifications or control requests in the microtask queue.
       let waiting: WindowsJobReleasedRecord[] = [];
       let sinceYield = 0;
+      let skippedAbsent = 0;
       for (const entry of closedRun.released) {
         if (seen.has(entry.processId)) continue;
         seen.add(entry.processId);
-        const outcome = await this.retireReleasedRecord(entry, closedRun.runId);
+        if (
+          presentLower &&
+          typeof entry.processId === "string" &&
+          /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(entry.processId) &&
+          !this.records.has(entry.processId) &&
+          !this.retentionInFlight.has(entry.processId) &&
+          !presentLower.has(entry.processId.toLowerCase())
+        ) {
+          skippedAbsent += 1;
+          if (skippedAbsent >= 4096) {
+            skippedAbsent = 0;
+            await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+          }
+          continue;
+        }
+        const outcome = await this.retireReleasedRecord(entry, closedRun.runId, false);
         if (outcome === "deleted") deleted += 1;
         else if (outcome === "kept") kept += 1;
         else if (outcome === "supervisor_alive") waiting.push(entry);
@@ -1607,7 +1637,7 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
         const still: WindowsJobReleasedRecord[] = [];
         let pollSinceYield = 0;
         for (const entry of waiting) {
-          const outcome = await this.retireReleasedRecord(entry, closedRun.runId);
+          const outcome = await this.retireReleasedRecord(entry, closedRun.runId, true);
           if (outcome === "deleted") deleted += 1;
           else if (outcome === "kept") kept += 1;
           else if (outcome === "supervisor_alive") still.push(entry);
@@ -1633,7 +1663,11 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
    * durably, and the folder goes before the record, so a pass that stops part way leaves a marked record that the next
    * run-end sweep reaching it finishes. Every deleted path derives from the validated process id, never from a path the record holds.
    */
-  private async retireReleasedRecord(named: WindowsJobReleasedRecord, runId: string): Promise<"deleted" | "absent" | "kept" | "supervisor_alive"> {
+  private async retireReleasedRecord(
+    named: WindowsJobReleasedRecord,
+    runId: string,
+    allowWaitIfAlreadyMarked = false,
+  ): Promise<"deleted" | "absent" | "kept" | "supervisor_alive"> {
     const processId = named.processId;
     // One pass per record at a time: a second pass (a re-bound run closing while the first still runs) keeps it.
     if (this.retentionInFlight.has(processId)) return "kept";
@@ -1655,8 +1689,12 @@ export class AuthenticatedWindowsJobProcessHost implements WindowsJobProcessHost
       }
       // The supervisor holds the output logs until it exits. Still alive (or a reused PID): the record stays marked,
       // and the pass's shared wait or a later sweep finishes it. No process is ever signalled; the PID only gates
-      // deletion, never a stop.
-      if (!supervisorGone(candidate.supervisor.supervisorPid)) return "supervisor_alive";
+      // deletion, never a stop. A record that was already marked in an earlier pass (for example, a reused Windows
+      // PID from hours earlier) is deleted immediately if the PID is now gone, and otherwise kept without re-entering
+      // the full exit wait on every subsequent shutdown.
+      if (!supervisorGone(candidate.supervisor.supervisorPid)) {
+        return proven && !allowWaitIfAlreadyMarked ? "kept" : "supervisor_alive";
+      }
       removeRetiredProcessFolder(this.containedProcessPath(processId, ""));
       rmSync(this.containedProcessPath(processId, ".json"), { force: true });
       this.records.delete(processId);
@@ -2726,32 +2764,52 @@ function parseSweptProcesses(value: unknown): SweptWindowsProcess[] {
   });
 }
 
-/**
- * The stop-time escape sweep (docs/runner-v2/codex-windows-job-escape-2026-11-18.md §7): one PowerShell running the
- * Job host's `--aiboard-escape-sweep` with the Job host's own digest-pinned helper. It snapshots this user's and
- * session's processes created after `since` and ends those whose environment carries the mark, each through the
- * handle its facts were read from (ManagedProcessEscapeSweep in managed-process-job-host.ps1). Any failure (the
- * PowerShell does not start, report or finish within its ceiling, or answers with an error or a malformed report)
- * throws; the caller leaves the stop unproven.
- */
-export async function sweepMarkedWindowsProcesses(request: WindowsEscapeSweepRequest): Promise<WindowsEscapeSweepReport> {
-  if (process.platform !== "win32") throw new WindowsJobHostError("process_cleanup_unverified", "The escape sweep runs on Windows only.");
+const ESCAPE_SWEEP_BATCH_SIZE = 64;
+
+function validateEscapeSweepRequest(request: WindowsEscapeSweepRequest): {
+  readonly markName: string;
+  readonly markValue: string;
+  readonly since: string;
+  readonly injectedFault?: "query_fails" | "terminate_fails";
+} {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(request.markName) || !/^[0-9a-f]{32}$/.test(request.markValue)) {
     throw new WindowsJobHostError("process_cleanup_unverified", "The escape sweep's mark is invalid.");
   }
+  return {
+    markName: request.markName,
+    markValue: request.markValue,
+    since: fileTimeOf(request.since),
+    ...(request.injectedFault ? { injectedFault: request.injectedFault } : {}),
+  };
+}
+
+function parseEscapeSweepReport(value: unknown): WindowsEscapeSweepReport {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("report missing");
+  const parsed = value as Record<string, unknown>;
+  if (typeof parsed.settled !== "boolean" || !Number.isSafeInteger(parsed.rounds) || !Number.isSafeInteger(parsed.unqueried)) {
+    throw new Error("fields missing");
+  }
+  return Object.freeze({
+    settled: parsed.settled,
+    rounds: parsed.rounds as number,
+    ended: Object.freeze(parseSweptProcesses(parsed.ended)),
+    unended: Object.freeze(parseSweptProcesses(parsed.unended)),
+    unreadable: Object.freeze(parseSweptProcesses(parsed.unreadable)),
+    unqueried: parsed.unqueried as number,
+  });
+}
+
+async function runEscapeSweepHost(payload: Record<string, unknown>): Promise<string> {
   // As every Job host call: without the precompiled helper the script compiles the same source itself.
   const helper = await ensureJobHostHelperAssembly().catch(() => null);
   const script = join(dirname(fileURLToPath(import.meta.url)), "managed-process-job-host.ps1");
   const config = JSON.stringify({
     ...(helper ? { helperAssemblyPath: helper.path, helperAssemblySha256: helper.sha256 } : {}),
-    markName: request.markName,
-    markValue: request.markValue,
-    since: fileTimeOf(request.since),
     exitWaitMs: ESCAPE_SWEEP_EXIT_WAIT_MS,
     maxRounds: ESCAPE_SWEEP_MAX_ROUNDS,
-    ...(request.injectedFault ? { injectedFault: request.injectedFault } : {}),
+    ...payload,
   });
-  const output = await new Promise<string>((resolvePromise, rejectPromise) => {
+  return await new Promise<string>((resolvePromise, rejectPromise) => {
     let text = "";
     let ready = false;
     let settled = false;
@@ -2794,21 +2852,55 @@ export async function sweepMarkedWindowsProcesses(request: WindowsEscapeSweepReq
     child.stdin!.once("error", (error) => fail(error.message));
     child.stdin!.end(`${config}\n`);
   });
-  let parsed: Record<string, unknown>;
+}
+
+/**
+ * The stop-time escape sweep (docs/runner-v2/codex-windows-job-escape-2026-11-18.md §7): one PowerShell running the
+ * Job host's `--aiboard-escape-sweep` with the Job host's own digest-pinned helper. It snapshots this user's and
+ * session's processes created after `since` and ends those whose environment carries the mark, each through the
+ * handle its facts were read from (ManagedProcessEscapeSweep in managed-process-job-host.ps1). Any failure (the
+ * PowerShell does not start, report or finish within its ceiling, or answers with an error or a malformed report)
+ * throws; the caller leaves the stop unproven.
+ */
+export async function sweepMarkedWindowsProcesses(request: WindowsEscapeSweepRequest): Promise<WindowsEscapeSweepReport> {
+  if (process.platform !== "win32") throw new WindowsJobHostError("process_cleanup_unverified", "The escape sweep runs on Windows only.");
+  const validated = validateEscapeSweepRequest(request);
+  const output = await runEscapeSweepHost(validated);
   try {
-    parsed = JSON.parse(output) as Record<string, unknown>;
-    if (typeof parsed.settled !== "boolean" || !Number.isSafeInteger(parsed.rounds) || !Number.isSafeInteger(parsed.unqueried)) throw new Error("fields missing");
-    return Object.freeze({
-      settled: parsed.settled,
-      rounds: parsed.rounds as number,
-      ended: Object.freeze(parseSweptProcesses(parsed.ended)),
-      unended: Object.freeze(parseSweptProcesses(parsed.unended)),
-      unreadable: Object.freeze(parseSweptProcesses(parsed.unreadable)),
-      unqueried: parsed.unqueried as number,
-    });
+    return parseEscapeSweepReport(JSON.parse(output));
   } catch (error) {
     throw new WindowsJobHostError("process_cleanup_unverified", `The escape sweep's report is malformed: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+/**
+ * Runs multiple stop-time escape sweeps through the same single `--aiboard-escape-sweep` host entrypoint in bounded
+ * chunks so closing a run with many pending marks pays PowerShell + helper startup once per chunk instead of once per
+ * mark. Every mark still executes the exact same `ManagedProcessEscapeSweep.Sweep` check and fails closed on any error
+ * or malformed report.
+ */
+export async function sweepMarkedWindowsProcessesBatch(
+  requests: readonly WindowsEscapeSweepRequest[],
+): Promise<readonly WindowsEscapeSweepReport[]> {
+  if (requests.length === 0) return Object.freeze([]);
+  if (requests.length === 1) return Object.freeze([await sweepMarkedWindowsProcesses(requests[0]!)]);
+  if (process.platform !== "win32") throw new WindowsJobHostError("process_cleanup_unverified", "The escape sweep runs on Windows only.");
+  const validated = requests.map(validateEscapeSweepRequest);
+  const reports: WindowsEscapeSweepReport[] = [];
+  for (let offset = 0; offset < validated.length; offset += ESCAPE_SWEEP_BATCH_SIZE) {
+    const chunk = validated.slice(offset, offset + ESCAPE_SWEEP_BATCH_SIZE);
+    const output = await runEscapeSweepHost({ requests: chunk });
+    try {
+      const parsed = JSON.parse(output) as unknown;
+      if (!Array.isArray(parsed) || parsed.length !== chunk.length) {
+        throw new Error(`expected ${chunk.length} reports`);
+      }
+      for (const item of parsed) reports.push(parseEscapeSweepReport(item));
+    } catch (error) {
+      throw new WindowsJobHostError("process_cleanup_unverified", `The escape sweep's report is malformed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return Object.freeze(reports);
 }
 
 export function createWindowsJobProcessHost(options: WindowsJobProcessHostOptions): WindowsJobProcessHost {

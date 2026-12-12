@@ -23,6 +23,8 @@ import {
 import type { ProviderFailure } from "./provider-health.js";
 import { publishLiveModelOutput } from "./live-model-output.js";
 import { lifecycleEventResult } from "./lifecycle-receipt.js";
+import type { EvidenceRecord } from "./evidence-store.js";
+import { redactSensitiveText } from "./sensitive-redaction.js";
 import type { SchedulerEvent } from "./scheduler-store.js";
 
 export type AgentSuspensionReason =
@@ -874,7 +876,18 @@ function stubSettledBulk(messages: readonly AgentMessage[]): AgentMessage[] {
       const result = message.content as ToolResult;
       let changed = false;
       const content = (result.content ?? []).map((block) => {
-        if (block.type !== "json" || !isEchoedEvent(block.value)) return block;
+        if (block.type !== "json") return block;
+        // Checkpoints written by older runners can still hold the internal command reuse result.
+        const value = block.value;
+        if (result.toolName === "run_evidence_command" && value && typeof value === "object" && "fact" in value) {
+          const fact = value.fact;
+          if (fact && typeof fact === "object" && "kind" in fact && fact.kind === "command" && "executionSnapshot" in fact) {
+            const { executionSnapshot: _snapshot, ...visibleFact } = fact;
+            changed = true;
+            return { ...block, value: { ...value, fact: visibleFact } };
+          }
+        }
+        if (!isEchoedEvent(block.value)) return block;
         if (Buffer.byteLength(JSON.stringify(block.value)) <= SETTLED_BULK_STUB_BYTES) return block;
         changed = true;
         return { ...block, value: lifecycleEventResult(block.value) };
@@ -1719,6 +1732,7 @@ function historyFact(message: AgentMessage): Record<string, unknown> {
     typeof message.content === "object" &&
     !Array.isArray(message.content)
   ) {
+    const commandEvidence = compactInspectedCommand(message.content);
     return {
       id: message.id,
       role: message.role,
@@ -1733,9 +1747,37 @@ function historyFact(message: AgentMessage): Record<string, unknown> {
         .filter((block) => block.type === "text")
         .map((block) => block.type === "text" ? block.text.slice(0, 256) : "")
         .join("\n"),
+      ...(commandEvidence ? { commandEvidence } : {}),
     };
   }
   return { id: message.id, role: message.role };
+}
+
+/** Keep enough of an already inspected command to identify and use its durable result. */
+function compactInspectedCommand(result: ToolResult): Record<string, unknown> | undefined {
+  if (result.toolName !== "inspect_evidence" || result.isError) return undefined;
+  const rows = result.content.find((block) => block.type === "json")?.value;
+  if (!Array.isArray(rows) || rows.length !== 1) return undefined;
+  const record = rows[0] as Partial<EvidenceRecord> | null | undefined;
+  const fact = record?.fact;
+  if (typeof record?.id !== "string" || !/^evidence_[a-f0-9]{64}$/.test(record.id) ||
+      fact?.kind !== "command" || typeof fact.label !== "string" ||
+      (fact.exitCode !== null && !Number.isInteger(fact.exitCode))) return undefined;
+  const tree = fact.workingTreeIdentity;
+  return {
+    evidenceId: record.id,
+    label: redactSensitiveText(fact.label, 160),
+    exitCode: fact.exitCode,
+    ...(fact.timedOut ? { timedOut: true } : {}),
+    ...(fact.cancelled ? { cancelled: true } : {}),
+    ...(typeof fact.signal === "string" ? { signal: fact.signal.slice(0, 32) } : {}),
+    ...(fact.reused_from && /^evidence_[a-f0-9]{64}$/.test(fact.reused_from) ? { reusedFrom: fact.reused_from } : {}),
+    ...(fact.outputTruncated || fact.outputLossy ? { outputIncomplete: true } : {}),
+    ...(fact.cleanup?.state ? { cleanup: fact.cleanup.state } : {}),
+    ...(tree?.status === "known" && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(tree.treeId) ? { workingTreeId: tree.treeId } : {}),
+    ...(/^[a-f0-9]{64}$/.test(fact.stdoutArtifactHash) ? { stdoutArtifactHash: fact.stdoutArtifactHash } : {}),
+    ...(/^[a-f0-9]{64}$/.test(fact.stderrArtifactHash) ? { stderrArtifactHash: fact.stderrArtifactHash } : {}),
+  };
 }
 
 function boundedToolArguments(

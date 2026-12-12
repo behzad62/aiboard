@@ -68,7 +68,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     /\b(?:per[-_ ]?(?:minute|second)|(?:tokens|requests)\s+per\s+(?:minute|second)|tpm|rpm)\b/i.test(
       message
     ) &&
-    !/\b(?:limit\s*:\s*0|per[-_ ]?(?:day|week|month)|daily|weekly|monthly|no credits remaining|credits (?:are )?depleted|prepayment credits|insufficient (?:credits|balance|funds)|credit balance|requires more credits|can only afford \d+)\b/i.test(
+    !/\b(?:limit\s*:\s*0|per[-_ ]?(?:day|week|month)|daily|weekly|monthly|no credits remaining|credits (?:are )?depleted|prepayment credits|insufficient (?:credits|balance|funds)|credits? balance|requires more credits|can only afford \d+)\b/i.test(
       message
     );
   let kind: ProviderFailureKind;
@@ -83,7 +83,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
     /usage limit(?: has been)? (?:reached|exceeded)|quota (?:has been )?(?:reached|exceeded)|(?:reached|exceeded|hit)\b[^.\n]{0,80}\b(?:usage|quota)\s+limit/i.test(
       message
     ) ||
-    /no credits remaining|credits (?:are )?depleted|insufficient (?:credits|balance|funds)|credit balance is too low/i.test(
+    /no credits remaining|credits (?:are )?depleted|insufficient (?:credits|balance|funds)|credits? balance is too low/i.test(
       message
     ) ||
     // OpenRouter's key-limit refusal (HTTP 402): the key cannot cover the model's maximum output, so
@@ -124,7 +124,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
   const depletedOrMonthlyLimit =
     kind === "usage_limit" &&
     details.retryAfterMs === undefined &&
-    /monthly limit|requires more credits|can only afford \d+|credits (?:are )?depleted|no credits remaining|insufficient (?:credits|balance|funds)|credit balance is too low/i.test(
+    /monthly limit|requires more credits|can only afford \d+|credits (?:are )?depleted|no credits remaining|insufficient (?:credits|balance|funds)|credits? balance is too low/i.test(
       message
     );
   // Distinguish permanent/config-level model refusals (model not found / unsupported / no access ->

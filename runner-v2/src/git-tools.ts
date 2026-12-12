@@ -96,7 +96,7 @@ export function createGitTools(runContext?: Pick<RunGitExecutionContext, "forCal
       },
     },
     {
-      definition: definition("git.show", "Show one revision and its patch, or with path one file's content at that revision (e.g. a submitted taskRevision, which the fs tools do not show). <revision>^{tree} shows its tree id and entries, e.g. to match an evidence workingTreeIdentity.treeId.", true),
+      definition: definition("git.show", "Show one revision and its patch, or with path one file's content at that revision (e.g. a submitted taskRevision, which the fs tools do not show). Pass statOnly: true for a file-change summary or paths: [...] to scope large commit diffs to specific files. <revision>^{tree} shows its tree id and entries, e.g. to match an evidence workingTreeIdentity.treeId.", true),
       validate: objectInput,
       assessAccess: () => readAccess("git.show"),
       execute: async (input, context) => {
@@ -105,10 +105,13 @@ export function createGitTools(runContext?: Pick<RunGitExecutionContext, "forCal
         // refused twice with no hint (tunnel run).
         if (typeof revision !== "string") return invalidRevision();
         const peel = /\^\{(?:tree|commit)\}$/.exec(revision)?.[0] ?? "";
-        if (!validRevision(peel ? revision.slice(0, -peel.length) : revision) || (peel && input.path !== undefined)) {
-          return failure("invalid_revision", "Revision syntax is invalid: use a commit id, branch or tag, optionally with ~N, ^N or a ^{tree}/^{commit} suffix (no path with a suffix).");
+        if (!validRevision(peel ? revision.slice(0, -peel.length) : revision) || (peel && (input.path !== undefined || input.paths !== undefined || input.statOnly === true))) {
+          return failure("invalid_revision", "Revision syntax is invalid: use a commit id, branch or tag, optionally with ~N, ^N or a ^{tree}/^{commit} suffix (no path, paths, or statOnly with a suffix).");
         }
         if (input.path !== undefined) {
+          if (input.paths !== undefined || input.statOnly === true) {
+            return failure("invalid_input", "path cannot be combined with paths or statOnly.");
+          }
           // The Architect reviewing a submission read the user's project with fs tools and found
           // only the old scaffold (tunnel run); this reads the submitted file itself.
           if (!validRevisionPath(input.path)) return invalidRevision();
@@ -116,9 +119,19 @@ export function createGitTools(runContext?: Pick<RunGitExecutionContext, "forCal
           // LF like fs.read: a CRLF file's \r\n otherwise flows into every later argument (tunnel run).
           return { content: [{ type: "text", text: file.stdout.replace(/\r\n/g, "\n") }], isError: false };
         }
+        const paths: string[] = [];
+        if (input.paths !== undefined) {
+          if (!Array.isArray(input.paths) || input.paths.length > 50 || input.paths.some((p) => !validRevisionPath(p))) {
+            return failure("invalid_path", "paths must be an array of up to 50 valid workspace-relative paths.");
+          }
+          paths.push(...(input.paths as string[]));
+        }
+        const args = ["show", "--no-ext-diff", "--format=fuller"];
+        if (input.statOnly === true) args.push("--stat");
+        args.push(revision, "--", ...paths);
         const output = await git(
           runContext, context,
-          ["show", "--no-ext-diff", "--format=fuller", revision, "--"],
+          args,
           false,
           64 * 1024 * 1024
         );
@@ -263,7 +276,12 @@ function gitSchema(name: string): Record<string, unknown> {
       );
     case "git.show":
       return objectSchema(
-        { revision: { type: "string", minLength: 1 }, path: { type: "string", minLength: 1 } },
+        {
+          revision: { type: "string", minLength: 1 },
+          path: { type: "string", minLength: 1 },
+          statOnly: { type: "boolean" },
+          paths: { type: "array", maxItems: 50, items: { type: "string", minLength: 1 } },
+        },
         []
       );
     case "git.remotes":

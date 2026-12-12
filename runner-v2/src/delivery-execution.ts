@@ -1,7 +1,9 @@
 import type { RunActivityTracker } from "./run-activity.js";
 import { workingTreeForRunner, unknownChildEnvironment, settleWorkingTreeIdentity } from "./command-evidence-identity.js";
+import { captureInstalledWorkspaceStateDigest } from "./command-evidence-reuse.js";
 import { randomUUID, createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { release } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
@@ -14,15 +16,18 @@ import type { ArtifactStore } from "./artifact-store.js";
 import type { ChangeSet } from "./change-set.js";
 import { cloneValidationScope, validationScopesEqual } from "./validation-scope.js";
 import {
+  completedDeliveryProbe,
+  DELIVERY_MUTATION_LIMIT,
   deliveryClaimsFromSubmission,
   testsOutcome,
   type DeliveryAffectedTestsScope,
+  type DeliveryDepthCheckpoint,
   type DeliveryExecutedScope,
   type DeliveryBoundaryCheck,
   type DeliveryProbeRecord,
   type DeliveryTestReport,
 } from "./delivery-acceptance.js";
-import type { EvidenceStore, CommandEvidenceFact } from "./evidence-store.js";
+import { evidenceFactArtifactHashes, type EvidenceStore, type CommandEvidenceFact } from "./evidence-store.js";
 import type { FinalVerificationCategory, FinalVerificationPlan, VerificationNotRun } from "./final-verification-contracts.js";
 import type { CheckToolLookup } from "./check-tool-lookup.js";
 import {
@@ -1331,6 +1336,8 @@ export interface DeliveryExecutionOptions {
   runId: string;
   /** The ambient NODE_OPTIONS the audited executor passes to children. */
   ambientNodeOptions?: () => string | undefined;
+  /** Filtered ambient source for resuming the Runner's completed checks. */
+  checkpointEnvironment?: () => Readonly<Record<string, string>>;
   git: GitRunner;
   artifacts: ArtifactStore;
   evidenceStore: EvidenceStore;
@@ -1358,6 +1365,19 @@ export function createDeliveryDepthRunner(options: DeliveryExecutionOptions): De
     run: async (input) => {
       const manager = options.reviewWorkspace.current();
       if (!manager) throw new Error("High-tier review requires the task-revision checkout.");
+      const profile = await inspectFinalVerificationExecutionProfile({
+        repositoryRoot: input.workspacePath,
+        targetRevision: input.taskRevision,
+        execute: options.git,
+      });
+      if (input.checkpoint && !input.signal?.aborted) {
+        if (profile.provisioning) await manager.tryLinkCachedDependencies(profile.provisioning);
+        const inputDigest = await reviewDepthInputDigest(input, options);
+        if (inputDigest && inputDigest === input.checkpoint.inputDigest &&
+            reviewDepthEvidenceAvailable(input, options, input.checkpoint)) {
+          return { affectedTests: input.checkpoint.affectedTests, probe: input.checkpoint.probe };
+        }
+      }
       const inventory = await projectInventory(options.git, input.workspacePath);
       const selection = computeAffectedTests({
         changedFiles: [...input.changedFiles],
@@ -1367,11 +1387,6 @@ export function createDeliveryDepthRunner(options: DeliveryExecutionOptions): De
           sourceContents: inventory.sourceContents,
         },
         fullSuiteTests: inventory.fullSuiteTests,
-      });
-      const profile = await inspectFinalVerificationExecutionProfile({
-        repositoryRoot: input.workspacePath,
-        targetRevision: input.taskRevision,
-        execute: options.git,
       });
       const ambientNodeOptions = options.ambientNodeOptions?.();
       // IV-2 (EP16): review depth never serves the final candidate; explicit
@@ -1426,9 +1441,75 @@ export function createDeliveryDepthRunner(options: DeliveryExecutionOptions): De
         testCommand: tests.command ? { command: tests.command, args: tests.args } : undefined,
         clock,
       });
-      return { affectedTests, probe };
+      const inputDigest = input.signal?.aborted ? undefined : await reviewDepthInputDigest(input, options);
+      const checkpoint = inputDigest ? { inputDigest, sessionId: input.sessionId, affectedTests, probe } : undefined;
+      return {
+        affectedTests,
+        probe,
+        ...(checkpoint && reviewDepthEvidenceAvailable(input, options, checkpoint) ? { checkpointDigest: checkpoint.inputDigest } : {}),
+      };
     },
   };
+}
+
+type ReviewDepthInput = Parameters<DeliveryDepthRunner["run"]>[0];
+
+async function reviewDepthInputDigest(input: ReviewDepthInput, options: DeliveryExecutionOptions): Promise<string | undefined> {
+  const environment = options.checkpointEnvironment?.();
+  if (!input.submittedTree || !environment) return undefined;
+  const [tree, installedState] = await Promise.all([
+    workingTreeForRunner(options.git, input.workspacePath),
+    captureInstalledWorkspaceStateDigest(input.workspacePath),
+  ]);
+  if (tree.status !== "known" || tree.treeId !== input.submittedTree || !installedState) return undefined;
+  return createHash("sha256").update(JSON.stringify({
+    version: 1,
+    runId: input.runId,
+    reviewId: input.reviewId,
+    reviewer: input.reviewerRuntimeId,
+    revision: input.taskRevision,
+    tree: tree.treeId,
+    validation: options.validationMandates,
+    platform: [process.platform, process.arch, release(), process.execPath, process.version],
+    environment: Object.entries(environment).sort(([left], [right]) => left.localeCompare(right)),
+    installedState,
+  })).digest("hex");
+}
+
+function reviewDepthEvidenceAvailable(input: ReviewDepthInput, options: DeliveryExecutionOptions, checkpoint: DeliveryDepthCheckpoint): boolean {
+  const { sessionId, affectedTests, probe } = checkpoint;
+  if (affectedTests.exitCode === null || affectedTests.evidenceIds.length === 0 ||
+      !completedDeliveryProbe(probe)) return false;
+  const taskId = `delivery:${input.taskId}`;
+  const ids = [...affectedTests.evidenceIds, ...probe.evidenceIds];
+  const records = options.evidenceStore.getByIds({ runId: input.runId, taskId, ids });
+  const recordsById = new Map(records.map((record) => [record.id, record]));
+  if (ids.length !== recordsById.size) return false;
+  const tests = new Set(affectedTests.evidenceIds);
+  const lastTestId = affectedTests.evidenceIds.at(-1);
+  try {
+    const hashes = new Set<string>();
+    for (const id of ids) {
+      const row = recordsById.get(id);
+      const fact = row?.fact;
+      if (!row || row.actor.role !== "verifier" || fact?.kind !== "command" || fact.reused_from ||
+          fact.cancelled || fact.timedOut || fact.exitCode === null || fact.signal || fact.errorCode ||
+          fact.cleanup?.state !== "verified_empty" || fact.workingTreeIdentity?.status !== "known") return false;
+      if (tests.has(id)) {
+        if (row.actor.id !== "delivery-check-runtime" || !row.idempotencyKey.startsWith(`${input.reviewId}:${sessionId}:tests:`) ||
+            fact.workingTreeIdentity.treeId !== input.submittedTree ||
+            (id === lastTestId && fact.exitCode !== affectedTests.exitCode)) return false;
+      } else if (row.actor.id !== input.reviewerRuntimeId || !row.idempotencyKey.startsWith(`delivery-probe:${input.reviewId}:${sessionId}:`)) {
+        return false;
+      }
+      for (const hash of evidenceFactArtifactHashes(fact)) hashes.add(hash);
+    }
+    if (affectedTests.report.artifactHash) hashes.add(affectedTests.report.artifactHash);
+    for (const hash of hashes) options.artifacts.verifySync(hash);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const NPX_BOOLEAN_FLAGS = new Set([
@@ -1717,7 +1798,7 @@ async function runDeliveryProbe(input: {
   const result = await runBreakItProbe({
     files: filtered.files,
     affectedTestCommand: input.testCommand,
-    maxMutants: 6,
+    maxMutants: DELIVERY_MUTATION_LIMIT,
     maxMs: 5 * 60_000,
     perCommandTimeoutMs: 2 * 60_000,
     fileSystem,
@@ -1768,6 +1849,7 @@ async function runDeliveryProbe(input: {
           timedOut: executed.process.outcome === "timed_out",
           cancelled: executed.process.outcome === "cancelled",
           outputTruncated: executed.process.output.some((entry) => entry.truncated),
+          cleanup: executed.process.cleanup,
           stdoutArtifactHash: stdoutArtifact.hash,
           stderrArtifactHash: stderrArtifact.hash,
         };

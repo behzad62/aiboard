@@ -554,15 +554,28 @@ function mutantsForLine(
     }
   };
 
-  // Comparison operators (longest first to avoid overlap).
+  // Comparison operators (longest first, tracking claimed columns so `==`/`!=`
+  // never re-mutate sub-ranges of `===`/`!==`).
   const comparisons: ReadonlyArray<readonly [string, string]> = family === "python"
     ? [["==", "!="], ["!=", "=="], ["<=", "<"], [">=", ">"]]
     : [["===", "!=="], ["!==", "==="], ["==", "!="], ["!=", "=="], ["<=", "<"], [">=", ">"]];
+  const claimedComparisonCols = new Set<number>();
   for (const [from, to] of comparisons) {
     let index = line.indexOf(from);
     while (index !== -1) {
-      // Avoid mutating `<` inside `<=` etc. (handled by longest-first + span check on exact length).
-      push(index, from, to, `comparison ${from} -> ${to}`);
+      let overlaps = false;
+      for (let col = index; col < index + from.length; col += 1) {
+        if (claimedComparisonCols.has(col)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps && inSpans(index, from.length, spans)) {
+        for (let col = index; col < index + from.length; col += 1) {
+          claimedComparisonCols.add(col);
+        }
+        push(index, from, to, `comparison ${from} -> ${to}`);
+      }
       index = line.indexOf(from, index + from.length);
     }
   }

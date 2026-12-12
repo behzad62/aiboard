@@ -25,6 +25,9 @@ import {
 import type { BuildActionProtocolStatus } from "@/lib/client/build-capabilities";
 import type { BuildRunPolicy, ReasoningEffort } from "@/lib/db/schema";
 import { REASONING_OPTIONS, getReasoningLabel } from "@/lib/orchestrator/config";
+import { parseModelId } from "@/lib/providers/base";
+import { formatModelChoiceLabel } from "@/lib/providers/catalog";
+import { getProviderPickerGroupLabel, getProviderSourceLabel } from "@/lib/providers/provider-registry";
 
 export interface BuildCrewPickerModel {
   fullId: string;
@@ -160,16 +163,28 @@ function ModelSelect({
   label: string;
   placeholder?: string;
 }) {
+  const grouped = new Map<string, BuildCrewPickerModel[]>();
+  for (const model of models) {
+    const { providerId } = parseModelId(model.fullId);
+    const list = grouped.get(providerId);
+    if (list) list.push(model);
+    else grouped.set(providerId, [model]);
+  }
   return (
     <Select value={value || undefined} onValueChange={onChange} disabled={disabled}>
       <SelectTrigger id={id} aria-label={label}>
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>
-        {models.map((model) => (
-          <SelectItem key={model.fullId} value={model.fullId}>
-            {model.name}
-          </SelectItem>
+        {[...grouped.entries()].map(([providerId, items]) => (
+          <SelectGroup key={providerId}>
+            <SelectLabel>{getProviderPickerGroupLabel(providerId)}</SelectLabel>
+            {items.map((model) => (
+              <SelectItem key={model.fullId} value={model.fullId}>
+                {formatModelChoiceLabel(model.fullId, model.name)}
+              </SelectItem>
+            ))}
+          </SelectGroup>
         ))}
         {cliWorkers.length > 0 && (
           <SelectGroup>
@@ -185,6 +200,14 @@ function ModelSelect({
       </SelectContent>
     </Select>
   );
+}
+
+function ProviderSourceBadge({ modelId }: { modelId: string }) {
+  if (isCliRuntimeId(modelId)) return null;
+  const baseId = modelId.includes("#") ? modelId.slice(0, modelId.indexOf("#")) : modelId;
+  const label = getProviderSourceLabel(parseModelId(baseId).providerId);
+  if (!label) return null;
+  return <Badge variant="secondary" className="shrink-0 font-normal">{label}</Badge>;
 }
 
 /** A CLI worker row's health, as Settings shows it. */
@@ -383,6 +406,7 @@ export function BuildCrewPicker({
                   <div className="flex min-w-0 items-center gap-2 rounded-md border bg-background/40 px-3 py-2 text-sm">
                     <span className="w-4 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
                     <span className="truncate">{nameOf(entry.modelId)}</span>
+                    <ProviderSourceBadge modelId={entry.modelId} />
                     <ProbeBadge status={probeStatus?.(entry.modelId)} />
                   </div>
                   <EffortSelect
@@ -516,7 +540,7 @@ export function BuildCrewPicker({
                 <div className="flex min-w-0 items-center gap-2 rounded-md border bg-background/40 px-3 py-2 text-sm">
                   <span className="w-4 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
                   <span className="truncate">{nameOf(worker.modelId)}</span>
-                  {cli ? <CliHealthBadge option={option} /> : <ProbeBadge status={probeStatus?.(worker.modelId)} />}
+                  {cli ? <CliHealthBadge option={option} /> : <><ProviderSourceBadge modelId={worker.modelId} /><ProbeBadge status={probeStatus?.(worker.modelId)} /></>}
                 </div>
                 {cli ? (
                   <span className="px-1 text-xs text-muted-foreground">

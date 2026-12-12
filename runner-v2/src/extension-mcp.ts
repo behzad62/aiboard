@@ -630,13 +630,13 @@ export class ManagedMcpRuntime {
   // ---- Generation binding -----------------------------------------------------------------------------
 
   /** Launch specs for a generation's managed servers that can start now, plus reasons for the rest. */
-  async launchPlans(generation: number, only?: ManagedMcpServerEntry): Promise<{ plans: LaunchPlan[]; unavailable: Array<{ serverName: string; reason: string }> }> {
+  async launchPlans(generation: number, only?: ManagedMcpServerEntry, serverName?: string): Promise<{ plans: LaunchPlan[]; unavailable: Array<{ serverName: string; reason: string }> }> {
     const service = this.requireService();
     const reserved = new Set(this.options.reservedServerNames ?? []);
     const plans: LaunchPlan[] = [];
     const unavailable: Array<{ serverName: string; reason: string }> = [];
     for (const entry of await service.managedMcpServers(generation)) {
-      if (only && !sameMcpEntry(entry,only)) continue;
+      if ((only && !sameMcpEntry(entry,only)) || (serverName !== undefined && entry.component.serverName !== serverName)) continue;
       const name = entry.component.serverName;
       if (entry.component.transport !== "stdio" || entry.component.route !== "runner") continue;
       if (reserved.has(name)) { unavailable.push({ serverName: name, reason: "A command-line MCP server already uses this name." }); continue; }
@@ -686,14 +686,21 @@ export class ManagedMcpRuntime {
     }
   }
 
-  /** The admitted extension tool surface for remote and top-level local MCP. */
-  async remoteAdmittedTools(generation: number, sessionId: string, artifacts: ArtifactStore): Promise<ChatMcpTools> {
-    const gatewayServers = (await this.requireService().managedMcpServers(generation))
+  /** Generation-pinned names, without launching or discovering any server. */
+  async remoteExposedServerNames(generation: number): Promise<string[]> {
+    return [...new Set((await this.requireService().managedMcpServers(generation))
       .filter((entry) => entry.toolPolicy?.remoteExposure && entry.component.route === "runner")
+      .map((entry) => entry.component.serverName))];
+  }
+
+  /** The admitted extension tool surface for remote and top-level local MCP. */
+  async remoteAdmittedTools(generation: number, sessionId: string, artifacts: ArtifactStore, serverName?: string): Promise<ChatMcpTools> {
+    const gatewayServers = (await this.requireService().managedMcpServers(generation))
+      .filter((entry) => entry.toolPolicy?.remoteExposure && entry.component.route === "runner" && (serverName === undefined || entry.component.serverName === serverName))
       .map(({ component }) => ({ serverId: component.serverName, transport: component.transport }));
-    const remote = await this.remoteChatTools(generation, artifacts, true);
+    const remote = await this.remoteChatTools(generation, artifacts, true, false, serverName);
     try {
-      const local = await this.stdioChatTools(generation, sessionId, artifacts, undefined, true);
+      const local = await this.stdioChatTools(generation, sessionId, artifacts, undefined, true, undefined, serverName);
       return { tools: [...local.tools, ...remote.tools], ...(local.binding ? { binding: local.binding } : {}),
         unavailable: [...local.unavailable, ...remote.unavailable],
         gatewayServers,
@@ -716,7 +723,7 @@ export class ManagedMcpRuntime {
   }
 
   /** Runner-hosted remote servers: one session per agent turn/generation, no local process. */
-  private async remoteChatTools(generation: number, artifacts: ArtifactStore, remotelyExposed = false, apps = false): Promise<ChatMcpTools> {
+  private async remoteChatTools(generation: number, artifacts: ArtifactStore, remotelyExposed = false, apps = false, serverName?: string): Promise<ChatMcpTools> {
     const tools: NativeTool<unknown>[] = [];
     const unavailable: Array<{ serverName: string; reason: string }> = [];
     const clients = new Set<RemoteMcpClient>();
@@ -731,6 +738,7 @@ export class ManagedMcpRuntime {
     const gatewayTools: GatewayTool[] = [];
     const reserved = new Set(this.options.reservedServerNames ?? []);
     for (const entry of await this.requireService().managedMcpServers(generation)) {
+      if (serverName !== undefined && entry.component.serverName !== serverName) continue;
       const component = entry.component;
       if (component.route === "provider_hosted") {
         unavailable.push({ serverName: component.serverName, reason: "Provider-hosted filtering is unsupported." });
@@ -899,8 +907,8 @@ export class ManagedMcpRuntime {
   }
 
   private async stdioChatTools(generation: number, sessionId: string, artifacts: ArtifactStore,
-    build?: { binding: ExecutionHostRunBinding; permissionProfile: PermissionProfile }, remotelyExposed = false, appInvocation?: StdioAppInvocation): Promise<ChatMcpTools> {
-    const launched = await this.launchPlans(generation, appInvocation?.entry);
+    build?: { binding: ExecutionHostRunBinding; permissionProfile: PermissionProfile }, remotelyExposed = false, appInvocation?: StdioAppInvocation, serverName?: string): Promise<ChatMcpTools> {
+    const launched = await this.launchPlans(generation, appInvocation?.entry, serverName);
     const unavailable = launched.unavailable;
     const eligible = await Promise.all(launched.plans.map((plan) => this.requireService().managedMcpServerEligible(plan.entry, remotelyExposed)));
     const plans = launched.plans.filter((_plan, index) => eligible[index]);
@@ -1276,32 +1284,28 @@ export interface RemotePluginToolProviderOptions {
  */
 export function createRemotePluginToolProvider(runtime: ManagedMcpRuntime, options: RemotePluginToolProviderOptions): RemotePluginToolProvider {
   const sessionId = options.sessionId ?? "remote-plugins";
-  let current: { generation: number; admitted: ChatMcpTools; legacyBroker: ToolBroker; gatewayBroker: ToolBroker } | undefined;
-  let pending: Promise<NonNullable<typeof current>> | undefined;
+  type Shard = { admitted: ChatMcpTools; legacyBroker: ToolBroker; gatewayBroker: ToolBroker; sessionId: string; retryAfter: number };
+  type Loaded = { generation: number; admitted: ChatMcpTools; shards: readonly Shard[] };
+  let currentGeneration: number | undefined;
+  const shards = new Map<string, Shard>();
+  let pending: Promise<Loaded> | undefined;
   let closing = false;
   let failedLoad: ChatMcpTools | undefined;
-  let discoveryRetryAfter = 0;
   let sequence = 0;
   const activeCalls = new Set<string>();
   const notSentCalls = new Set<string>();
-  const loadCurrent = async (retryDiscovery: boolean) => {
-    if (failedLoad) {
-      await failedLoad.close();
-      failedLoad = undefined;
+  const closeShards = async () => {
+    const failures: unknown[] = [];
+    for (const [name, shard] of shards) {
+      try { await shard.admitted.close(); shards.delete(name); }
+      catch (error) { failures.push(error); }
     }
-    const generation = await options.generation();
-    if (current && current.generation === generation) {
-      const exposed = new Set(current.admitted.gatewayServers?.map(({ serverId }) => serverId));
-      const unavailable = current.admitted.unavailable.some(({ serverName }) => exposed.has(serverName));
-      if (!retryDiscovery || activeCalls.size || !unavailable || Date.now() < discoveryRetryAfter) return current;
-    }
-    const previous = current;
-    if (previous) {
-      await previous.admitted.close();
-      current = undefined;
-    }
-    const admitted = await runtime.remoteAdmittedTools(generation, sessionId, options.artifacts);
-    discoveryRetryAfter = Date.now() + 5_000;
+    if (failures.length) throw new AggregateError(failures, "MCP gateway cleanup remains unverified.");
+  };
+  const makeShard = async (generation: number, name: string): Promise<Shard> => {
+    // Separate host bindings prevent a retry for one server from cleaning up another server's processes.
+    const shardSessionId = sessionId + ":server:" + name;
+    const admitted = await runtime.remoteAdmittedTools(generation, shardSessionId, options.artifacts, name);
     const createBroker = (toolTimeoutMs: number) => new ToolBroker({
       toolTimeoutMs,
       permissionProfile: "full", workspacePath: options.workspacePath, artifacts: options.artifacts,
@@ -1328,8 +1332,37 @@ export function createRemotePluginToolProvider(runtime: ManagedMcpRuntime, optio
       catch (cleanup) { throw new AggregateError([error, cleanup], "MCP gateway cleanup remains unverified."); }
       throw error;
     }
-    current = { generation, admitted, legacyBroker, gatewayBroker };
-    return current;
+    return { admitted, legacyBroker, gatewayBroker, sessionId: shardSessionId, retryAfter: Date.now() + 5_000 };
+  };
+  const loadCurrent = async (retryDiscovery: boolean): Promise<Loaded> => {
+    if (failedLoad) {
+      await failedLoad.close();
+      failedLoad = undefined;
+    }
+    const generation = await options.generation();
+    if (currentGeneration !== generation) {
+      await closeShards();
+      currentGeneration = generation;
+    }
+    for (const name of await runtime.remoteExposedServerNames(generation)) {
+      const existing = shards.get(name);
+      if (existing) {
+        const unavailable = existing.admitted.unavailable.some((entry) => entry.serverName === name);
+        if (!retryDiscovery || !unavailable || activeCalls.size || Date.now() < existing.retryAfter) continue;
+        await existing.admitted.close();
+        shards.delete(name);
+      }
+      shards.set(name, await makeShard(generation, name));
+    }
+    const live = [...shards.values()];
+    return { generation, shards: live, admitted: {
+      tools: live.flatMap((shard) => shard.admitted.tools),
+      unavailable: live.flatMap((shard) => shard.admitted.unavailable),
+      gatewayServers: live.flatMap((shard) => shard.admitted.gatewayServers ?? []),
+      gatewayTools: live.flatMap((shard) => shard.admitted.gatewayTools ?? []),
+      status: () => live.flatMap((shard) => shard.admitted.status?.() ?? []),
+      close: closeShards,
+    } };
   };
   const load = async (retryDiscovery = false) => {
     if (closing) throw new Error("MCP gateway is closing.");
@@ -1390,16 +1423,16 @@ export function createRemotePluginToolProvider(runtime: ManagedMcpRuntime, optio
       const timeout = AbortSignal.timeout(input.timeoutMs ?? 30_000);
       signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     }
-    const tool = loaded.admitted.tools.find((entry) => entry.definition.name === relayToolId);
-    if (!tool) throw new McpProtocolError("mcp_transport_unavailable", "Plugin tool is not admitted for remote use.", "not_sent");
+    const shard = loaded.shards.find((item) => item.admitted.tools.some((entry) => entry.definition.name === relayToolId));
+    if (!shard) throw new McpProtocolError("mcp_transport_unavailable", "Plugin tool is not admitted for remote use.", "not_sent");
     activeCalls.add(callId);
     try {
-      const broker = gateway ? loaded.gatewayBroker : loaded.legacyBroker;
+      const broker = gateway ? shard.gatewayBroker : shard.legacyBroker;
       const result = await broker.invoke(
         { type: "tool_call", callId, name: relayToolId, arguments: args },
         {
-          runId: loaded.admitted.binding?.runId ?? `remote-plugin-${loaded.generation}`,
-          sessionId, actor: { role: "remote", id: identity.clientId }, workspacePath: options.workspacePath,
+          runId: shard.admitted.binding?.runId ?? `remote-plugin-${loaded.generation}`,
+          sessionId: shard.sessionId, actor: { role: "remote", id: identity.clientId }, workspacePath: options.workspacePath,
           ...(signal ? { signal } : {}), mcpGateway: { authorize: beforeBroker, progress, resolveInput, recordTask },
         },
       );
@@ -1433,7 +1466,7 @@ export function createRemotePluginToolProvider(runtime: ManagedMcpRuntime, optio
     recoverTask: (receipt,signal,allowed)=>runtime.recoverRemoteTask(receipt,options.artifacts,signal,allowed),
     async closeClient(clientId) {
       await pending?.catch(() => undefined);
-      await current?.admitted.closeClient?.(clientId);
+      await Promise.all([...shards.values()].map((shard) => shard.admitted.closeClient?.(clientId)));
     },
     async close(): Promise<void> {
       closing = true;
@@ -1442,8 +1475,8 @@ export function createRemotePluginToolProvider(runtime: ManagedMcpRuntime, optio
         await failedLoad.close();
         failedLoad = undefined;
       }
-      if (current) await current.admitted.close();
-      current = undefined;
+      await closeShards();
+      currentGeneration = undefined;
     },
   };
 }

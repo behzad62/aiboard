@@ -495,13 +495,8 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
       },
       shouldAutoRun: (runId) => supervisor.getRun(runId).state === "running",
       onBuildFailed: (runId, reason) => failBuildIfActive(supervisor, runId, reason),
-      onPumpResult: (runId, result) =>
-        syncAutonomousBuildLifecycle(
-          supervisor,
-          runId,
-          result,
-          builds.projection(runId),
-        ),
+      onPumpResult: (runId, result, projection) =>
+        syncAutonomousBuildLifecycle(supervisor, runId, result, projection),
       // Pump and cleanup failures share this hook; "runner_cleanup" mislabelled a pump error that paused a run.
       onPumpError: (runId, error) => writeRunnerWarning(runId, error, "runner_error"),
       runArtifactCompaction: (operation) =>

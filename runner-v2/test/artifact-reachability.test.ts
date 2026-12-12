@@ -281,3 +281,71 @@ test("a database left with a hot journal by a killed process is recovered, not a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("schema-verified subprocess store, git-baselines, job logs, and non-artifact hashes do not slow or blow the byte cap", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-artifact-guard-perf-"));
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  try {
+    const kept = await artifacts.put(Buffer.from("kept-payload"), "application/json");
+    const orphan = await artifacts.put(Buffer.from("orphan-payload"), "application/json");
+
+    // A schema-verified subprocess-runtime.sqlite larger than maxBytes is skipped without blowing the byte cap.
+    const buildDir = join(root, "builds", "run_big");
+    mkdirSync(buildDir, { recursive: true });
+    const subprocessDb = new DatabaseSync(join(buildDir, "subprocess-runtime.sqlite"));
+    subprocessDb.exec("CREATE TABLE durable_processes (invocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, record_json TEXT NOT NULL, integrity TEXT NOT NULL)");
+    const filler = "a".repeat(20_000);
+    for (let i = 0; i < 4; i += 1) {
+      subprocessDb.prepare("INSERT INTO durable_processes VALUES (?, ?, ?, ?)").run(
+        `inv-${String(i).repeat(64).slice(0, 64)}`,
+        1,
+        JSON.stringify({ pad: filler, fakeHash: `${"b".repeat(63)}${i}` }),
+        "c".repeat(64),
+      );
+    }
+    subprocessDb.close();
+
+    // git-baselines and managed-processes-job-host are excluded roots.
+    mkdirSync(join(root, "git-baselines"), { recursive: true });
+    writeFileSync(join(root, "git-baselines", "stat-cache.index"), Buffer.alloc(60_000, 0x61));
+    mkdirSync(join(root, "managed-processes-job-host", "proc_1"), { recursive: true });
+    writeFileSync(join(root, "managed-processes-job-host", "proc_1", "stdout.log"), "d".repeat(60_000));
+
+    // A live durable file referencing `kept` plus bogus 64-hex hashes that do not exist in ArtifactStore.
+    writeFileSync(
+      join(buildDir, "durable.json"),
+      JSON.stringify({ kept: kept.hash, bogus: ["e".repeat(64), "f".repeat(64)] }),
+    );
+
+    let getCalls = 0;
+    const originalGet = artifacts.get.bind(artifacts);
+    artifacts.get = async (hash: string) => {
+      getCalls += 1;
+      return await originalGet(hash);
+    };
+
+    // maxBytes is smaller than subprocess-runtime.sqlite + git-baselines + job logs,
+    // proving they are excluded from scanning and byte-limit accounting.
+    const guard = new ArtifactReachabilityGuard(root, artifacts, { maxBytes: 32 * 1024 });
+    await guard.runQuiescent(async () => {
+      await guard.prepareReachabilityIndex();
+      assert.equal(await guard.removeIfGloballyUnreachable(kept.hash), false);
+      assert.equal(await guard.removeIfGloballyUnreachable(orphan.hash), true);
+    });
+    assert.equal(getCalls, 1, "only the real existing artifact hash should be read via ArtifactStore.get");
+
+    // Near-miss durable_processes store (extra column or table) is NOT skipped and retains referenced hashes.
+    const kept2 = await artifacts.put(Buffer.from("kept-near-miss"), "application/json");
+    const nearMiss = new DatabaseSync(join(buildDir, "near-miss.sqlite"));
+    nearMiss.exec("CREATE TABLE durable_processes (invocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, record_json TEXT NOT NULL, integrity TEXT NOT NULL, extra TEXT)");
+    nearMiss.prepare("INSERT INTO durable_processes VALUES (?, ?, ?, ?, ?)").run("id", 1, kept2.hash, "0".repeat(64), "x");
+    nearMiss.close();
+    const guard2 = new ArtifactReachabilityGuard(root, artifacts);
+    await guard2.runQuiescent(async () => {
+      await guard2.prepareReachabilityIndex();
+      assert.equal(await guard2.removeIfGloballyUnreachable(kept2.hash), false);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

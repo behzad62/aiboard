@@ -21,7 +21,7 @@ import { emptyRunnerCapabilitiesConfig } from "../src/runner-capabilities-config
 import type { RunnerCapabilityContract } from "../src/runner-capability-contract.js";
 import { createManagedProcessTools } from "../src/managed-process-tools.js";
 import { ToolBroker } from "../src/tool-broker.js";
-import { createWindowsJobProcessHost, sweepMarkedWindowsProcesses } from "../src/windows-job-process-host.js";
+import { createWindowsJobProcessHost, sweepMarkedWindowsProcesses, sweepMarkedWindowsProcessesBatch } from "../src/windows-job-process-host.js";
 import { checkNoWindowsJobProcessesLeft } from "./support/windows-job-leftover-guard.js";
 
 const WINDOWS = process.platform === "win32";
@@ -264,6 +264,15 @@ test("a marked process alive in a live Runner Job is never ended: the sweep refu
     assert.deepEqual([other.settled, other.ended.length, other.unended.length], [true, 0, 0]);
     const later = await sweepMarkedWindowsProcesses({ markName: RUNNER_PROCESS_MARK_NAME, markValue: mark.value, since: new Date(Date.now() + 60_000) });
     assert.deepEqual([later.settled, later.ended.length, later.unended.length], [true, 0, 0]);
+    // Batch sweep produces the exact same per-mark verdicts in one PowerShell invocation.
+    const batch = await sweepMarkedWindowsProcessesBatch([
+      { markName: RUNNER_PROCESS_MARK_NAME, markValue: mark.value, since: new Date(mark.issuedAt) },
+      { markName: RUNNER_PROCESS_MARK_NAME, markValue: "0".repeat(32), since: new Date(mark.issuedAt) },
+    ]);
+    assert.equal(batch.length, 2);
+    assert.equal(batch[0]?.settled, false);
+    assert.ok(batch[0]?.unended.some((entry) => entry.pid === member.pid && entry.reason === "in_job_not_packaged"));
+    assert.deepEqual([batch[1]?.settled, batch[1]?.ended.length, batch[1]?.unended.length], [true, 0, 0]);
     assert.ok(sameAlive(member));
     // Once the other actor stops, the session's stop is proven.
     await run.managedProcesses.closeAgent({ runId: run.runId, sessionId: "agent-l", actor: { role: "worker", id: "worker-other" } });

@@ -132,6 +132,17 @@ export class SqliteToolLedger implements ToolInvocationLedger {
     return this.listRunAfter(runId, 0);
   }
 
+  listSession(runId: string, sessionId: string): ToolLedgerEvent[] {
+    const session = `${runId}\0${sessionId}`;
+    const rows = this.database.prepare(
+      `SELECT sequence, invocation_key, event_type, fingerprint,
+              hex(invocation_key) AS invocation_key_hex,
+              occurred_at, payload_json
+       FROM tool_events WHERE invocation_key >= ? AND invocation_key < ? ORDER BY sequence ASC`
+    ).all(`${session}\0`, `${session}\x01`) as unknown as EventRow[];
+    return decodeEvents(rows);
+  }
+
   listRunAfter(runId: string, afterSequence: number): ToolLedgerEvent[] {
     const rows = (
       this.database

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BuildTranscriptFeed, buildActorRole, buildModelDisplayName, buildDisplayText, buildModelIdentityParts, buildRuntimeEffortLabel, sortedBuildFeed } from "../components/build/BuildTranscriptFeed";
+import { BuildTranscriptFeed, buildActorRole, buildModelDisplayName, buildDisplayText, buildModelIdentityParts, buildRuntimeEffortLabel, filterBuildFeed, sortedBuildFeed } from "../components/build/BuildTranscriptFeed";
 import { buildCrewFromDiscussion, selectBuildCrewRuntimes } from "../lib/client/build-crew";
 import { BuildWorkspace } from "../components/build/BuildWorkspace";
 import { BuildEventCenter, alertsFromDiagnostics } from "../components/build/BuildEventCenter";
@@ -29,6 +29,16 @@ assert.ok(feed.indexOf("Architect assigned work") < feed.indexOf("Worker built t
 assert.ok(feed.indexOf("Worker built tests") < feed.indexOf("Verifier checked tests"));
 assert.ok(feed.includes('aria-expanded="true"'));
 assert.ok(feed.includes("Export"));
+assert.ok(feed.includes('aria-label="Transcript role"'));
+assert.ok(feed.includes('aria-pressed="true"'));
+const reviewHeavyFeed = sortedBuildFeed([
+  ...messages,
+  { ...messages[0]!, id: "subagent", modelName: "Subagent · GPT" },
+  ...Array.from({ length: 30 }, (_, index) => ({ ...messages[1]!, id: `review-${index}`, round: 4 + index })),
+]);
+assert.deepEqual(filterBuildFeed(reviewHeavyFeed, "architect").map((message) => message.id), ["architect"]);
+assert.deepEqual(filterBuildFeed(reviewHeavyFeed, "worker").map((message) => message.id), ["subagent", "worker"]);
+assert.equal(filterBuildFeed(reviewHeavyFeed, "verifier").length, 31);
 
 // The A/W/V timeline marker conveys the role once; don't repeat it visibly
 // in the card heading or a provider-generated speaker prefix.

@@ -63,6 +63,8 @@ export interface EvidenceToolsOptions {
   clock?: () => string;
   allowedCommands?: readonly string[];
   attempt?: number;
+  /** Keep delivery review evidence discovery to a small, recent page. */
+  inspectionPageSize?: number;
   execution?: OneShotCommandExecutor;
   validationAccounting?: EvidenceValidationAccounting;
   /** Hidden-path policy (benchmark hidden tests): output files there are refused, never read. */
@@ -308,6 +310,7 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
           });
         }
         const validationFinish = clock();
+        const executionDurationMs = Date.parse(validationFinish) - Date.parse(validationStart);
         if (options.validationAccounting && !execution.reuseSource && context.callId) {
           recordValidationEvidenceSegment(options.validationAccounting.ledger, {
             runId: options.validationAccounting.runId,
@@ -331,6 +334,8 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
           artifactForOutput(options.artifacts, stdoutOutput, `${input.label} stdout`),
           artifactForOutput(options.artifacts, stderrOutput, `${input.label} stderr`),
         ]);
+        // Reusable command evidence binds startedAt and finishedAt to the process snapshot.
+        const evidenceDurationMs = Date.parse(clock()) - Date.parse(startedAt);
         const fact: CommandEvidenceFact = {
           kind: "command",
           workingTreeIdentity,
@@ -342,6 +347,8 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
           cwd,
           startedAt,
           finishedAt,
+          ...(!execution.reuseSource && Number.isSafeInteger(executionDurationMs) && executionDurationMs >= 0 ? { executionDurationMs } : {}),
+          ...(!execution.reuseSource && Number.isSafeInteger(evidenceDurationMs) && evidenceDurationMs >= 0 ? { evidenceDurationMs } : {}),
           exitCode: execution.process.exitCode ?? null,
           signal: execution.process.signal ?? null,
           timedOut: execution.process.outcome === "timed_out",
@@ -385,7 +392,9 @@ function runEvidenceTool(options: EvidenceToolsOptions): NativeTool<RunEvidenceI
                       `Terminated fail-closed (exitCode: null, timedOut: true); fix the teardown leak rather than raising timeouts.`,
                   },
                 ]
-              : []),
+              : fact.timedOut && isTestRunner
+                ? [{ type: "text" as const, text: `The test command reached its ${input.timeoutMs} ms deadline. On retry, split the required coverage into smaller checks and record a completed result for each check.` }]
+                : []),
             ...outputBlock("stdout", stdoutOutput, stdout.hash, 6 * 1024),
             ...outputBlock("stderr", stderrOutput, stderr.hash, 3 * 1024),
             ...(recordedOutputs
@@ -443,16 +452,23 @@ function stableExecutionErrorCode(error: unknown): string | undefined {
   ]).has(code) ? code : undefined;
 }
 
-function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId?: string; evidenceId?: string }> {
+function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId?: string; evidenceId?: string; beforeEvidenceId?: string }> {
+  const pageSize = options.inspectionPageSize;
+  const listDescription = pageSize === undefined
+    ? "Without evidenceId, returns the task list in a compact view (environment audit, cwd, process-cleanup details and false/null status flags omitted)."
+    : `Without evidenceId, returns up to ${pageSize} newest records for the requested task in chronological order, with compact facts. To see older records, pass the first returned ID as beforeEvidenceId.`;
   return {
     definition: {
       name: "inspect_evidence",
-      description: "Inspect immutable command and browser evidence facts; no semantic verdict is provided. Without evidenceId, returns the task list in a compact view (environment audit, cwd, process-cleanup details and false/null status flags omitted); with evidenceId (full ID or a unique prefix), returns only that exact record in the same JSON array shape (the environment audit and internal execution snapshot omitted; output stays in its stdout/stderr artifacts).",
+      description: `Inspect immutable command and browser evidence facts. ${listDescription} With evidenceId (full ID or unique prefix), returns only that exact record in the same JSON array shape (the environment audit and internal execution snapshot omitted; output stays in its stdout/stderr artifacts).`,
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string", minLength: 1, description: "Optional task ID whose evidence to inspect; omit to inspect the current task. Pass an explicit task ID only to inspect evidence from an earlier or dependency task in this run." },
           evidenceId: { type: "string", minLength: 1, description: "Optional singular evidence ID to read exactly; scoped to this run and the requested task." },
+          ...(pageSize === undefined ? {} : {
+            beforeEvidenceId: { type: "string", pattern: "^evidence_[a-f0-9]{64}$", description: "Full ID of the first record in the current page, within the same task. Omit evidenceId when paging." },
+          }),
         },
         additionalProperties: false,
       },
@@ -466,23 +482,28 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
       }
       const record = input as Record<string, unknown>;
       for (const key of Object.keys(record)) {
-        if (key !== "taskId" && key !== "evidenceId") {
+        if (key !== "taskId" && key !== "evidenceId" && !(pageSize !== undefined && key === "beforeEvidenceId")) {
           return { ok: false, issues: [`unknown argument: ${key}`] };
         }
       }
       const taskId = record.taskId;
       const evidenceId = record.evidenceId;
+      const beforeEvidenceId = record.beforeEvidenceId;
       if (taskId !== undefined && (typeof taskId !== "string" || !taskId.trim())) {
         return { ok: false, issues: ["taskId must be a non-empty string"] };
       }
       if (evidenceId !== undefined && (typeof evidenceId !== "string" || !evidenceId.trim())) {
         return { ok: false, issues: ["evidenceId must be a non-empty string"] };
       }
+      if (beforeEvidenceId !== undefined && (typeof beforeEvidenceId !== "string" || !/^evidence_[a-f0-9]{64}$/.test(beforeEvidenceId) || evidenceId !== undefined)) {
+        return { ok: false, issues: ["beforeEvidenceId must be a full evidence ID and may only be used when listing records"] };
+      }
       return {
         ok: true,
         value: {
           ...(taskId !== undefined ? { taskId: taskId as string } : {}),
           ...(evidenceId !== undefined ? { evidenceId: evidenceId as string } : {}),
+          ...(beforeEvidenceId !== undefined ? { beforeEvidenceId } : {}),
         },
       };
     },
@@ -498,11 +519,12 @@ function inspectEvidenceTool(options: EvidenceToolsOptions): NativeTool<{ taskId
           ? options.taskId
           : requestedTaskId;
       if (input.evidenceId === undefined) {
+        const page = pageSize === undefined ? {} : { limit: pageSize, newest: { beforeEvidenceId: input.beforeEvidenceId } };
         return {
           content: [
             {
               type: "json",
-              value: options.store.list({ runId: context.runId, taskId }).map(compactEvidenceView),
+              value: options.store.list({ runId: context.runId, taskId, ...page }).map(compactEvidenceView),
             },
           ],
           isError: false,
@@ -659,14 +681,14 @@ async function artifactForOutput(
 }
 
 const EVIDENCE_LIST_OMITTED_FACT_FIELDS = new Set([
-  "childEnvironmentAudit", "childEnvironmentIdentity", "cwd", "cleanup", "enforcement", "disclosure", "startedAt",
+  "childEnvironmentAudit", "childEnvironmentIdentity", "cwd", "cleanup", "enforcement", "disclosure", "startedAt", "executionSnapshot",
 ]);
 const EVIDENCE_LIST_DEFAULT_FLAGS = new Set(["signal", "timedOut", "cancelled", "outputTruncated", "outputLossy"]);
 
 /**
  * The environment audit alone is ~2.8 KB of variable names per command; a 12-command task list was
- * 54 KB, spilled the inline bound and left the reviewer paging the artifact (tunnel run). The exact
- * full record stays one evidenceId call away.
+ * 54 KB, spilled the inline bound and left the reviewer paging the artifact (tunnel run). The
+ * single-record view provides the remaining evidence details.
  */
 export function compactEvidenceView(record: EvidenceRecord): unknown {
   const { idempotencyKey: _idempotencyKey, createdAt: _createdAt, ...rest } = record;
@@ -676,24 +698,21 @@ export function compactEvidenceView(record: EvidenceRecord): unknown {
 }
 
 /**
- * The command result the model sees. The environment audit (~3.7 KB of variable names per command)
- * stays in the durable record, which inspect_evidence reads in full; in the result it only grew every
- * later turn of the session (tunnel run).
+ * Internal reuse snapshots and environment audits stay in the evidence store. The model gets the
+ * mechanical outcome and artifact references, with bounded output tails alongside command results.
  */
-/**
- * One record for a reviewer. The execution snapshot (process mechanics plus output tails already in
- * the stdout/stderr artifacts, ~18 KB for one npm test) pushed the record past the inline limit, and a
- * spilled read never counts as read, so the verdict citing it was refused in a loop (tunnel run).
- */
+function evidenceFactView(fact: EvidenceRecord["fact"]): Record<string, unknown> {
+  const { executionSnapshot: _snapshot, childEnvironmentAudit: _audit, ...visible } = fact as unknown as Record<string, unknown>;
+  return visible;
+}
+
 function singleEvidenceView(record: EvidenceRecord): unknown {
-  const { executionSnapshot: _snapshot, childEnvironmentAudit: _audit, ...fact } = record.fact as unknown as Record<string, unknown>;
-  return { ...record, fact };
+  return { ...record, fact: evidenceFactView(record.fact) };
 }
 
 function commandResultView(record: EvidenceRecord): unknown {
   const { idempotencyKey: _idempotencyKey, createdAt: _createdAt, ...rest } = record;
-  const { childEnvironmentAudit: _audit, ...fact } = record.fact as unknown as Record<string, unknown>;
-  return { ...rest, fact };
+  return { ...rest, fact: evidenceFactView(record.fact) };
 }
 
 /**

@@ -487,3 +487,24 @@ test("retention yields to the event loop across record batches so concurrent tim
   } finally { f.close(); }
 });
 
+test("retention does not re-wait the full supervisor exit ceiling for records already marked in an earlier pass", async () => {
+  const f = fixture();
+  const reusedPidHolder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  try {
+    f.write({ processId: "process_reused_pid", supervisorPid: reusedPidHolder.pid!, retentionRemovingAt: startedAt });
+    const host = f.host({ retentionSupervisorExitMs: 2_000 });
+    const started = Date.now();
+    const first = await host.retireReleasedRecords!({ runId, released: [f.named("process_reused_pid")] });
+    const elapsed = Date.now() - started;
+    assert.deepEqual(first, { deleted: 0, kept: 1 });
+    assert.ok(elapsed < 1_000, `already-marked record with live/reused PID waited ${elapsed} ms instead of returning kept promptly`);
+    assert.deepEqual(f.present("process_reused_pid"), { record: true, folder: true });
+    const exited = new Promise((resolveExit) => reusedPidHolder.once("exit", resolveExit));
+    reusedPidHolder.kill();
+    await exited;
+    const second = await host.retireReleasedRecords!({ runId, released: [f.named("process_reused_pid")] });
+    assert.deepEqual(second, { deleted: 1, kept: 0 });
+    assert.deepEqual(f.present("process_reused_pid"), { record: false, folder: false });
+  } finally { reusedPidHolder.kill(); f.close(); }
+});
+

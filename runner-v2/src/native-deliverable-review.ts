@@ -1,4 +1,12 @@
-import { captureReviewReads } from "./review-evidence.js";
+import {
+  MAX_VERDICT_RECHECK_ITEM_BYTES,
+  captureReviewReads,
+  extractRequestedTestNamePattern,
+  reviewCommandEvidenceForVerdict,
+  reviewCommandsForRetry,
+  reviewReadsForVerdict,
+} from "./review-evidence.js";
+import { redactSensitiveText } from "./sensitive-redaction.js";
 import type { ValidationScope } from "./validation-scope.js";
 import type { ValidationBudgetSubmission } from "./validation-budget.js";
 import { createHash } from "node:crypto";
@@ -19,6 +27,7 @@ import {
 import { isDeepStrictEqual } from "node:util";
 
 import type {
+  AgentActor,
   AgentMessage,
   AgentModel,
   NativeTool,
@@ -35,6 +44,7 @@ import {
   VERIFIER_LIVE_CHECK_INSTRUCTIONS,
   buildReviewerContractBlock,
   compactJson,
+  condenseValidationBudget,
   defectClassBrief,
 } from "./agent-prompts.js";
 import type { ReviewDefectRecorder } from "./defect-history.js";
@@ -63,13 +73,14 @@ import {
   normalizeDefectClassLabel,
   taskAcceptedFailuresUsed,
   type DeliveryAffectedTestsScope,
+  type DeliveryDepthCheckpoint,
   type DeliveryClaim,
   type DeliveryState,
   type DeliveryProbeRecord,
   type DeliveryReviewRecord,
   type DeliveryReviewTier,
 } from "./delivery-acceptance.js";
-import type { EvidenceStore } from "./evidence-store.js";
+import { evidenceFactArtifactHashes, evidenceFactSummary, type EvidenceStore } from "./evidence-store.js";
 import type { ExecutionGrantAuthority } from "./execution-grants.js";
 import type { RunGitExecutionContext } from "./git-run-context.js";
 import {
@@ -168,6 +179,7 @@ export interface DeliverableReviewInputs {
     planRevisionId: string; planDigest: string; baselinePinDigest: string; candidatePinDigest: string;
     baselineKind: "executed_report" | "no_configured_test_suite" | "tool_missing"; baselineExecuted?: number; baselineRevision: string;
     findings: readonly import("./test-integrity.js").TestIntegrityFinding[];
+    comparison?: import("./test-integrity.js").TestIntegrityProfileComparison;
   };
 }
 
@@ -229,8 +241,10 @@ export interface DeliveryDepthRunner {
     changedFiles: readonly string[];
     diffText: string;
     changeRisk?: "low" | "medium" | "high";
+    submittedTree?: string;
+    checkpoint?: DeliveryDepthCheckpoint;
     signal?: AbortSignal;
-  }): Promise<{ affectedTests: DeliveryAffectedTestsScope; probe: DeliveryProbeRecord }>;
+  }): Promise<{ affectedTests: DeliveryAffectedTestsScope; probe: DeliveryProbeRecord; checkpointDigest?: string }>;
 }
 
 export interface NativeDeliverableReviewRuntimeOptions {
@@ -556,8 +570,8 @@ export class NativeDeliverableReviewRuntime {
       // keep their original sessions and never veto a resume; a missing
       // stage whose session already carries partial tool calls is
       // retried in a NEW genuinely fresh retry session after the partial
-      // work — only durably completed stages are ever reused, partial
-      // reads are never borrowed. A completed current submission without
+      // work. A matching verdict retry can recheck bounded read results
+      // in its own session. A completed current submission without
       // an exact key match is never resumed here: it is archived
       // unchanged and a fresh generation opens below.
       const unfinished = currentExisting && currentExisting.stage !== "completed" ? currentExisting : undefined;
@@ -580,7 +594,7 @@ export class NativeDeliverableReviewRuntime {
         }
         // W2: a resumed re-review rebuilds the same deterministic delta-first
         // input (same prior, same actual trees) before its remaining stages.
-        const resumeFixDelta = await this.assembleFixDelta(task, inputs, latestCompletedReview(this.projection(request.runId).delivery, task.id), reuseKey?.inputs.headTree, risk.tier);
+        const resumeFixDelta = await this.assembleFixDelta(task, inputs, latestCompletedReview(this.projection(request.runId).delivery, task.id), reuseKey?.inputs.headTree, risk.tier, request.runId);
         if (resumeFixDelta) inputs = { ...inputs, fixDelta: resumeFixDelta };
         const context: PassContext = { request, reviewId: unfinished.reviewId, inputs, candidate, model, independence, tier: risk.tier, ...(currentProjection.reviewIntegrityPolicyVersion === 1 ? { reviewIntegrityPolicyVersion: 1 } : {}), defectClasses: this.resolveDefectClasses(), retryOrdinals: {} };
         // W1 (F3): durably completed stages whose sessions lack
@@ -608,7 +622,7 @@ export class NativeDeliverableReviewRuntime {
         // W2 (AR-R28): delta-first input for a fix re-review, assembled from
         // the prior completed review and the audited actual trees before any
         // new reviewer session opens. Initial reviews carry no delta.
-        const fixDelta = await this.assembleFixDelta(task, inputs, prior, reuseKey?.inputs.headTree, risk.tier);
+        const fixDelta = await this.assembleFixDelta(task, inputs, prior, reuseKey?.inputs.headTree, risk.tier, request.runId);
         if (fixDelta) inputs = { ...inputs, fixDelta };
         this.append(request.runId, "delivery.review_requested", `${reviewId}:requested`, {
           taskId: task.id,
@@ -678,6 +692,14 @@ export class NativeDeliverableReviewRuntime {
       return undefined;
     }
     const limits = this.options.contextLimits ?? { ...DELIVERABLE_REVIEW_CONTEXT_LIMITS };
+    const headTree = earlyDurable?.reviewId === reviewId ? earlyDurable.reviewKeyInputs?.headTree : undefined;
+    if (pass === "findings" && headTree && this.commandPass(context, pass) &&
+        context.previousFindingsSessionId && this.options.ledger) {
+      context.previousFindingsCommands = reviewCommandsForRetry(this.options.ledger, {
+        runId: request.runId, sessionId: context.previousFindingsSessionId,
+        reviewerRuntimeId: candidate.runtimeId, taskId: context.inputs.taskId,
+      }, this.options.evidenceStore, this.options.artifacts, headTree);
+    }
     let pack: ContextPack;
     try {
       pack = this.assemblePassContext(context, pass, limits);
@@ -686,6 +708,33 @@ export class NativeDeliverableReviewRuntime {
         return { status: "unavailable", reviewId, reason: `delivery_${pass}_context_overflow`, detail: message(error), runtimeId: candidate.runtimeId };
       }
       throw error;
+    }
+    const priorEventCount = this.options.sessions.events(sessionId).length;
+    await this.options.sessions.create({
+      sessionId,
+      runId: request.runId,
+      actor: { role: "verifier", id: candidate.runtimeId },
+      occurredAt: this.clock(),
+    });
+    assertFreshContextSessionStarted(independence, this.options.sessions.events(sessionId));
+    const executionContext: ToolExecutionContext = {
+      runId: request.runId,
+      sessionId,
+      actor: { role: "verifier", id: candidate.runtimeId },
+      ...(workspacePath ? { workspacePath } : {}),
+      signal: request.signal,
+    };
+    const visibleRechecks = new Set<string>();
+    const counter = { calls: 0 };
+    const tools = this.passTools(context, pass, sessionId, workspacePath, counter, visibleRechecks);
+    if (pass === "verdict" && earlyDurable?.reviewId === reviewId && earlyDurable.stage === "report_delivered" &&
+        earlyDurable.reviewEvidencePolicyVersion === 1 && earlyDurable.reviewKey) {
+      const rechecks = await this.recheckReviewReads(context, earlyDurable, tools, executionContext);
+      if (rechecks.length) {
+        pack = this.assemblePassContext(context, pass, limits, rechecks);
+        const included = new Set(pack.sections.map((item) => item.id));
+        for (const recheck of rechecks) if (included.has(recheck.id)) visibleRechecks.add(recheck.id);
+      }
     }
     await recordContextPack({
       store: this.options.contextManifests,
@@ -711,29 +760,14 @@ export class NativeDeliverableReviewRuntime {
     // is empty, and its first request carries only the pack messages.
     assertFreshContextRequest({
       independence,
-      priorEventCount: this.options.sessions.events(sessionId).length,
+      priorEventCount,
       messages,
       packMessageIds: messages.map((item) => item.id),
     });
-    await this.options.sessions.create({
-      sessionId,
-      runId: request.runId,
-      actor: { role: "verifier", id: candidate.runtimeId },
-      occurredAt: this.clock(),
-    });
-    assertFreshContextSessionStarted(independence, this.options.sessions.events(sessionId));
-    const counter = { calls: 0 };
-    const tools = this.passTools(context, pass, sessionId, workspacePath, counter);
     const loopOptions: Parameters<typeof runAgentLoop>[0] = {
       model: this.budgetedModel(model, candidate, request.runId, sessionId),
       registry: tools,
-      context: {
-        runId: request.runId,
-        sessionId,
-        actor: { role: "verifier", id: candidate.runtimeId },
-        ...(workspacePath ? { workspacePath } : {}),
-        signal: request.signal,
-      },
+      context: executionContext,
       initialMessages: messages,
       maxTurns: this.options.maxTurns ?? 48,
       signal: request.signal,
@@ -809,6 +843,91 @@ export class NativeDeliverableReviewRuntime {
     };
   }
 
+  private async recheckReviewReads(context: PassContext, review: DeliveryReviewRecord, tools: AgentToolRuntime, executionContext: ToolExecutionContext): Promise<ContextSection[]> {
+    const { ledger, evidenceStore, artifacts } = this.options;
+    // At report_delivered, the last bound session is the findings pass which
+    // actually recorded findings, including its real retry ordinal.
+    const findingsSession = review.sessionIds.at(-1);
+    if (!ledger || !findingsSession) return [];
+    const { runId } = context.request;
+    const taskId = context.inputs.taskId;
+    const hashes = new Set([review.diffArtifactHash]);
+    for (const scope of [taskId, `delivery:${taskId}`]) {
+      for (const row of evidenceStore.list({ runId, taskId: scope, newest: {}, limit: 1_000 })) {
+        for (const hash of evidenceFactArtifactHashes(row.fact)) hashes.add(hash);
+      }
+    }
+    const sources = context.previousVerdictSessionId ? [context.previousVerdictSessionId, findingsSession] : [findingsSession];
+    const changedFiles = new Set(context.inputs.changedPaths);
+    const candidates = sources.flatMap((sessionId) => reviewReadsForVerdict(ledger, {
+      runId, sessionId, reviewerRuntimeId: context.candidate.runtimeId, taskId,
+    }, hashes, changedFiles));
+    const commandEvidence = reviewCommandEvidenceForVerdict(
+      ledger,
+      { runId, sessionId: findingsSession, reviewerRuntimeId: context.candidate.runtimeId, taskId },
+      evidenceStore,
+      artifacts,
+      review.reviewKeyInputs?.headTree,
+    );
+    const sections: ContextSection[] = [];
+    const seen = new Set<string>();
+    const seenEvidenceIds = new Set<string>();
+    let attempts = 0;
+    let remainingBytes = 48_000;
+    const maxAttempts = 24;
+    for (const item of commandEvidence) {
+      if (attempts === maxAttempts || remainingBytes <= 0 || executionContext.signal?.aborted) break;
+      if (seenEvidenceIds.has(item.evidenceId) || !tools.isReadOnlyTool(item.call.name)) continue;
+      attempts += 1;
+      const result = await tools.invoke(item.call, executionContext);
+      if (result.isError) continue;
+      const rows = result.content.find((block) => block.type === "json")?.value;
+      if (!Array.isArray(rows) || rows.length !== 1) continue;
+      const first = rows[0] as { id?: unknown; runId?: unknown; taskId?: unknown } | undefined;
+      if (!first || first.id !== item.evidenceId || first.runId !== runId || first.taskId !== item.taskId) continue;
+      const byteLength = Buffer.byteLength(JSON.stringify(result.content));
+      if (byteLength > MAX_VERDICT_RECHECK_ITEM_BYTES || byteLength > remainingBytes) continue;
+      seenEvidenceIds.add(item.evidenceId);
+      sections.push({
+        id: item.call.callId,
+        kind: "verdict evidence",
+        required: false,
+        priority: 500,
+        content: `The Runner rechecked this read through your verdict tools and verified the same result. You can cite it or inspect further.\n${compactJson({ tool: item.call.name, arguments: item.call.arguments, content: result.content })}`,
+      });
+      remainingBytes -= byteLength;
+    }
+    for (const { fingerprint, call, content, byteLength } of candidates) {
+      if (attempts === maxAttempts || executionContext.signal?.aborted) break;
+      if (seen.has(fingerprint) || byteLength > remainingBytes || !tools.isReadOnlyTool(call.name)) continue;
+      let inspectedEvidenceId: string | undefined;
+      if (call.name === "inspect_evidence") {
+        const rows = content.find((block) => block.type === "json")?.value as Array<{ id: string }>;
+        inspectedEvidenceId = rows[0]?.id;
+        if (inspectedEvidenceId && seenEvidenceIds.has(inspectedEvidenceId)) continue;
+        try {
+          resolveEvidenceContent(evidenceStore, artifacts, runId, [rows[0]!.id]);
+        } catch {
+          continue;
+        }
+      }
+      seen.add(fingerprint);
+      attempts += 1;
+      const result = await tools.invoke(call, executionContext);
+      if (result.isError || !isDeepStrictEqual(content, result.content)) continue;
+      if (inspectedEvidenceId) seenEvidenceIds.add(inspectedEvidenceId);
+      sections.push({
+        id: call.callId,
+        kind: "verdict evidence",
+        required: false,
+        priority: 500,
+        content: `The Runner rechecked this read through your verdict tools and verified the same result. You can cite it or inspect further.\n${compactJson({ tool: call.name, arguments: call.arguments, content: result.content })}`,
+      });
+      remainingBytes -= byteLength;
+    }
+    return sections;
+  }
+
   /**
    * Assembles the required context pack for one delivery review pass.
    * When an oversized inline diff causes the required sections to exceed
@@ -818,25 +937,29 @@ export class NativeDeliverableReviewRuntime {
    * fix-delta if still over cap). Still fails closed with
    * `ProtectedContextOverflowError` if non-diff protected sections exceed cap.
    */
-  private assemblePassContext(context: PassContext, pass: Pass, limits: ContextLimits): ContextPack {
+  private assemblePassContext(context: PassContext, pass: Pass, limits: ContextLimits, rechecks: readonly ContextSection[] = []): ContextPack {
     const assembler = new ContextAssembler(limits);
+    const assemble = (spill?: { spillCumulativeDiff?: boolean; spillFixDelta?: boolean }) =>
+      assembler.assemble([...this.sections(context, pass, spill), ...rechecks]);
+    const delta = context.inputs.fixDelta;
+    // On a re-review, keep the repair inline and let the reviewer page the
+    // much larger cumulative diff from its immutable artifact when needed.
+    const largeCumulativeDiff = pass !== "obligations" && delta?.cumulativeIncludedUpFront && !delta.fallback &&
+      Buffer.byteLength(condenseDiffEolNoiseForPrompt(context.inputs.diffText), "utf8") > MAX_INLINE_REVIEW_CUMULATIVE_DIFF_BYTES;
     try {
-      return assembler.assemble(this.sections(context, pass));
+      return assemble(largeCumulativeDiff ? { spillCumulativeDiff: true } : undefined);
     } catch (error) {
       if (!(error instanceof ProtectedContextOverflowError) || pass === "obligations") {
         throw error;
       }
-      const delta = context.inputs.fixDelta;
-      if (delta && delta.cumulativeIncludedUpFront) {
+      if (delta?.cumulativeIncludedUpFront && !largeCumulativeDiff) {
         try {
-          return assembler.assemble(this.sections(context, pass, { spillCumulativeDiff: true }));
+          return assemble({ spillCumulativeDiff: true });
         } catch (secondError) {
           if (!(secondError instanceof ProtectedContextOverflowError)) throw secondError;
         }
       }
-      return assembler.assemble(
-        this.sections(context, pass, { spillCumulativeDiff: true, spillFixDelta: true }),
-      );
+      return assemble({ spillCumulativeDiff: true, spillFixDelta: true });
     }
   }
 
@@ -885,7 +1008,7 @@ export class NativeDeliverableReviewRuntime {
     if (inputs.testIntegrityReference) {
       sections.push(section("test-integrity-reference", "contract",
         "Runner test-integrity baseline and candidate fingerprints (observational; no automatic exception):\n" + compactJson(inputs.testIntegrityReference) +
-        "\nIf tests are legitimately obsolete or merged, independently inspect their replacement behavior. In the verdict, an optional testConsolidation must name affected test IDs, the behavior proof reference, exact plan/fingerprints, permitted changes and a positive minimum executed count. Ordinary approval prose grants no exception. Unexplained command/config changes or suite shrink remain blocking at the boundary."));
+        "\nCompare inheritedFindings (trusted pin to this task's starting revision) and submissionFindings (starting revision to submitted revision) when present. Report what this submission actually changes, including any change that compounds inherited drift. The Architect must address inherited drift with the appropriate scope. If tests are legitimately obsolete or merged, independently inspect their replacement behavior. In the verdict, an optional testConsolidation must name affected test IDs, the behavior proof reference, exact plan/fingerprints, permitted changes and a positive minimum executed count. Ordinary approval prose grants no exception. Unexplained command/config changes or suite shrink remain blocking at the boundary."));
     }
     if (durable?.obligations) {
       sections.push(section(
@@ -922,7 +1045,7 @@ export class NativeDeliverableReviewRuntime {
       sections.push(section(
         "validation-budget",
         "report",
-        `Worker validation-budget advisory (measured by the runner, never model-supplied — overage alone is NOT a correctness failure):\n${compactJson(inputs.validationBudget)}\nJudge whether the justification is concrete and credible for the measured overage; a missing justification on an over-budget submission is a mechanical refusal, never a silent pass. This advisory never substitutes for criterion evidence or the validationScope report.`,
+        `Worker validation-budget advisory (measured by the runner, never model-supplied — overage alone is NOT a correctness failure):\n${compactJson(condenseValidationBudget(inputs.validationBudget))}\nJudge whether the justification is concrete and credible for the measured overage; a missing justification on an over-budget submission is a mechanical refusal, never a silent pass. This advisory never substitutes for criterion evidence or the validationScope report.`,
       ));
     }
     if (inputs.validationScope) {
@@ -936,8 +1059,56 @@ export class NativeDeliverableReviewRuntime {
       sections.push(section(
         "runner-depth",
         "depth",
-        `Runner-executed high-tier checks (audited; recorded with your findings):\n${compactJson(context.depthRecords)}`,
+        `Runner-executed high-tier checks (audited; recorded with your findings):\n${compactJson(condenseDeliveryDepthForPrompt(context.depthRecords))}`,
       ));
+    }
+    const headTree = durable?.reviewId === context.reviewId ? durable.reviewKeyInputs?.headTree : undefined;
+    if (pass === "findings" && context.previousFindingsCommands?.length) {
+      sections.push({
+        id: "interrupted-findings-commands",
+        kind: "evidence",
+        required: false,
+        priority: 850,
+        content: `Earlier commands from your interrupted findings pass on this exact submitted tree. Inspect the relevant records by evidenceId and read their output to see which cases passed. Use completed coverage when choosing disjoint test filters. A timeout leaves that check incomplete. Target remaining gaps and run any fresh checks the contract requires.\n${compactJson(context.previousFindingsCommands)}`,
+      });
+    }
+    if (headTree && this.commandPass(context, pass)) {
+      const matched = this.options.evidenceStore.list({
+        runId: context.request.runId,
+        taskId: inputs.taskId,
+        attempt: inputs.attempt,
+        limit: 100,
+      }).filter(({ fact }) =>
+        fact.kind === "command" && !fact.reused_from && fact.cleanup?.state === "verified_empty"
+          && fact.workingTreeIdentity?.status === "known" && fact.workingTreeIdentity.treeId === headTree);
+      // Keep the newest record per identical command+args (bounded to 24 newest unique entries).
+      const dedupedReversed: Array<{ evidenceId: string; summary: string; requestedTestNamePattern?: string; commandArgs?: string }> = [];
+      const seenCmd = new Set<string>();
+      for (let index = matched.length - 1; index >= 0 && dedupedReversed.length < 24; index -= 1) {
+        const { id, fact } = matched[index]!;
+        if (fact.kind !== "command") continue;
+        const key = JSON.stringify([fact.command, fact.args]);
+        if (seenCmd.has(key)) continue;
+        seenCmd.add(key);
+        const pattern = extractRequestedTestNamePattern(fact);
+        const fullCmd = [fact.command, ...fact.args].join(" ");
+        dedupedReversed.push({
+          evidenceId: id,
+          summary: evidenceFactSummary(fact).slice(0, 280),
+          ...(pattern ? { requestedTestNamePattern: pattern } : {}),
+          ...(fullCmd.length > 120 ? { commandArgs: redactSensitiveText(fullCmd).slice(0, 260) } : {}),
+        });
+      }
+      const commands = dedupedReversed.reverse();
+      if (commands.length) {
+        sections.push({
+          id: "submitted-command-evidence",
+          kind: "evidence",
+          required: false,
+          priority: 800,
+          content: `Runner-recorded commands on this exact submitted tree (attested by the Runner with verified-empty cleanup, not worker prose). Inspect relevant passing records with inspect_evidence using taskId ${JSON.stringify(inputs.taskId)} and the evidenceId (and read their output artifacts as needed) BEFORE running commands. Do NOT re-run an identical test file, typecheck, or build command that already passed cleanly here on this exact submitted tree unless you need a different test filter/assertion, suspect non-determinism, or the contract explicitly requires a fresh re-execution. Focus run_evidence_command on uncovered criteria, edge cases, or targeted reproducers.\n${compactJson(commands)}`,
+        });
+      }
     }
     // T6b (OA-15/EP49): the project's top defect classes ride the regular
     // pack (never the obligations pass, which derives from the criteria
@@ -967,7 +1138,7 @@ export class NativeDeliverableReviewRuntime {
     if (durable?.reviewEvidencePolicyVersion === 1) sections.push(section(
       "review-evidence-policy",
       "contract",
-      "Every verified claim requires citations: [{path, line}] or [{evidenceId}], backed by successful fs.read, an fs.search match line, inspect_evidence or complete artifact.read in THIS fresh verdict session. Earlier pass reads and context prose grant no citation authority. Surviving mutants are reserved blocking findings (`mutation-survivor:*` from own-findings, plus any prior reserved survivor marked `outstanding` in priorFindingChecks which carries forward as `carried:<priorId>`). `survivorDispositions: [{findingId, disposition: \"not_a_real_gap\", rationale}]` accepts ONLY those active reserved survivor IDs—never non-reserved reviewer finding IDs (judge those in priorFindingChecks only) and never prior survivors marked `resolved`. Release each active reserved survivor only when concrete evidence shows it is not a real gap (e.g., equivalent mutant or proven killed by inspected passing tests when the runner's probe test command did not target the mutated file); otherwise return unsatisfied.",
+      "Every verified claim requires citations: [{path, line}] or [{evidenceId}], backed by successful fs.read, an fs.search match line, inspect_evidence or complete artifact.read in this fresh verdict session. Included verdict evidence sections are exact, rechecked tool results from this session and already grant citation authority for their returned lines and evidence IDs. A read that meets the citation rules remains valid when its result is compacted into this session's history. Reopen artifacts or source only for details you still need. Other context prose grants no citation authority. Surviving mutants are reserved blocking findings (`mutation-survivor:*` from own-findings, plus any prior reserved survivor marked `outstanding` in priorFindingChecks which carries forward as `carried:<priorId>`). `survivorDispositions: [{findingId, disposition: \"not_a_real_gap\", rationale}]` accepts ONLY those active reserved survivor IDs—never non-reserved reviewer finding IDs (judge those in priorFindingChecks only) and never prior survivors marked `resolved`. Release each active reserved survivor only when concrete evidence shows it is not a real gap (e.g., equivalent mutant or proven killed by inspected passing tests when the runner's probe test command did not target the mutated file); otherwise return unsatisfied.",
     ));
     sections.push(section(
       "worker-claims",
@@ -1014,16 +1185,16 @@ export class NativeDeliverableReviewRuntime {
     const delta = inputs.fixDelta;
     if (spillCumulativeDiff) {
       const diffBytes = Buffer.byteLength(inputs.diffText, "utf8");
-      return `Unified diff: spilled to artifact reference (${diffBytes} bytes exceeds the inline protected-context budget). ` +
+      return `Unified diff: spilled to artifact reference (${diffBytes} bytes exceeds the inline diff budget). ` +
         `The complete cumulative diff (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}) is durably stored and authoritative: ` +
         `read it with artifact.read at hash ${inputs.diffArtifactHash} (paging with offset/maxBytes as needed), or inspect the task-revision checkout with your fs/git tools.` +
         (delta ? " Judge the fix delta above first." : "");
     }
-    if (!delta || delta.cumulativeIncludedUpFront) return `Unified diff:\n${inputs.diffText}`;
+    if (!delta || delta.cumulativeIncludedUpFront) return `Unified diff:\n${condenseDiffEolNoiseForPrompt(inputs.diffText)}`;
     return `Unified diff: withheld up front on this fix re-review (ordinary ${context.tier}-tier repair with no over-correction signal). ` +
       `The complete cumulative diff (baseline ${inputs.baselineRevision} -> task revision ${inputs.taskRevision}) remains available: ` +
       `open it with the artifact read tool at hash ${inputs.diffArtifactHash}, or inspect the task-revision checkout with your git tools. ` +
-      `Judge the fix delta below first.`;
+      `Judge the fix delta above first.`;
   }
 
   /**
@@ -1054,7 +1225,7 @@ export class NativeDeliverableReviewRuntime {
             ? `Read the complete fix delta with artifact.read at hash ${delta.deltaArtifactHash} (paging with offset/maxBytes as needed), or inspect changed files with your fs/git tools.`
             : `Inspect the fix delta between ${delta.priorHeadTree ?? "prior"} and ${delta.headTree ?? "current"} with your fs/git tools.`)
         : `Fix delta (prior reviewed head ${delta.priorHeadTree ?? "unknown"} -> current head ${delta.headTree ?? "unknown"}).\n` +
-          `Changed files:\n${delta.deltaFiles.map((path) => `- ${path}`).join("\n")}\n\nUnified fix diff:\n${delta.deltaText}` +
+          `Changed files:\n${delta.deltaFiles.map((path) => `- ${path}`).join("\n")}\n\nUnified fix diff:\n${condenseDiffEolNoiseForPrompt(delta.deltaText)}` +
           (delta.deltaArtifactHash ? `\nFix-delta bytes are also stored at artifact hash ${delta.deltaArtifactHash}.` : "");
     return [
       {
@@ -1070,7 +1241,7 @@ export class NativeDeliverableReviewRuntime {
             : "- none") +
           (delta.overCorrection
             ? diffSpill.spillCumulativeDiff
-              ? "\nThe delta touches files outside prior finding locations: the cumulative diff is linked via artifact.read below because its inline bytes exceeded the protected-context budget."
+              ? "\nThe delta touches files outside prior finding locations. Review those changes using the cumulative diff reference below."
               : "\nThe delta touches files outside prior finding locations: the full cumulative diff is included up front."
             : ""),
       ),
@@ -1114,6 +1285,7 @@ export class NativeDeliverableReviewRuntime {
     sessionId: string,
     workspacePath: string | undefined,
     counter: { calls: number },
+    visibleRechecks: ReadonlySet<string>,
   ): AgentToolRuntime {
     const lifecycle: NativeTool<unknown> = pass === "obligations"
       ? createRecordDeliverableObligationsTool(this.lifecycleOptions(context, pass, sessionId)) as NativeTool<unknown>
@@ -1125,7 +1297,7 @@ export class NativeDeliverableReviewRuntime {
               ...(context.depthRecords ? context.depthRecords : {}),
             }),
           }) as NativeTool<unknown>
-        : createSubmitDeliverableVerdictTool(this.lifecycleOptions(context, pass, sessionId)) as NativeTool<unknown>;
+        : createSubmitDeliverableVerdictTool({ ...this.lifecycleOptions(context, pass, sessionId), visibleRechecks }) as NativeTool<unknown>;
     let runtime: AgentToolRuntime;
     let broker: RoleCapabilityBroker;
     if (pass === "obligations") {
@@ -1226,17 +1398,23 @@ export class NativeDeliverableReviewRuntime {
 
   private resolvePassSessionOrdinal(context: PassContext, pass: Pass): number {
     let ordinal = 0;
-    while (
-      this.options.sessions.events(deliverySessionId(
+    for (;; ordinal += 1) {
+      const sessionId = deliverySessionId(
         context.request.runId,
         context.reviewId,
         pass,
         context.candidate.runtimeId,
         context.independence,
         ordinal,
-      )).length !== 0
-    ) {
-      ordinal += 1;
+      );
+      const events = this.options.sessions.events(sessionId);
+      if (events.length === 0) break;
+      // An outage can open a retry without making any model progress. Use the
+      // most recent session that actually checkpointed work.
+      if (events.some((event) => event.type === "session.checkpointed")) {
+        if (pass === "verdict") context.previousVerdictSessionId = sessionId;
+        if (pass === "findings") context.previousFindingsSessionId = sessionId;
+      }
     }
     if (context.retryOrdinals) context.retryOrdinals[pass] = ordinal;
     else context.retryOrdinals = { [pass]: ordinal };
@@ -1291,8 +1469,8 @@ export class NativeDeliverableReviewRuntime {
    * this review. Completed stages are never re-executed, and every
    * runner-emitted stage event is gated on its exact expected
    * predecessor, so a retried call cannot duplicate durable history.
-   * Depth work runs only while its consuming findings stage is still
-   * missing; an exact repeat performs no workspace, depth or model work.
+   * Checkpoint completed depth work independently of the findings session,
+   * so interrupting the reviewer does not discard finished Runner checks.
    */
   private async runRemainingStages(context: PassContext, reviewId: string): Promise<NativeDeliverableReviewResult> {
     const { request, inputs, candidate, independence, tier } = context;
@@ -1324,11 +1502,13 @@ export class NativeDeliverableReviewRuntime {
         workspace = await this.options.workspace.create(inputs.taskRevision);
         if (depth.affectedTests && atStage("diff_delivered")) {
           try {
-            context.depthRecords = await this.options.depth.run({
+            const sessionId = this.passSessionId(context, "findings");
+            const submittedTree = record.reviewKeyInputs?.headTree;
+            const { affectedTests, probe, checkpointDigest } = await this.options.depth.run({
               runId: request.runId,
               taskId,
               reviewId,
-              sessionId: this.passSessionId(context, "findings"),
+              sessionId,
               reviewerRuntimeId: candidate.runtimeId,
               workspacePath: workspace.path,
               taskRevision: inputs.taskRevision,
@@ -1336,8 +1516,22 @@ export class NativeDeliverableReviewRuntime {
               changedFiles: inputs.changedPaths,
               diffText: inputs.diffText,
               changeRisk: tier,
+              ...(submittedTree ? { submittedTree } : {}),
+              ...(record.depthCheckpoint ? { checkpoint: record.depthCheckpoint } : {}),
               ...(request.signal ? { signal: request.signal } : {}),
             });
+            context.depthRecords = { affectedTests, probe };
+            if (checkpointDigest && record.reviewKey) {
+              this.append(request.runId, "delivery.depth_recorded", `${reviewId}:depth:${affectedTests.evidenceIds[0]}`, {
+                taskId,
+                reviewId,
+                reviewKey: record.reviewKey,
+                sessionId,
+                inputDigest: checkpointDigest,
+                affectedTests,
+                probe,
+              });
+            }
           } catch (error) {
             return { status: "unavailable", reviewId, reason: "delivery_depth_unavailable", detail: message(error), runtimeId: candidate.runtimeId };
           }
@@ -1489,6 +1683,7 @@ export class NativeDeliverableReviewRuntime {
     prior: DeliveryReviewRecord | undefined,
     headTree: string | undefined,
     tier: DeliveryReviewTier,
+    runId: string,
   ): Promise<FixDeltaInputs | undefined> {
     if (!prior) return undefined;
     // F6: invalidation from every authentic prior tree-bound evidence
@@ -1529,7 +1724,7 @@ export class NativeDeliverableReviewRuntime {
     // prior cumulative diff's verified bytes. Unavailable, unparsed or
     // oversized bytes mean absent: line authority then rests on read
     // ranges only.
-    const priorShownLines = await this.readPriorShownLines(prior);
+    const priorShownLines = await this.readPriorShownLines(runId, prior);
     const resolved = await this.resolveFixDeltaDiff(priorBaseTree, priorHeadTree, headTree);
     if (!resolved) {
       return {
@@ -1596,18 +1791,48 @@ export class NativeDeliverableReviewRuntime {
    * tampered, unparsed or oversized bytes mean absent (line authority
    * then rests on read ranges only), never an empty fabrication.
    */
-  private async readPriorShownLines(prior: DeliveryReviewRecord): Promise<Record<string, number[]> | undefined> {
+  private async readPriorShownLines(runId: string, prior: DeliveryReviewRecord): Promise<Record<string, number[]> | undefined> {
     try {
       const hash = prior.diffArtifactHash;
       if (!/^[a-f0-9]{64}$/.test(hash)) return undefined;
       const bytes = await this.options.artifacts.get(hash);
       if (createHash("sha256").update(bytes).digest("hex") !== hash) return undefined;
       if (bytes.byteLength > 512 * 1024) return undefined;
-      const shown = parseShownLines(bytes.toString("utf8"));
+      const text = bytes.toString("utf8");
+      const capture = prior.readCapture;
+      const inspected = capture?.runId === runId && capture.reviewId === prior.reviewId &&
+        capture.sessionId === prior.sessionIds.at(-1) &&
+        capture.reads.some((read) => read.toolName === "artifact.read" && read.artifactHash === hash);
+      if (!inspected && !await this.showedCumulativeDiffInFindings(runId, prior, text)) return undefined;
+      const shown = parseShownLines(text);
       return Object.fromEntries([...shown.entries()].map(([path, numbers]) => [path, [...numbers]]));
     } catch {
       return undefined;
     }
+  }
+
+  private async showedCumulativeDiffInFindings(runId: string, prior: DeliveryReviewRecord, diffText: string): Promise<boolean> {
+    const sessionId = prior.sessionIds?.at(-2);
+    if (!sessionId) return false;
+    const events = this.options.sessions.events(sessionId);
+    const created = events[0];
+    const actor = created?.payload.actor as AgentActor | undefined;
+    const checkpointHash = events.find((event) => event.type === "session.checkpointed")?.artifactHash;
+    if (created?.type !== "session.created" || created.payload.runId !== runId || actor?.role !== "verifier" ||
+        actor.id !== prior.reviewerRuntimeId || !checkpointHash || !/^[a-f0-9]{64}$/.test(checkpointHash)) return false;
+    const bytes = await this.options.artifacts.get(checkpointHash);
+    if (createHash("sha256").update(bytes).digest("hex") !== checkpointHash) return false;
+    const [system, pack] = (JSON.parse(bytes.toString("utf8")) as { messages: AgentMessage[] }).messages;
+    if (system?.role !== "system" || system.id !== "delivery-findings-system" || pack?.role !== "user" || typeof pack.content !== "string" ||
+        pack.id !== `context:${createHash("sha256").update(pack.content, "utf8").digest("hex")}`) return false;
+    const heading = `\n\n## DIFF: submitted-diff [artifact=${prior.diffArtifactHash}]\n`;
+    const section = pack.content.indexOf(heading);
+    if (section < 0) return false;
+    const body = section + heading.length;
+    const next = pack.content.indexOf("\n\n## ", body);
+    const separator = "\n\nUnified diff:\n";
+    const inline = pack.content.indexOf(separator, body);
+    return inline >= 0 && (next < 0 || inline < next) && pack.content.startsWith(diffText, inline + separator.length);
   }
 
   private async resolveFixDeltaDiff(
@@ -1754,6 +1979,9 @@ interface PassContext {
    * (their original sessions, never re-executed).
    */
   retryOrdinals?: Partial<Record<Pass, number>>;
+  previousVerdictSessionId?: string;
+  previousFindingsSessionId?: string;
+  previousFindingsCommands?: ReturnType<typeof reviewCommandsForRetry>;
 }
 
 function passEnded(result: AgentLoopResult, pass: Pass, reviewId: string): boolean {
@@ -1969,6 +2197,7 @@ export const DELIVERABLE_REVIEW_CONTEXT_LIMITS: ContextLimits = {
   maxBytes: 512 * 1024,
   maxEstimatedTokens: 128 * 1024,
 };
+const MAX_INLINE_REVIEW_CUMULATIVE_DIFF_BYTES = 128 * 1024;
 
 function lifecycleToolForPass(pass: Pass): string {
   return pass === "obligations" ? "record_deliverable_obligations"
@@ -1996,6 +2225,14 @@ export function deliveryReviewerSystemPrompt(pass: Pass, tier: DeliveryReviewTie
             ? "Record your findings with record_deliverable_findings exactly once."
             : "At this risk tier you must use at least one inspection tool before record_deliverable_findings; the kernel refuses findings without a real inspection.",
           "Severity blocking means a criterion is not met or the change is unsafe; advisory means a gap worth noting. An empty list means the change checks out.",
+          "For each blocking finding, provide repairProof with the affected acceptance criterion ID when applicable, the smallest reproduction or inspection which distinguishes a fix, and the expected observable result. Include failing-baseline proof or cleanup proof when the criterion calls for it.",
+          "Treat clean Runner-recorded commands on this exact submitted tree (submitted-command-evidence) as Runner-attested evidence once inspected with inspect_evidence; do not redundantly re-run identical passing suites or typechecks when inspected output already covers the obligation.",
+          ...(tier === "high" ? [
+            "Start live validation with the smallest cases that prove the outstanding obligations. Run slow independent suites as separate evidence commands so each result is saved as it completes. When splitting a slow file, compare the proposed case filter with completed checks on this tree and use disjoint filters where the contract permits.",
+            "If a command times out, inspect its recorded output to identify what still needs proof and target those cases before repeating a whole slow file. A timeout is incomplete evidence. Run any exact command or suite the contract requires.",
+            "When a reproducer establishes a blocking defect, retain its repair proof. Use further checks for distinct risks and remaining required evidence.",
+            "Avoid running an entire slow test file serially when targeted --test-name-pattern filters cover the changed behavior and remaining obligations, and do not spin up temporary git worktrees of prior commits unless an acceptance criterion explicitly requires failing-baseline proof that cannot be verified from the diff and existing tests.",
+          ] : []),
           "A durable-state change needs a test through the real store across a restart/replay; an in-memory-only check is not enough.",
           ...(isReReview ? ["On this fix re-review, independently inspect and judge the repair delta first, including whether the correction introduces any regression or over-correction. Prior findings are withheld until the later verdict pass; record your own findings without inferring or reconstructing them."] : []),
           "The worker's summary and claims remain withheld until the verdict pass; judge the diff first.",
@@ -2038,6 +2275,7 @@ export interface DeliveryLifecycleToolOptions {
   ledger?: ToolInvocationLedger;
   evidenceStore?: EvidenceStore;
   sessions?: SqliteAgentSessionStore;
+  visibleRechecks?: ReadonlySet<string>;
 }
 
 function assertDeliveryReviewerContext(context: ToolExecutionContext, options: DeliveryLifecycleToolOptions): void {
@@ -2068,7 +2306,7 @@ function appendAsReviewer(
         const created = sessionEvents[0];
         const actor = created?.payload.actor as { role?: string; id?: string } | undefined;
         if (created?.type !== "session.created" || created.payload.runId !== options.runId || actor?.role !== "verifier" || actor.id !== options.runtimeId || sessionEvents.some((event) => event.type === "session.completed" || event.type === "session.submitted" || event.type === "session.suspended") || review.sessionIds.includes(options.sessionId)) throw new Error("Read capture requires the active fresh native verdict session.");
-        const capture = captureReviewReads(options.ledger, { runId: options.runId, taskId: options.taskId, reviewId: options.reviewId, changeSetId: review.changeSetId, submissionAttempt: review.submissionAttempt, reviewerRuntimeId: options.runtimeId, reviewerModelIdentity: review.reviewerModelIdentity!, sessionId: options.sessionId }, options.evidenceStore);
+        const capture = captureReviewReads(options.ledger, { runId: options.runId, taskId: options.taskId, reviewId: options.reviewId, changeSetId: review.changeSetId, submissionAttempt: review.submissionAttempt, reviewerRuntimeId: options.runtimeId, reviewerModelIdentity: review.reviewerModelIdentity!, sessionId: options.sessionId }, options.evidenceStore, options.visibleRechecks);
         options.store.append({ runId: options.runId, type: "delivery.reads_captured", occurredAt: options.clock(), actor: { role: "runner", id: DELIVERY_REVIEW_RUNNER_ID }, idempotencyKey: `delivery-reads:${options.reviewId}:${options.sessionId}:${createHash("sha256").update(JSON.stringify(capture)).digest("hex")}`, payload: { taskId: options.taskId, reviewId: options.reviewId, sessionId: options.sessionId, capture } });
       }
     }
@@ -2170,6 +2408,16 @@ export function createRecordDeliverableFindingsTool(
                 requirementId: { type: "string", minLength: 1 },
                 evidenceRefs: { type: "array", items: { type: "string", minLength: 1 } },
                 defectClass: { type: "string", minLength: 1 },
+                repairProof: {
+                  type: "object",
+                  properties: {
+                    criterionId: { type: "string", minLength: 1 },
+                    check: { type: "string", minLength: 1, maxLength: 800 },
+                    expected: { type: "string", minLength: 1, maxLength: 800 },
+                  },
+                  required: ["check", "expected"],
+                  additionalProperties: false,
+                },
                 lateFinding: {
                   type: "object",
                   properties: {
@@ -2375,4 +2623,303 @@ class InspectionCountingRuntime implements AgentToolRuntime {
     if (!result.isError && !this.inner.isLifecycleTool(call.name)) this.counter.calls += 1;
     return result;
   }
+}
+
+const MAX_PROMPT_SELECTED_TESTS = 25;
+
+/**
+ * Keeps delivery depth prompt sections compact when affected-tests falls back
+ * to a large full_suite list (hundreds of test paths), without mutating the
+ * durable `DeliveryAffectedTestsScope` record stored in the scheduler log.
+ */
+export function condenseDeliveryDepthForPrompt(
+  depthRecords: { affectedTests: DeliveryAffectedTestsScope; probe: DeliveryProbeRecord },
+): {
+  affectedTests: DeliveryAffectedTestsScope & {
+    selectedTestsCount?: number;
+    selectedTestsOmitted?: number;
+  };
+  probe: DeliveryProbeRecord;
+} {
+  const { affectedTests, probe } = depthRecords;
+  if (affectedTests.selectedTests.length <= MAX_PROMPT_SELECTED_TESTS) {
+    return depthRecords;
+  }
+  const changedSet = new Set(affectedTests.changedFiles);
+  const prioritized = affectedTests.selectedTests.filter((path) => changedSet.has(path));
+  const seen = new Set(prioritized);
+  const kept = [...prioritized];
+  for (const path of affectedTests.selectedTests) {
+    if (kept.length >= 20) break;
+    if (!seen.has(path)) {
+      seen.add(path);
+      kept.push(path);
+    }
+  }
+  return {
+    affectedTests: {
+      ...affectedTests,
+      selectedTests: kept,
+      selectedTestsCount: affectedTests.selectedTests.length,
+      selectedTestsOmitted: affectedTests.selectedTests.length - kept.length,
+    },
+    probe,
+  };
+}
+
+const EOL_NOISE_MIN_LINES = 20;
+const EOL_NOISE_MYERS_MAX_EDITS = 1_500;
+const EOL_NOISE_CONTEXT_LINES = 3;
+
+/**
+ * Condenses bulk CRLF <-> LF whole-file churn in unified diffs for model prompt
+ * rendering only, without touching durable diff artifacts, `deltaHunks`, or
+ * Runner encoding findings. On Windows, a single CRLF <-> LF flip in a large
+ * file otherwise dumps hundreds of KB of identical `-line\r` / `+line` lines
+ * into every pass and turn of a delivery review.
+ */
+export function condenseDiffEolNoiseForPrompt(diffText: string): string {
+  if (!diffText.includes("\r") || !diffText.includes("diff --git ")) return diffText;
+  const sections = diffText.split(/^(?=diff --git )/m);
+  let changed = false;
+  const rendered = sections.map((section) => {
+    if (!section.startsWith("diff --git ")) return section;
+    const condensed = condenseFileSectionEolNoise(section);
+    if (condensed !== undefined && condensed.length < section.length) {
+      changed = true;
+      return condensed;
+    }
+    return section;
+  });
+  return changed ? rendered.join("") : diffText;
+}
+
+function condenseFileSectionEolNoise(section: string): string | undefined {
+  const lines = section.split("\n");
+  const firstHunkIndex = lines.findIndex((line) => line.startsWith("@@ "));
+  if (firstHunkIndex < 0) return undefined;
+
+  let adds = 0;
+  let dels = 0;
+  let addCr = 0;
+  let delCr = 0;
+  for (let i = firstHunkIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      adds += 1;
+      if (line.endsWith("\r")) addCr += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      dels += 1;
+      if (line.endsWith("\r")) delCr += 1;
+    }
+  }
+  if (dels < EOL_NOISE_MIN_LINES || adds < EOL_NOISE_MIN_LINES) return undefined;
+  const crlfToLf = delCr / dels >= 0.8 && addCr / adds <= 0.1;
+  const lfToCrlf = addCr / adds >= 0.8 && delCr / dels <= 0.1;
+  if (!crlfToLf && !lfToCrlf) return undefined;
+  const direction = crlfToLf ? "CRLF -> LF" : "LF -> CRLF";
+
+  const headerLines = lines.slice(0, firstHunkIndex);
+  const hunkIndices: number[] = [];
+  for (let i = firstHunkIndex; i < lines.length; i += 1) {
+    if (lines[i]!.startsWith("@@ ")) hunkIndices.push(i);
+  }
+
+  const outHunks: string[] = [];
+  let totalSemanticEdits = 0;
+  for (let h = 0; h < hunkIndices.length; h += 1) {
+    const startIdx = hunkIndices[h]!;
+    const endIdx = h + 1 < hunkIndices.length ? hunkIndices[h + 1]! : lines.length;
+    const rawHunk = lines.slice(startIdx, endIdx);
+    const parsedHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(rawHunk[0]!);
+    if (!parsedHeader) return undefined;
+    const oldStart = Number(parsedHeader[1]);
+    const newStart = Number(parsedHeader[3]);
+
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    for (let i = 1; i < rawHunk.length; i += 1) {
+      const line = rawHunk[i]!;
+      if (line.startsWith("\\ ")) continue;
+      if (line === "" && i === rawHunk.length - 1 && h === hunkIndices.length - 1) continue;
+      if (line.startsWith("-")) {
+        oldLines.push(stripTrailingCr(line.slice(1)));
+      } else if (line.startsWith("+")) {
+        newLines.push(stripTrailingCr(line.slice(1)));
+      } else if (line.startsWith(" ")) {
+        const body = stripTrailingCr(line.slice(1));
+        oldLines.push(body);
+        newLines.push(body);
+      } else {
+        return undefined;
+      }
+    }
+
+    const semantic = buildSemanticUnifiedHunks(oldLines, newLines, oldStart, newStart);
+    if (semantic === undefined) {
+      outHunks.push(rawHunk.join("\n"));
+      totalSemanticEdits += 1;
+    } else if (semantic.length > 0) {
+      outHunks.push(...semantic);
+      totalSemanticEdits += semantic.length;
+    }
+  }
+
+  const trailingNewline = section.endsWith("\n") ? "\n" : "";
+  if (totalSemanticEdits === 0) {
+    return `${headerLines.join("\n")}\n[Prompt diff condensed: line-ending-only change (${direction}, ${dels} lines; 0 semantic line changes). Exact raw bytes are in the diff artifact and Runner encoding findings.]${trailingNewline}`;
+  }
+  return `${headerLines.join("\n")}\n[Prompt diff condensed: file line endings changed (${direction}); showing semantic hunks ignoring CR-at-EOL. Exact raw bytes are in the diff artifact and Runner encoding findings.]\n${outHunks.join("\n")}${trailingNewline}`;
+}
+
+function stripTrailingCr(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+type DiffOp = { kind: "eq" | "del" | "ins"; line: string };
+
+function buildSemanticUnifiedHunks(
+  oldLines: readonly string[],
+  newLines: readonly string[],
+  oldStart: number,
+  newStart: number,
+): string[] | undefined {
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const midOld = oldLines.slice(prefix, oldLines.length - suffix);
+  const midNew = newLines.slice(prefix, newLines.length - suffix);
+  if (midOld.length === 0 && midNew.length === 0) return [];
+
+  const midOps = myersLineDiff(midOld, midNew, EOL_NOISE_MYERS_MAX_EDITS);
+  if (!midOps) return undefined;
+
+  const ops: DiffOp[] = [];
+  for (let i = 0; i < prefix; i += 1) ops.push({ kind: "eq", line: oldLines[i]! });
+  for (const op of midOps) ops.push(op);
+  for (let i = oldLines.length - suffix; i < oldLines.length; i += 1) {
+    ops.push({ kind: "eq", line: oldLines[i]! });
+  }
+
+  // Group non-equal ops into unified diff hunks with bounded context.
+  const oldLineNum: number[] = new Array(ops.length);
+  const newLineNum: number[] = new Array(ops.length);
+  let o = oldStart;
+  let n = newStart;
+  for (let i = 0; i < ops.length; i += 1) {
+    oldLineNum[i] = o;
+    newLineNum[i] = n;
+    const kind = ops[i]!.kind;
+    if (kind !== "ins") o += 1;
+    if (kind !== "del") n += 1;
+  }
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < ops.length; i += 1) {
+    if (ops[i]!.kind === "eq") continue;
+    const start = Math.max(0, i - EOL_NOISE_CONTEXT_LINES);
+    const end = Math.min(ops.length - 1, i + EOL_NOISE_CONTEXT_LINES);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, end);
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  return ranges.map(({ start, end }) => {
+    let oCount = 0;
+    let nCount = 0;
+    const body: string[] = [];
+    for (let i = start; i <= end; i += 1) {
+      const op = ops[i]!;
+      if (op.kind === "eq") {
+        oCount += 1;
+        nCount += 1;
+        body.push(` ${op.line}`);
+      } else if (op.kind === "del") {
+        oCount += 1;
+        body.push(`-${op.line}`);
+      } else {
+        nCount += 1;
+        body.push(`+${op.line}`);
+      }
+    }
+    const hOldStart = oCount === 0 ? Math.max(0, oldLineNum[start]! - 1) : oldLineNum[start]!;
+    const hNewStart = nCount === 0 ? Math.max(0, newLineNum[start]! - 1) : newLineNum[start]!;
+    return `@@ -${hOldStart},${oCount} +${hNewStart},${nCount} @@\n${body.join("\n")}`;
+  });
+}
+
+function myersLineDiff(
+  a: readonly string[],
+  b: readonly string[],
+  maxEdits: number,
+): DiffOp[] | undefined {
+  const n = a.length;
+  const m = b.length;
+  const maxD = Math.min(maxEdits, n + m);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  const trace: Int32Array[] = [];
+
+  for (let d = 0; d <= maxD; d += 1) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[k - 1 + offset]! < v[k + 1 + offset]!)) {
+        x = v[k + 1 + offset]!;
+      } else {
+        x = v[k - 1 + offset]! + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[k + offset] = x;
+      if (x >= n && y >= m) {
+        const ops: DiffOp[] = [];
+        let bx = n;
+        let by = m;
+        for (let step = d; step > 0; step -= 1) {
+          const prev = trace[step]!;
+          const bk = bx - by;
+          const prevK =
+            bk === -step || (bk !== step && prev[bk - 1 + offset]! < prev[bk + 1 + offset]!)
+              ? bk + 1
+              : bk - 1;
+          const prevX = prev[prevK + offset]!;
+          const prevY = prevX - prevK;
+          while (bx > prevX && by > prevY) {
+            bx -= 1;
+            by -= 1;
+            ops.push({ kind: "eq", line: a[bx]! });
+          }
+          if (bx === prevX) {
+            by -= 1;
+            ops.push({ kind: "ins", line: b[by]! });
+          } else {
+            bx -= 1;
+            ops.push({ kind: "del", line: a[bx]! });
+          }
+        }
+        while (bx > 0 && by > 0) {
+          bx -= 1;
+          by -= 1;
+          ops.push({ kind: "eq", line: a[bx]! });
+        }
+        ops.reverse();
+        return ops;
+      }
+    }
+  }
+  return undefined;
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Download, FolderClosed, Network, ScrollText, Sparkles } from "lucide-react";
 import { Markdown } from "@/components/Markdown";
 import { cn } from "@/lib/utils";
@@ -24,6 +24,19 @@ export interface BuildFeedMessage {
 }
 
 export type BuildActorRole = "architect" | "worker" | "subagent" | "verifier" | "model";
+
+const roleFilters = [
+  { id: "all", label: "All" },
+  { id: "architect", label: "Architect" },
+  { id: "worker", label: "Workers" },
+  { id: "verifier", label: "Verifier" },
+] as const;
+
+type RoleFilter = (typeof roleFilters)[number]["id"];
+
+function matchesRole(role: BuildActorRole, filter: RoleFilter): boolean {
+  return filter === "all" || role === filter || (filter === "worker" && role === "subagent");
+}
 
 /** A runner step in progress outside model turns: a verification checkout, an install, a check. */
 export interface RunnerActivityRow {
@@ -66,6 +79,10 @@ export function sortedBuildFeed(messages: readonly BuildFeedMessage[]): BuildFee
     a.round - b.round || (a.ordinal ?? 0) - (b.ordinal ?? 0) ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );
+}
+
+export function filterBuildFeed(messages: readonly BuildFeedMessage[], filter: RoleFilter): readonly BuildFeedMessage[] {
+  return filter === "all" ? messages : messages.filter((message) => matchesRole(buildActorRole(message), filter));
 }
 
 const roleTone: Record<BuildActorRole, string> = {
@@ -229,6 +246,7 @@ export function BuildTranscriptFeed({
   activeActors = [],
   runnerActivity = [],
   runtimeEfforts = {},
+  cliAttempts,
   onDownload,
 }: {
   messages: BuildFeedMessage[];
@@ -236,12 +254,16 @@ export function BuildTranscriptFeed({
   activeActors?: ActiveBuildActor[];
   runnerActivity?: RunnerActivityRow[];
   runtimeEfforts?: Readonly<Record<string, string>>;
+  cliAttempts?: ReactNode;
   onDownload: () => void;
 }) {
   const sorted = useMemo(() => sortedBuildFeed(messages), [messages]);
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>("all");
+  const filtered = useMemo(() => filterBuildFeed(sorted, roleFilter), [sorted, roleFilter]);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [now, setNow] = useState(() => Date.now());
-  const hasRunnerActivity = runnerActivity.length > 0;
+  const hasRunnerActivity = roleFilter === "all" && runnerActivity.length > 0;
+  const showCliAttempts = roleFilter === "worker" && Boolean(cliAttempts);
   useEffect(() => {
     if (!hasRunnerActivity) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -250,8 +272,8 @@ export function BuildTranscriptFeed({
   const [manualExpansion, setManualExpansion] = useState<Record<string, boolean>>({});
   const tailRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
-  const visible = sorted.slice(-visibleCount);
-  const hiddenCount = Math.max(0, sorted.length - visible.length);
+  const visible = filtered.slice(-visibleCount);
+  const hiddenCount = filtered.length - visible.length;
   const activeLiveSessionIds = new Set(
     visible
       .filter((message) => Boolean(message.streaming || message.liveActive) && Boolean(message.sessionId))
@@ -268,6 +290,7 @@ export function BuildTranscriptFeed({
       .map((message) => buildActorRole(message))
   );
   const unstreamedActiveActors = activeActors.filter((actor) => {
+    if (!matchesRole(actor.role, roleFilter)) return false;
     if (activeLiveSessionIds.has(actor.id)) return false;
     const key = `${actor.role}:${actor.taskId ?? ""}:${actor.modelId ?? ""}`;
     if (streamingActorKeys.has(key)) return false;
@@ -292,14 +315,14 @@ export function BuildTranscriptFeed({
     };
   }, []);
 
-  const latest = sorted.at(-1);
+  const latest = filtered.at(-1);
   const latestSize = (latest?.content.length ?? 0) +
     (latest?.segments?.reduce((sum, segment) => sum + segment.text.length, 0) ?? 0);
   useEffect(() => {
-    if (!active || !followRef.current || sorted.length === 0) return;
+    if (!active || !followRef.current || filtered.length === 0) return;
     const frame = requestAnimationFrame(() => tailRef.current?.scrollIntoView({ block: "end" }));
     return () => cancelAnimationFrame(frame);
-  }, [active, latestSize, sorted.length]);
+  }, [active, latestSize, filtered.length]);
 
   return (
     <section aria-label="Build transcript" className="mx-auto w-full max-w-4xl">
@@ -309,7 +332,7 @@ export function BuildTranscriptFeed({
           <div>
             <h2 className="text-base font-semibold tracking-tight">Build transcript</h2>
             <p className="text-xs text-muted-foreground">
-              Architect, workers and verifiers · {sorted.length} turn{sorted.length === 1 ? "" : "s"}
+              {filtered.length} turn{filtered.length === 1 ? "" : "s"}
             </p>
           </div>
         </div>
@@ -319,13 +342,27 @@ export function BuildTranscriptFeed({
           <Download className="h-3.5 w-3.5" /> Export
         </button>
       </div>
-      {sorted.length === 0 && activeActors.length === 0 && runnerActivity.length === 0 ? (
+      <div role="group" aria-label="Transcript role" className="mb-4 flex flex-wrap gap-1.5">
+        {roleFilters.map(({ id, label }) => (
+          <button key={id} type="button" aria-pressed={roleFilter === id}
+            onClick={() => { setRoleFilter(id); setVisibleCount(PAGE_SIZE); }}
+            className={cn(
+              "rounded-md border px-3 py-1.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-primary",
+              roleFilter === id ? "border-primary/30 bg-primary/10 text-primary" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {showCliAttempts && <div className="mb-5">{cliAttempts}</div>}
+      {filtered.length === 0 && unstreamedActiveActors.length === 0 && !hasRunnerActivity && !showCliAttempts ? (
         <div className="rounded-xl border border-dashed bg-card/30 px-6 py-14 text-center">
           <Sparkles className="mx-auto mb-3 h-7 w-7 text-primary/70" aria-hidden="true" />
-          <h3 className="text-sm font-semibold">{active ? "Waiting for the first model turn" : "No transcript recorded yet"}</h3>
-          <p className="mx-auto mt-2 max-w-md text-sm text-muted-foreground">
-            {active ? "Model output will appear here as the build progresses." : "Start or resume a build to see the architect, workers and verifier together."}
-          </p>
+          <h3 className="text-sm font-semibold">
+            {roleFilter === "all"
+              ? active ? "Waiting for the first model turn" : "No transcript recorded yet"
+              : "No turns recorded for this role"}
+          </h3>
         </div>
       ) : (
         <div className="relative">
@@ -427,7 +464,7 @@ export function BuildTranscriptFeed({
           </ol>
         </div>
       )}
-      {runnerActivity.length > 0 && (
+      {hasRunnerActivity && (
         <div className="mt-2 space-y-2 border-t pt-4" aria-label="Runner steps in progress">
           {runnerActivity.map((step) => (
             <div key={step.id} className="flex min-w-0 flex-nowrap items-center gap-2 pl-2 text-sm text-muted-foreground">

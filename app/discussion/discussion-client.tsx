@@ -88,7 +88,7 @@ import type {
 } from "@/lib/db/schema";
 import type { OrchestratorEvent } from "@/lib/orchestrator/engine";
 import type { BuildSkillEvent } from "@/lib/skills/types";
-import { getModelDisplayName } from "@/lib/providers/catalog";
+import { formatModelChoiceLabel, getModelDisplayName } from "@/lib/providers/catalog";
 import { getModelPricing } from "@/lib/providers/pricing";
 import { getModeLabel, getReasoningLabel } from "@/lib/orchestrator/config";
 import { diagnosticPhaseForBuildStop } from "@/lib/orchestrator/build-stop-diagnostics";
@@ -219,7 +219,7 @@ import { BuildPlanView } from "@/components/build/BuildPlanView";
 import { LoadingNotice } from "@/components/build/LoadingNotice";
 import { EnvironmentInventoryPanel } from "@/components/build/EnvironmentInventoryPanel";
 import { CliAttemptsPanel, type CliRunningTail } from "@/components/build/CliAttemptsPanel";
-import { cliAttemptViews, cliLiveTails, type CliAttemptView } from "@/lib/client/cli-workers";
+import { cliAttemptViews, cliLiveTails } from "@/lib/client/cli-workers";
 import { VerificationSummary } from "@/components/build/VerificationSummary";
 import { buildCrewFromDiscussion, selectBuildCrewRuntimes } from "@/lib/client/build-crew";
 import {
@@ -354,7 +354,6 @@ function DiscussionPageInner() {
     useState<NativeBuildObservability | null>(null);
   const [nativeActivity, setNativeActivity] = useState<NativeBuildActivity[]>([]);
   const [nativeEvents, setNativeEvents] = useState<NativeBuildEvent[]>([]);
-  const [nativeCliAttempts, setNativeCliAttempts] = useState<CliAttemptView[]>([]);
   const [nativeProjection, setNativeProjection] =
     useState<NativeBuildProjection | null>(null);
   const [nativeRunState, setNativeRunState] = useState<NativeRunProjection["state"] | undefined>(undefined);
@@ -1486,11 +1485,6 @@ function DiscussionPageInner() {
         const eventsChanged = mergedEvents !== priorEvents || nativeEventsRef.current?.runId !== runId;
         nativeEventsRef.current = { runId, cursor: nextEventsCursor, events: mergedEvents };
         if (eventsChanged) setNativeEvents(mergedEvents);
-        // CLI workers (CW9): each recorded CLI run, with the Runner's re-runs of the checks it reported.
-        setNativeCliAttempts(cliAttemptViews(mergedEvents, {
-          taskTitles: Object.fromEntries(Object.values(projection.tasks).map((task) => [task.id, task.objective])),
-          evidence: observability?.evidence,
-        }));
         setArchitectHandoff(handoffs.architect);
         setVerifierSelection(handoffs.verifier);
         setProjectHandoff(handoffs.project);
@@ -1833,13 +1827,13 @@ function DiscussionPageInner() {
     setArchitectHandoffPending(runtimeId);
     setArchitectHandoffError(null);
     try {
-      // Credentials and models saved since the failure reach the run while it is still paused, so a
-      // handoff back to a provider whose token was just fixed runs on the new one.
-      const { applyNativeBuildCrew } = await import("@/lib/client/native-build-engine");
-      await applyNativeBuildCrew(
+      // Refresh saved credentials and account-peer tokens for the crew AND the selected runtime
+      // without prematurely rewriting the crew or closing the pending Architect handoff offer.
+      const { refreshNativeBuildRuntimeConfigs } = await import("@/lib/client/native-build-engine");
+      await refreshNativeBuildRuntimeConfigs(
         { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
         latestDiscussion,
-        latestDiscussion.nativeBuildRunId,
+        [runtimeId],
       );
       await selectNativeArchitectHandoff(
         { url: latestDiscussion.runnerUrl, token: latestDiscussion.runnerToken },
@@ -2356,6 +2350,13 @@ function DiscussionPageInner() {
     nativeTranscript,
     nativeFiles,
   });
+  const nativeCliAttempts = useMemo(() => {
+    if (!nativeProjection || nativeProjection.runId !== discussion?.nativeBuildRunId) return [];
+    return cliAttemptViews(nativeEvents, {
+      taskTitles: Object.fromEntries(Object.values(nativeProjection.tasks).map((task) => [task.id, task.objective])),
+      evidence: nativeObservability?.runId === nativeProjection.runId ? nativeObservability.evidence : undefined,
+    });
+  }, [discussion?.nativeBuildRunId, nativeEvents, nativeObservability, nativeProjection]);
   const currentNativeFiles = buildAttachmentView.nativeFiles;
   const nativeArtifactFiles = currentNativeFiles ? buildAttachmentView.files.map((file) => ({
     ...file,
@@ -3008,7 +3009,7 @@ function DiscussionPageInner() {
                     : undefined}
                   onClick={() => void handleVerifierSelection(runtimeId)}
                 >
-                  {verifierSelectionPending === runtimeId ? "Selecting…" : getModelDisplayName(runtimeId)}
+                  {verifierSelectionPending === runtimeId ? "Selecting…" : formatRuntimeChoiceLabel(runtimeId)}
                   {runtimeId === configuredVerifierRuntimeId && (
                     <span className="ml-1 text-xs text-muted-foreground">(your verifier)</span>
                   )}
@@ -3052,7 +3053,7 @@ function DiscussionPageInner() {
                 disabled={architectHandoffPending !== null}
                 onClick={() => void handleArchitectHandoff(runtimeId)}
               >
-                {architectHandoffPending === runtimeId ? "Switching…" : getModelDisplayName(runtimeId)}
+                {architectHandoffPending === runtimeId ? "Switching…" : formatRuntimeChoiceLabel(runtimeId)}
               </Button>
             ))}
           >
@@ -3285,6 +3286,7 @@ function DiscussionPageInner() {
           messages={[...buildTranscriptMessages, ...nativeLiveTranscriptMessages]}
           active={isActive}
           runtimeEfforts={buildRuntimeEfforts}
+          cliAttempts={nativeCliAttempts.length > 0 ? <CliAttemptsPanel attempts={nativeCliAttempts} /> : undefined}
           activeActors={isActive ? activeNativeAgents
             .slice(0, 8)
             .map((agent) => {
@@ -3389,14 +3391,16 @@ function DiscussionPageInner() {
         ...(identity?.taskTitle ? { taskTitle: identity.taskTitle } : {}),
       };
     });
+    const crewModelLabel = (modelId: string) =>
+      formatModelChoiceLabel(modelId, modelNames[modelId]);
     const withEffort = (member: { modelId: string; reasoningEffort: Parameters<typeof getReasoningLabel>[0] }) =>
       member.reasoningEffort === "default"
-        ? modelLabel(member.modelId)
-        : `${modelLabel(member.modelId)} (${getReasoningLabel(member.reasoningEffort).toLowerCase()})`;
+        ? crewModelLabel(member.modelId)
+        : `${crewModelLabel(member.modelId)} (${getReasoningLabel(member.reasoningEffort).toLowerCase()})`;
     // No workers means the Architect's model implements the tasks.
     const workerNames = crew
       ? crew.workers.length > 0 ? crew.workers.map(withEffort) : [withEffort(crew.architect)]
-      : participantIds.map(modelLabel);
+      : participantIds.map(crewModelLabel);
     return (
       <BuildWorkspace
         topic={discussion.topic}
@@ -4187,6 +4191,10 @@ function statusMeta(status: string): {
 }
 
 const OBSERVABILITY_REFRESH_MS = 30_000;
+
+function formatRuntimeChoiceLabel(runtimeId: string): string {
+  return formatModelChoiceLabel(runtimeId);
+}
 
 function verifierSelectionReasonText(reason: string): string {
   switch (reason) {

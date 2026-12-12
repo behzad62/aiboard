@@ -331,6 +331,12 @@ export class TaskScheduler {
           // T3a repair (B1c): only tasks bound to the current ready plan may
           // be dispatched; anything else is skipped without spending work.
           if (explicitStartBlocked(projection) || newPolicyTaskAdmissionBlocked(projection, task.id)) continue;
+          if (this.currentDependencyBlock(projection, task)) {
+            if (!(await this.fenceDependencyBlockedAttempt(projection, task))) return;
+            projection = this.projection();
+            if (projection.status !== "running" || hasPendingUserGuidance(projection)) return;
+            continue;
+          }
           this.assertCurrentPlanningArtifact(projection);
           // T4: restart reconciliation with authenticated ownership. A
           // live claim owned by another writer, or an unknown running
@@ -361,6 +367,13 @@ export class TaskScheduler {
           // task. Either way the task is skipped cleanly, never thrown.
           if (newPolicyAdmissionClosed(projection)) return;
           if (explicitStartBlocked(projection) || newPolicyTaskAdmissionBlocked(projection, task.id)) continue;
+          const currentTask = projection.tasks[task.id];
+          if (currentTask && this.currentDependencyBlock(projection, currentTask)) {
+            if (!(await this.fenceDependencyBlockedAttempt(projection, currentTask))) return;
+            projection = this.projection();
+            if (projection.status !== "running" || hasPendingUserGuidance(projection)) return;
+            continue;
+          }
           this.assertCurrentPlanningArtifact(projection);
           if (
             this.restartOwnership(projection, projection.tasks[task.id] ?? task) !==
@@ -402,22 +415,13 @@ export class TaskScheduler {
           // nothing. Retry that stop first; an unproven one keeps the claim.
           if (this.driver.retryStop) {
             const resumed = projection.tasks[task.id];
-            const prior: WorkerAssignment = {
-              runId: this.runId,
-              task: { ...resumed },
-              attempt: resumed.attempt,
-              workerId: resumed.assignedWorkerId ?? standardWorkerId(resumed.id, resumed.attempt),
-              workspacePath,
-            };
-            try {
-              await this.driver.retryStop(prior);
-            } catch (error) {
-              this.recordStopUnproven(resumed, prior,
-                `The earlier run of this attempt could not be proven stopped: ${errorMessage(error)}`,
-                { type: "paused", reason: "process_stop_unproven" }, true);
-              return;
-            }
+            const claim = this.livePacketAssignment(projection, task.id);
+            if (!(await this.retryEarlierWorkerStop(resumed, workspacePath, this.driver.retryStop))) return;
             projection = this.projection();
+            if (claim && this.currentDependencyBlock(projection, projection.tasks[task.id])) {
+              this.releaseDependencyBlockedClaim(resumed, claim);
+              projection = this.projection();
+            }
             if (projection.status !== "running" || hasPendingUserGuidance(projection)) return;
             const after = projection.tasks[task.id];
             if (after?.status !== "running" || after.attempt !== resumed.attempt ||
@@ -428,6 +432,7 @@ export class TaskScheduler {
           // transition/dispatch below are synchronous, so no change can land
           // between them and tick() never throws an admission error.
           if (explicitStartBlocked(projection) || newPolicyTaskAdmissionBlocked(projection, task.id)) continue;
+          if (this.currentDependencyBlock(projection, projection.tasks[task.id])) continue;
           this.assertCurrentPlanningArtifact(projection);
           // T4: the restart path reuses the durable packet claim — it never
           // appends a competing reservation for the same packet.
@@ -484,6 +489,7 @@ export class TaskScheduler {
         if (explicitStartBlocked(projection) || newPolicyTaskAdmissionBlocked(projection, taskId)) continue;
         this.assertCurrentPlanningArtifact(projection);
         const current = projection.tasks[taskId];
+        if (this.currentDependencyBlock(projection, current)) continue;
         // T4: dependency/resource admission — overlapping writes, aliased
         // paths, shared DB/port/schema/config resources, a shared
         // worktree, or an unknown running writer each prevent dual
@@ -977,6 +983,7 @@ export class TaskScheduler {
               task.status === "running" ||
               task.status === "waiting_guidance",
             )
+            .filter((task) => !this.stoppedAttemptWaitingForDependency(projection, task))
             .map((task) => task.id),
         ).size
       : 0;
@@ -999,6 +1006,61 @@ export class TaskScheduler {
       }
     }
     return undefined;
+  }
+
+  private stoppedAttemptWaitingForDependency(projection: SchedulerProjection, task: BuildTask): boolean {
+    if (
+      this.active.has(task.id) ||
+      projection.unprovenWorkerStops?.[task.id] ||
+      this.unrecordedStops.has(task.id) ||
+      !this.currentDependencyBlock(projection, task)
+    ) return false;
+    // A replanned dependency can run while the suspended attempt keeps its checkpoint.
+    // Only an exact, stopped and fenced writer can give up its scheduler slot.
+    const assignments = this.packetAssignmentEntries(projection, task.id);
+    const latest = assignments.at(-1)?.claim;
+    return latest?.state === "stopped_fenced" &&
+      latest.workerOrSessionId === workerIdFor(task) &&
+      !assignments.some((entry) => entry.status === "claimed");
+  }
+
+  private async fenceDependencyBlockedAttempt(projection: SchedulerProjection, task: BuildTask): Promise<boolean> {
+    const claim = this.livePacketAssignment(projection, task.id);
+    if (!claim || claim.workerOrSessionId !== workerIdFor(task) || !this.driver.retryStop) return true;
+    if (!(await this.retryEarlierWorkerStop(task, claim.branchOrWorktree, this.driver.retryStop))) return false;
+    this.releaseDependencyBlockedClaim(task, claim);
+    return true;
+  }
+
+  private async retryEarlierWorkerStop(
+    task: BuildTask,
+    workspacePath: string,
+    retryStop: NonNullable<WorkerRuntimeDriver["retryStop"]>,
+  ): Promise<boolean> {
+    const prior: WorkerAssignment = {
+      runId: this.runId,
+      task: { ...task },
+      attempt: task.attempt,
+      workerId: workerIdFor(task),
+      workspacePath,
+    };
+    try {
+      await retryStop.call(this.driver, prior);
+      return true;
+    } catch (error) {
+      this.recordStopUnproven(task, prior,
+        `The earlier run of this attempt could not be proven stopped: ${errorMessage(error)}`,
+        { type: "paused", reason: "process_stop_unproven" }, true);
+      return false;
+    }
+  }
+
+  private releaseDependencyBlockedClaim(task: BuildTask, claim: AssignmentClaim): void {
+    if (workerIdFor(task) !== claim.workerOrSessionId) return;
+    this.releasePacketClaim(task.id, "stopped_fenced", "dependency_blocked_worker_stop_proven", {
+      id: claim.id,
+      attempt: task.attempt,
+    });
   }
 
   private workerBound(projection: SchedulerProjection): number {
@@ -1097,6 +1159,7 @@ export class TaskScheduler {
         claims.push(taskWriteClaimFromAssignment(live, task.id));
         continue;
       }
+      if (this.stoppedAttemptWaitingForDependency(projection, task)) continue;
       if (!contract) {
         claims.push({
           taskId: task.id,
@@ -1273,11 +1336,15 @@ export class TaskScheduler {
     taskId: string,
     state: "released" | "stopped_fenced",
     writerStopEvidence?: string,
+    expected?: { id: string; attempt: number },
   ): void {
     const projection = this.projection();
     if (projection.planningPolicyVersion !== 1) return;
     const live = this.livePacketAssignment(projection, taskId);
     if (!live) return;
+    const task = projection.tasks[taskId];
+    if (expected && (live.id !== expected.id || task?.attempt !== expected.attempt ||
+      workerIdFor(task) !== live.workerOrSessionId)) return;
     const evidence = (writerStopEvidence ?? "").trim() || "worker_failed";
     const released = releaseAssignmentClaim(
       live,

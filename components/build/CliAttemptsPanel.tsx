@@ -1,5 +1,6 @@
 "use client";
 
+import { useId } from "react";
 import { CheckCircle2, Clock3, XCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import type { CliAttemptView, CliLiveTail, CliRerunView } from "@/lib/client/cli-workers";
@@ -80,7 +81,7 @@ export function CliAttemptCard({ attempt, tail }: { attempt: CliAttemptView; tai
     ["Model", attempt.reportedModel && attempt.model && attempt.reportedModel !== attempt.model ? `${attempt.model} (ran ${attempt.reportedModel})` : model],
     ["Outcome", attempt.outcomeLabel],
     ["Commits replaced", attempt.replacedCliCommits === undefined
-      ? "not collected yet"
+      ? attempt.collected ? "none" : "not collected yet"
       : attempt.replacedCliCommits === 0
         ? "none"
         : `${attempt.replacedCliCommits}: the CLI committed; the Runner undid those commits and kept their changes for its own checked commit`],
@@ -177,6 +178,7 @@ export function CliAttemptsPanel({
   tails?: CliRunningTail[];
   limit?: number;
 }) {
+  const headingId = useId();
   // A run's tail is its own live turn (CLI_LIVE_TURN_BASE + its run number); a tail with no record yet is a CLI
   // still running, or one that finished moments ago.
   const tailKey = (sessionId: string, runNumber: number) => `${sessionId}\u0000${runNumber}`;
@@ -186,8 +188,8 @@ export function CliAttemptsPanel({
     tails.find((tail) => !tail.streaming && tail.sessionId === attempt.sessionId && tail.runNumber === attempt.runNumber);
   if (attempts.length === 0 && running.length === 0) return null;
   return (
-    <section aria-labelledby="details-cli-title" className="space-y-2 text-sm">
-      <h3 id="details-cli-title" className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+    <section aria-labelledby={headingId} className="space-y-2 text-sm">
+      <h3 id={headingId} className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
         CLI workers
       </h3>
       {running.map((tail) => (

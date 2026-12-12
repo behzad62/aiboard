@@ -87,7 +87,7 @@ export function assertSubprocessCleanupSettled(
         (record.state === "reused" || record.state === "launch_not_proven") &&
         record.cleanup.state === "not_required";
       const isCleaned = record?.state === "cleaned" && record.cleanup.state === "verified_empty";
-      if (!record || record.pendingEffects.length || (!noLaunch && !isCleaned)) {
+      if (!record || record.pendingEffects.length || (!noLaunch && !isCleaned && !isRebootRetired(record))) {
         const reason = record?.history?.at(-1)?.reason;
         throw new Error(`Subprocess ${invocationId} cleanup remains unverified in ${record?.state ?? "missing"}.${reason ? ` Last transition: ${reason}` : ""}`);
       }
@@ -102,7 +102,7 @@ export function assertSubprocessCleanupSettled(
       (record.state === "reused" || record.state === "launch_not_proven") &&
       record.cleanup.state === "not_required";
     const isCleaned = record?.state === "cleaned" && record.cleanup.state === "verified_empty";
-    if (!record || record.pendingEffects.length || (!noLaunch && !isCleaned)) {
+    if (!record || record.pendingEffects.length || (!noLaunch && !isCleaned && !isRebootRetired(record))) {
       // Diagnostic only: the last transition reason carries the failure detail recorded for this state.
       const reason = record?.history?.at(-1)?.reason;
       throw new Error(`Subprocess ${invocationId} cleanup remains unverified in ${record?.state ?? "missing"}.${reason ? ` Last transition: ${reason}` : ""}`);
@@ -110,6 +110,10 @@ export function assertSubprocessCleanupSettled(
     if (isCleaned && record.backendBinding) cleaned.push(record.backendBinding);
   }
   return Object.freeze({ cleaned: Object.freeze(cleaned) });
+}
+
+function isRebootRetired(record: DurableSubprocessRecord): boolean {
+  return record.state === "reboot_retired" && record.cleanup.state === "verified_empty";
 }
 
 /** The backend bindings of the subprocesses a settled check found cleaned with verified emptiness and no pending effect. */

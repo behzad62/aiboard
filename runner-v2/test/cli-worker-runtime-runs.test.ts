@@ -23,6 +23,7 @@ import { createExecutionHost } from "../src/execution-host.js";
 import { snapshotNativeBuildAmbientEnvironment } from "../src/native-build-factory.js";
 import { emptyRunnerCapabilitiesConfig } from "../src/runner-capabilities-config.js";
 import type { RunnerCapabilityContract } from "../src/runner-capability-contract.js";
+import { recordValidationEvidenceSegment } from "../src/validation-budget.js";
 import { workerSubmissionContext } from "../src/worker-runtime.js";
 import { FAKE_CLI_SCENARIO_ENV, cliFixture, fakeGrandchildAlive, fakeProcessAlive, type FakeCliRecord } from "./support/fake-cli.js";
 import { fixtureGitContext, runGit } from "./support/git-fixture.js";
@@ -41,6 +42,28 @@ describe("CW5 loop: runs over time and the managed launcher", { concurrency: CLI
     const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv;
     assert.ok(argv.includes("--resume") || argv.includes(CLAUDE_SESSION), JSON.stringify(argv));
     assert.ok(argv.includes(CLAUDE_SESSION));
+  });
+
+  test("the worker sees the attempt deadline and rerun limit after earlier attempts spent the task's validation budget", async (t) => {
+    const h = await harness(t, "rerun-budget-prompt");
+    recordValidationEvidenceSegment(h.budget, {
+      runId: RUN, taskId: TASK, sessionId: "previous-attempt", callId: "earlier-check",
+      startedAt: "2026-11-18T00:00:00.000Z", finishedAt: "2026-11-18T00:03:30.000Z",
+    });
+    const record = join(h.root, "fake", "rerun-budget-prompt.json");
+    const launcher = h.launcher({ cli: "claude-code", stdout: claudeStream(h, done()), actions: [{ write: "value.txt", content: "two\n" }], record });
+    const input = h.input();
+    const now = () => Date.parse("2026-11-18T01:00:00.000Z");
+    const result = await runCliWorkerAttempt(h.deps(launcher, { now, budgetLedger: h.budget, rerunChecks: h.rerun }), {
+      ...input,
+      submission: { ...input.submission, validationBudgetMs: 180_000 },
+    });
+    assert.equal(result.type, "submitted", JSON.stringify(result));
+    const { stdin } = JSON.parse(readFileSync(record, "utf8")) as FakeCliRecord;
+    assert.match(stdin, /ends this CLI attempt at 2026-11-18T01:01:00\.000Z/);
+    assert.match(stdin, /Check the time remaining before starting a long command/);
+    assert.match(stdin, /current rerun limit is 60 seconds per command/);
+    assert.match(stdin, /individual tests or named groups within slow files/);
   });
 
   test("the Codex branch on Windows (§3.11c lifted its refusal there), run against the fake: a stale -o file is deleted and read only after exit", async (t) => {

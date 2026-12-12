@@ -12,7 +12,7 @@ import { createChildEnvironmentFactory, RUNNER_PROCESS_MARK_NAME } from "../src/
 import type { OpaqueExecutionGrant } from "../src/execution-grants.js";
 import { ManagedProcessService, type ManagedProcessSnapshot } from "../src/managed-process.js";
 import type { ManagedProcessRunRuntime } from "../src/managed-process-transport.js";
-import { ProcessEscapeMarks, sweepEscapedProcesses, type ProcessEscapeSweeper } from "../src/process-escape-marks.js";
+import { ProcessEscapeMarks, sweepEscapedProcesses, type ProcessEscapeBatchSweeper, type ProcessEscapeSweeper } from "../src/process-escape-marks.js";
 import { isProcessStopUnprovenError } from "../src/process-stop-proof.js";
 import type { WindowsEscapeSweepReport } from "../src/windows-job-process-host.js";
 
@@ -188,4 +188,102 @@ test("a sweep failure makes the owner's managed stop unproven, whatever its erro
   assert.equal((error as { code?: string }).code, "process_cleanup_unverified");
   assert.match((error as Error).message, /could not start/u);
   assert.ok(isProcessStopUnprovenError(error));
+});
+
+test("a settled mark persists its settlement across restarts, and a later launch re-arms it durably before returning", async (t) => {
+  const root = temporary(t);
+  let now = new Date("2026-11-20T10:00:00.000Z");
+  const marks = new ProcessEscapeMarks(root, "run-1", () => now);
+  const a = marks.markFor({ runId: "run-1", sessionId: "agent-a" });
+  const b = marks.markFor({ runId: "run-1", sessionId: "agent-b" });
+  now = new Date("2026-11-20T10:05:00.000Z");
+  await sweepEscapedProcesses(marks, async () => clean, { sessionId: "agent-a" });
+
+  // After restart: agent-a was durably settled (skipped), while unswept agent-b remains pending.
+  const afterSettle = new ProcessEscapeMarks(root, "run-1", () => now);
+  assert.deepEqual(afterSettle.pending("agent-a"), [], "settled session stays settled after restart");
+  assert.deepEqual(afterSettle.pending().map((mark) => mark.sessionId), ["agent-b"], "unswept session still pending after restart");
+  assert.equal(afterSettle.pending("agent-b")[0]?.value, b);
+
+  // Re-launching agent-a clears durable settlement BEFORE returning, keeping its original mark value.
+  now = new Date("2026-11-20T10:10:00.000Z");
+  assert.equal(afterSettle.markFor({ runId: "run-1", sessionId: "agent-a" }), a, "re-armed session keeps its mark");
+  const afterCrash = new ProcessEscapeMarks(root, "run-1", () => now);
+  assert.deepEqual(afterCrash.pending().map((mark) => mark.sessionId).sort(), ["agent-a", "agent-b"], "re-armed session is pending again after a crash");
+});
+
+test("a malformed settledAt in a persisted mark fails closed", (t) => {
+  const root = temporary(t);
+  new ProcessEscapeMarks(root, "run-1").markFor({ runId: "run-1", sessionId: "agent-a" });
+  const file = readdirSync(root).find((name) => name.endsWith(".json"))!;
+  const raw = JSON.parse(readFileSync(join(root, file), "utf8")) as Record<string, unknown>;
+  writeFileSync(join(root, file), JSON.stringify({ ...raw, settledAt: "not-a-timestamp" }));
+  assert.throws(() => new ProcessEscapeMarks(root, "run-1").pending(), (error: unknown) => (error as { code?: string }).code === "process_cleanup_unverified");
+});
+
+test("corrupt, truncated, or non-object mark files fail closed with process_cleanup_unverified without partial load", (t) => {
+  for (const body of ["", "{", "null", "[]"]) {
+    const root = temporary(t);
+    const seed = new ProcessEscapeMarks(root, "run-1");
+    seed.markFor({ runId: "run-1", sessionId: "agent-a" });
+    seed.markFor({ runId: "run-1", sessionId: "agent-b" });
+    const files = readdirSync(root).filter((name) => name.endsWith(".json")).sort();
+    writeFileSync(join(root, files[1]!), body);
+    const reloaded = new ProcessEscapeMarks(root, "run-1");
+    const err = (() => { try { reloaded.pending(); return undefined; } catch (caught) { return caught; } })();
+    assert.ok(err instanceof Error, `expected throw for ${JSON.stringify(body)}`);
+    assert.equal((err as { code?: string }).code, "process_cleanup_unverified");
+    assert.ok(isProcessStopUnprovenError(err));
+    // Re-calling pending() still fails closed (did not partially commit loaded=true or stale state).
+    assert.throws(() => reloaded.pending(), (caught: unknown) => (caught as { code?: string }).code === "process_cleanup_unverified");
+  }
+});
+
+test("while a subagent of the session still runs a managed process, closeAgent refuses without sweeping", async (t) => {
+  const f = serviceWithSweep(t, async () => {});
+  await f.service.start({ command: "node" }, f.context("agent-a", "worker-a"), f.root);
+  await f.service.start({ command: "node" }, f.context("agent-a:subagent:1", "sub-1"), f.root);
+  const error = await f.service.closeAgent({ runId: "run", sessionId: "agent-a", actor: { role: "worker", id: "worker-a" } })
+    .then(() => undefined, (caught: unknown) => caught);
+  assert.ok(isProcessStopUnprovenError(error), "subagent still runs; sweeping could end its process or settle prematurely");
+  assert.ok(!f.order.includes("sweep agent-a"), `no sweep while subagent process runs: ${f.order.join(", ")}`);
+  await f.service.closeAgent({ runId: "run", sessionId: "agent-a:subagent:1", actor: { role: "worker", id: "sub-1" } });
+  await f.service.closeAgent({ runId: "run", sessionId: "agent-a", actor: { role: "worker", id: "worker-a" } });
+  assert.equal(f.order.at(-1), "sweep agent-a");
+});
+
+test("batch escape sweep checks multiple pending marks in one call, settles clean ones, and fails closed on unended or thrown batches", async (t) => {
+  const root = temporary(t);
+  const marks = new ProcessEscapeMarks(root, "run-1");
+  marks.markFor({ runId: "run-1", sessionId: "agent-a" });
+  marks.markFor({ runId: "run-1", sessionId: "agent-b" });
+  let singleCalls = 0;
+  let batchCalls = 0;
+  const single: ProcessEscapeSweeper = async () => { singleCalls += 1; return clean; };
+  const partialBatch: ProcessEscapeBatchSweeper = async (requests) => {
+    batchCalls += 1;
+    assert.equal(requests.length, 2);
+    return [clean, { ...clean, settled: false, unended: [{ ...process1, reason: "terminate_failed_5" }] }];
+  };
+  const partialError = await sweepEscapedProcesses(marks, single, {}, undefined, partialBatch).then(() => undefined, (caught: unknown) => caught);
+  assert.equal(singleCalls, 0);
+  assert.equal(batchCalls, 1);
+  assert.ok(isProcessStopUnprovenError(partialError));
+  assert.deepEqual(marks.pending().map((mark) => mark.sessionId), ["agent-b"], "clean mark settled; unended mark stays pending");
+
+  // Re-arm agent-a so two marks are pending, then fail the batch call itself: both must stay pending.
+  marks.markFor({ runId: "run-1", sessionId: "agent-a" });
+  const throwError = await sweepEscapedProcesses(marks, single, {}, undefined, async () => {
+    throw new Error("batch host crashed");
+  }).then(() => undefined, (caught: unknown) => caught);
+  assert.ok(isProcessStopUnprovenError(throwError));
+  assert.deepEqual(marks.pending().map((mark) => mark.sessionId).sort(), ["agent-a", "agent-b"]);
+
+  // A clean batch sweep settles both marks and persists across restart (unless one launched mid-sweep).
+  await sweepEscapedProcesses(marks, single, {}, undefined, async (requests) => {
+    marks.markFor({ runId: "run-1", sessionId: "agent-b" });
+    return requests.map(() => clean);
+  });
+  assert.deepEqual(marks.pending().map((mark) => mark.sessionId), ["agent-b"], "launch during batch sweep keeps only that session pending");
+  assert.deepEqual(new ProcessEscapeMarks(root, "run-1").pending().map((mark) => mark.sessionId), ["agent-b"]);
 });

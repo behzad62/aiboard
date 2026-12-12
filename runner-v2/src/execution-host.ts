@@ -84,7 +84,7 @@ import {
 } from "./windows-process-backend.js";
 import { ProcessEscapeMarks, sweepEscapedProcesses, type ProcessEscapeSweeper } from "./process-escape-marks.js";
 import { ManagedProcessError } from "./managed-process-contracts.js";
-import { sweepMarkedWindowsProcesses } from "./windows-job-process-host.js";
+import { sweepMarkedWindowsProcesses, sweepMarkedWindowsProcessesBatch } from "./windows-job-process-host.js";
 
 const STREAMING_QUEUE_BYTES = 256 * 1024;
 const STREAMING_QUEUE_CHUNKS = 16;
@@ -761,6 +761,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
     // and the owner's stop (ManagedProcessService.closeAgent) and this run's close sweep for it.
     const escapeMarks = input.platform === "windows" ? new ProcessEscapeMarks(join(runRoot, "process-marks"), input.runId) : undefined;
     const escapeSweep = input.escapeSweep ?? sweepMarkedWindowsProcesses;
+    const escapeSweepBatch = input.escapeSweep ? undefined : sweepMarkedWindowsProcessesBatch;
     // A session's sweep would end a packaged member of a Runner Job of that session, and fail on an unpackaged one, so
     // it runs only once every launch of the session (and of its subagents) is released in the run's own stores: a live
     // one (a language or MCP server, a one-shot command, another actor's process) leaves the stop unproven instead.
@@ -770,6 +771,12 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
       for (const id of streamingKernel.store.listSessionIds()) {
         const record = streamingKernel.store.readBySession(id);
         if (record && belongs(record.agentSessionId) && record.state !== "released") live.push(`streaming session ${id} (${record.state})`);
+      }
+      for (const launchId of streamingKernel.store.listHostLaunchIds()) {
+        const record = streamingKernel.store.readHostLaunch(launchId);
+        if (!record || !belongs(record.agentSessionId) || record.state === "released") continue;
+        if (record.state === "handed_off" && streamingKernel.store.readBySession(record.sessionId)?.state === "released") continue;
+        live.push(`streaming launch ${launchId} (${record.state})`);
       }
       const ids = precomputedUnsettled ?? (subprocessKernel.readOnlyStore.listUnsettledRowIds?.() ?? subprocessKernel.readOnlyStore.listRowIds());
       for (const id of ids) {
@@ -819,7 +826,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
               `Processes started outside the Runner's Job cannot be swept while the session still has live launches: ${live.slice(0, 5).join(", ")}.`);
           }
         }
-        await sweepEscapedProcesses(escapeMarks, escapeSweep, scope, input.escapeSweepFault);
+        await sweepEscapedProcesses(escapeMarks, escapeSweep, scope, input.escapeSweepFault, escapeSweepBatch);
       }
       : undefined;
     const childEnvironments = createChildEnvironmentFactory({
@@ -1248,7 +1255,7 @@ async function createRunBinding(input: CreateRunBindingInput): Promise<Execution
         // unended escape sweep leaves every durable record intact and quarantined across restarts.
         if (escapeMarks) {
           for (const agentSessionId of affectedSessions) {
-            await sweepEscapedProcesses(escapeMarks, escapeSweep, { sessionId: agentSessionId }, input.escapeSweepFault);
+            await sweepEscapedProcesses(escapeMarks, escapeSweep, { sessionId: agentSessionId }, input.escapeSweepFault, escapeSweepBatch);
           }
         }
         const storedByProcessId = new Map(

@@ -21,6 +21,11 @@ export interface CliWorkerCheckV1 {
   criterionIds?: string[];
 }
 
+export interface CliPriorEvidenceLink {
+  evidenceId: string;
+  criterionIds: string[];
+}
+
 export interface CliWorkerResultV1 {
   outcome: CliWorkerOutcome;
   /** At most CLI_RESULT_LIMITS.summary characters. */
@@ -31,6 +36,7 @@ export interface CliWorkerResultV1 {
   replanReason?: string;
   /** At most CLI_RESULT_LIMITS.checks. */
   checks: CliWorkerCheckV1[];
+  priorEvidence?: CliPriorEvidenceLink[];
   notRun?: { what: string; why: string }[];
   concerns?: string[];
 }
@@ -66,7 +72,7 @@ const NULLABLE_STRING_ARRAY = { type: ["array", "null"], items: { type: "string"
 export const CLI_WORKER_RESULT_SCHEMA = Object.freeze({
   type: "object",
   additionalProperties: false,
-  required: ["outcome", "summary", "question", "replanReason", "checks", "notRun", "concerns"],
+  required: ["outcome", "summary", "question", "replanReason", "checks", "priorEvidence", "notRun", "concerns"],
   properties: {
     outcome: { type: "string", enum: [...CLI_WORKER_OUTCOMES] },
     summary: { type: "string" },
@@ -85,6 +91,18 @@ export const CLI_WORKER_RESULT_SCHEMA = Object.freeze({
           cwd: NULLABLE_STRING,
           outputs: NULLABLE_STRING_ARRAY,
           criterionIds: NULLABLE_STRING_ARRAY,
+        },
+      },
+    },
+    priorEvidence: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["evidenceId", "criterionIds"],
+        properties: {
+          evidenceId: { type: "string" },
+          criterionIds: { type: "array", items: { type: "string" } },
         },
       },
     },
@@ -150,6 +168,14 @@ export function parseCliWorkerResult(value: unknown): CliWorkerResultParse {
     concerns.push(`The CLI reported ${checks.length} checks; only the first ${CLI_RESULT_LIMITS.checks} are kept.`);
     checks.length = CLI_RESULT_LIMITS.checks;
   }
+  const priorEvidence = optionalList(value.priorEvidence, (entry) => {
+    if (!isRecord(entry) || typeof entry.evidenceId !== "string" || !/^evidence_[a-f0-9]{64}$/.test(entry.evidenceId)) return undefined;
+    const criterionIds = optionalStringList(entry.criterionIds, CLI_RESULT_LIMITS.criterionIds, CLI_RESULT_LIMITS.criterionId);
+    return criterionIds ? { evidenceId: entry.evidenceId, criterionIds } : undefined;
+  });
+  if (priorEvidence === false || (priorEvidence && priorEvidence.length > CLI_RESULT_LIMITS.checks)) {
+    return { ok: false, reason: "The result's priorEvidence is malformed or over AIBoard's limit." };
+  }
   const notRun = optionalList(value.notRun, (entry) => {
     if (!isRecord(entry) || typeof entry.what !== "string" || typeof entry.why !== "string") return undefined;
     return { what: cut(entry.what, CLI_RESULT_LIMITS.notRunText), why: cut(entry.why, CLI_RESULT_LIMITS.notRunText) };
@@ -168,6 +194,7 @@ export function parseCliWorkerResult(value: unknown): CliWorkerResultParse {
       ...(question?.trim() ? { question: cut(question, CLI_RESULT_LIMITS.question) } : {}),
       ...(replanReason?.trim() ? { replanReason: cut(replanReason, CLI_RESULT_LIMITS.replanReason) } : {}),
       checks,
+      ...(priorEvidence?.length ? { priorEvidence } : {}),
       ...(notRun?.length ? { notRun: notRun.slice(0, CLI_RESULT_LIMITS.notRun) } : {}),
       ...(allConcerns.length ? { concerns: allConcerns } : {}),
     },

@@ -84,6 +84,10 @@ export interface DeliveryPriorFindingCheck {
   rationale: string;
 }
 
+export interface DeliveryFinding extends PlanningFinding {
+  repairProof?: { criterionId?: string; check: string; expected: string };
+}
+
 /**
  * Owner decision 2026-09-25 ("real counts"): a `tests` result is `passed`
  * only when a machine-readable report produced by THIS run (a fresh,
@@ -180,11 +184,27 @@ export interface DeliveryProbeRecord {
   notes: string[];
 }
 
+export const DELIVERY_MUTATION_LIMIT = 6;
+
+/** A count-capped probe finishes the planned sample and retains partial coverage. */
+export function completedDeliveryProbe(probe: DeliveryProbeRecord): boolean {
+  return probe.evidenceIds.length > 0 && (!probe.partial || (probe.rung === "builtin_mutator" &&
+    probe.mutantsGenerated > DELIVERY_MUTATION_LIMIT && probe.mutantsExecuted === DELIVERY_MUTATION_LIMIT &&
+    probe.evidenceIds.length >= DELIVERY_MUTATION_LIMIT));
+}
+
 export interface DeliveryDepthRecord {
   /** Successful non-lifecycle reviewer tool calls in the findings pass. */
   inspectionToolCalls: number;
   affectedTests?: DeliveryAffectedTestsScope;
   probe?: DeliveryProbeRecord;
+}
+
+export interface DeliveryDepthCheckpoint {
+  sessionId: string;
+  inputDigest: string;
+  affectedTests: DeliveryAffectedTestsScope;
+  probe: DeliveryProbeRecord;
 }
 
 export interface DeliveryRiskRecord {
@@ -220,8 +240,9 @@ export interface DeliveryReviewRecord {
   priorReviewId?: string;
   sessionIds: string[];
   obligations?: DerivedObligation[];
-  findings?: PlanningFinding[];
+  findings?: DeliveryFinding[];
   depth?: DeliveryDepthRecord;
+  depthCheckpoint?: DeliveryDepthCheckpoint;
   claims?: DeliveryClaim[];
   claimVerdicts?: DeliveryClaimVerdict[];
   priorFindingChecks?: DeliveryPriorFindingCheck[];
@@ -1184,7 +1205,7 @@ export function deliveryClaimsFromSubmission(input: {
   return claims;
 }
 
-export function validateDeliveryFindings(value: unknown): PlanningFinding[] {
+export function validateDeliveryFindings(value: unknown): DeliveryFinding[] {
   if (!Array.isArray(value)) throw new Error("Deliverable findings must be an array.");
   const seen = new Set<string>();
   return value.map((candidate) => {
@@ -1207,6 +1228,17 @@ export function validateDeliveryFindings(value: unknown): PlanningFinding[] {
     // basis. Structurally validated here; the kernel honors it only on
     // unchanged already-reviewed code with a valid basis.
     const lateFinding = validateLateFindingBasis(candidate.lateFinding, id);
+    let repairProof: DeliveryFinding["repairProof"];
+    if (candidate.repairProof !== undefined) {
+      const proof = candidate.repairProof;
+      if (!isRecord(proof)) throw new Error(`Deliverable finding ${id} repair proof is invalid.`);
+      repairProof = {
+        ...(proof.criterionId !== undefined ? { criterionId: text(proof.criterionId, "Repair proof criterion id") } : {}),
+        check: text(proof.check, "Repair proof check"),
+        expected: text(proof.expected, "Repair proof expected result"),
+      };
+      if (repairProof.check.length > 800 || repairProof.expected.length > 800) throw new Error(`Deliverable finding ${id} repair proof exceeds 800 characters per field.`);
+    }
     return {
       id,
       category,
@@ -1220,6 +1252,7 @@ export function validateDeliveryFindings(value: unknown): PlanningFinding[] {
       claim: text(candidate.claim, "Deliverable finding claim"),
       evidenceRefs,
       ...(lateFinding !== undefined ? { lateFinding } : {}),
+      ...(repairProof ? { repairProof } : {}),
     };
   });
 }
@@ -1246,7 +1279,7 @@ export function validateDeliveryObligations(value: unknown, recordedAt: string):
   });
 }
 
-export function openBlockingFindings(review: DeliveryReviewRecord | undefined): PlanningFinding[] {
+export function openBlockingFindings(review: DeliveryReviewRecord | undefined): DeliveryFinding[] {
   return (review?.findings ?? []).filter(
     (finding) => finding.severity === "blocking" && !review?.survivorDispositions?.some((item) => item.findingId === finding.id) && (review?.runnerScope?.findings.some((fact) => fact.id === finding.id)
       ? finding.disposition?.resolution !== "plan_reconciled" || !finding.disposition.resolvedInRevisionDigest

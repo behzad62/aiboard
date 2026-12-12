@@ -522,11 +522,24 @@ export class ManagedProcessService {
     return Object.freeze(stored);
   }
 
-  async listRun(runId: string): Promise<ManagedProcessObservation[]> {
-    const observations: ManagedProcessObservation[] = [...this.legacy.values()].filter(record => record.runId === runId)
+  async listRun(
+    runId: string,
+    { limit, ownerFilter }: { limit?: number; ownerFilter?: (owner: ManagedProcessOwner) => boolean } = {},
+  ): Promise<ManagedProcessObservation[]> {
+    const matches = (owner: ManagedProcessOwner) => owner.runId === runId && (ownerFilter?.(owner) ?? true);
+    let legacy = [...this.legacy.values()].filter(matches);
+    let records: Iterable<ManagedSessionRecord> = this.records.values();
+    if (limit !== undefined) {
+      // Select the display window before reading process snapshots and output.
+      const matching = [...records].filter(matches);
+      const first = Math.max(0, legacy.length + matching.length - limit);
+      records = matching.slice(Math.max(0, first - legacy.length));
+      legacy = legacy.slice(first);
+    }
+    const observations: ManagedProcessObservation[] = legacy
       .map(record => ({ ...historicalSnapshot(record, this.maxPollBytes), runId: record.runId, sessionId: record.sessionId, actor: { ...record.actor }, command: record.command, args: [...record.args], cwd: record.cwd, environmentKeys: [...record.environmentKeys] }));
-    for (const record of this.records.values()) {
-      if (record.runId !== runId) continue;
+    for (const record of records) {
+      if (limit === undefined && !matches(record)) continue;
       const runtime = this.runtimes.get(runId);
       const snapshot = runtime && !this.quarantinedRuns.has(runId)
         ? await runtime.observe(record, undefined, this.maxPollBytes)
@@ -578,7 +591,11 @@ export class ManagedProcessService {
   private async sweepEscapes(owner: ManagedProcessOwner): Promise<void> {
     const runtime = this.runtimes.get(owner.runId);
     if (!runtime?.sweepEscapes) return;
-    if ([...this.records.values()].some(record => record.runId === owner.runId && record.sessionId === owner.sessionId && record.status !== "stopped")) {
+    if ([...this.records.values()].some(record =>
+      record.runId === owner.runId &&
+      (record.sessionId === owner.sessionId || record.sessionId.startsWith(`${owner.sessionId}:subagent:`)) &&
+      record.status !== "stopped"
+    )) {
       throw new ManagedProcessError("process_cleanup_unverified", "Processes started outside the Runner's Job cannot be swept while another actor of this session still runs a process.");
     }
     try { await runtime.sweepEscapes({ sessionId: owner.sessionId }); }
@@ -667,7 +684,25 @@ export class ManagedProcessService {
   private saveSnapshot(processId: string, snapshot: ManagedProcessSnapshot): ManagedProcessSnapshot {
     const previous = this.records.get(processId);
     if (!previous || snapshot.processId !== processId) throw new ManagedProcessError("process_record_invalid", "Managed runtime returned a different process identity.");
-    const current = this.save({ ...previous, ...managedSnapshot(snapshot), stdout: boundedTail(snapshot.stdout, this.maxPollBytes), stderr: boundedTail(snapshot.stderr, this.maxPollBytes) });
+    const normalized = managedSnapshot(snapshot);
+    const stdout = boundedTail(normalized.stdout, this.maxPollBytes);
+    const stderr = boundedTail(normalized.stderr, this.maxPollBytes);
+    if (
+      previous.pid === normalized.pid &&
+      previous.status === normalized.status &&
+      previous.exitCode === normalized.exitCode &&
+      previous.signal === normalized.signal &&
+      previous.startedAt === normalized.startedAt &&
+      (previous.updatedAt === normalized.updatedAt ||
+        (previous.status === "stopped" &&
+          typeof normalized.updatedAt === "string" &&
+          Number.isFinite(Date.parse(normalized.updatedAt)))) &&
+      previous.stdout === stdout &&
+      previous.stderr === stderr
+    ) {
+      return managedSnapshot(previous);
+    }
+    const current = this.save({ ...previous, ...normalized, stdout, stderr });
     return managedSnapshot(current);
   }
   private cursorKey(): Uint8Array {

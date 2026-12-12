@@ -73,6 +73,8 @@ export interface LauncherArguments {
   recoverRunId?: string;
   recoverYes?: boolean;
   recoverNoResume?: boolean;
+  recoverWindowsObservation?: string;
+  recoverSameWindowsInstallation?: boolean;
   /** `aiboard config|keys|models` (§6.6): the AIBoard home from a terminal; starts no Runner. */
   home?: HomeCommand;
 }
@@ -153,6 +155,19 @@ export function parseLauncherArguments(raw: string[]): LauncherArguments {
       if (result.command !== "recover") throw new Error("invalid_arguments: --no-resume applies only to aiboard recover.");
       result.recoverNoResume = true; continue;
     }
+    if (flag === "--after-windows-reboot") {
+      const invocationId = args[++index];
+      if (result.command !== "recover" || result.recoverWindowsObservation || !invocationId || !/^inv-[a-f0-9]{64}$/.test(invocationId)) {
+        throw new Error("invalid_arguments: --after-windows-reboot requires one exact invocation ID for aiboard recover.");
+      }
+      result.recoverWindowsObservation = invocationId; continue;
+    }
+    if (flag === "--confirm-same-windows-installation") {
+      if (result.command !== "recover" || result.recoverSameWindowsInstallation) {
+        throw new Error("invalid_arguments: --confirm-same-windows-installation applies once to Windows reboot recovery.");
+      }
+      result.recoverSameWindowsInstallation = true; continue;
+    }
     if (result.command === "recover" && !flag.startsWith("-")) {
       if (result.recoverRunId) throw new Error(`invalid_arguments: Unexpected argument ${flag}.`);
       if (!/^[A-Za-z0-9._:-]{1,160}$/.test(flag)) throw new Error(`invalid_arguments: Invalid run ID ${flag}.`);
@@ -202,6 +217,11 @@ export function parseLauncherArguments(raw: string[]): LauncherArguments {
   if (result.project && !isAbsolute(result.project)) throw new Error("invalid_arguments: --project must be an absolute path.");
   if (result.stateDirectory && !isAbsolute(result.stateDirectory)) throw new Error("invalid_arguments: --state-dir must be an absolute path.");
   if (result.command === "mcp" && !result.stdio) throw new Error("invalid_arguments: mcp serve requires --stdio.");
+  if (result.recoverWindowsObservation || result.recoverSameWindowsInstallation) {
+    if (!result.recoverRunId || !result.recoverWindowsObservation || !result.recoverSameWindowsInstallation || result.recoverYes || result.recoverNoResume) {
+      throw new Error("invalid_arguments: Offline Windows reboot recovery requires a run ID, --after-windows-reboot <invocationId> and --confirm-same-windows-installation.");
+    }
+  }
   if (Number(Boolean(result.logout)) + Number(Boolean(result.policy)) + Number(Boolean(result.audit)) > 1 ||
     ((result.logout || result.policy || result.audit) && (result.policyFlags || result.acknowledgeRemote || result.runnerFlags.length > 0)) ||
     (result.auditLimit !== undefined && !result.audit)) throw new Error("invalid_arguments: Conflicting remote options.");
@@ -350,6 +370,14 @@ export async function runLauncher(raw: string[], runtime: LauncherRuntime = {}):
   let rePairRequested = false;
   try {
     await assertProjectBinding(stateDirectory, identity);
+    if (args.command === "recover" && args.recoverWindowsObservation && args.recoverSameWindowsInstallation && args.recoverRunId) {
+      const { retireInterruptedWindowsObservation } = await import("./subprocess-runtime.js");
+      const proof = await retireInterruptedWindowsObservation({
+        stateDirectory, runId: args.recoverRunId, invocationId: args.recoverWindowsObservation, sameInstallationConfirmed: true,
+      });
+      write(`Windows full boot verified at ${proof.bootStartedAt} (System event ${proof.bootRecordId}). The interrupted command was retired with its exit outcome unknown. Start the Runner and resume the saved Build.\n`);
+      return;
+    }
     if (args.command === "remote") {
       const deviceStore = new RemoteDeviceStore(deviceDirectory!);
       const probe = deviceStore.acquireOwnerLock();
@@ -1456,6 +1484,9 @@ function help(): string {
   return [
     "AIBoard Runner", "", "Usage: aiboard [runner|accounts|legacy|bench|all ...] [options]", "       aiboard [status|stop|recover|version|doctor] [options]",
     "       aiboard recover [runId] [--yes] [--no-resume]  Inspect and confirm dead-supervisor process recovery for a paused Build.",
+    "       aiboard recover <runId> --after-windows-reboot <invocationId> --confirm-same-windows-installation",
+    "           With the Runner stopped, verify a full Windows reboot and retire one interrupted Job observation.",
+    "           Use this only for state kept on the same Windows installation since the command started.",
     "       aiboard update [--check | --rollback]  Install the newest signed release, or return to the previous one.",
     "       aiboard uninstall [--yes] [--keep-state | --remove-state]",
     "       aiboard config [--json] | config set defaults.reasoningEffort <effort>",

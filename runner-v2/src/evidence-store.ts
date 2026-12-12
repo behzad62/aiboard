@@ -20,6 +20,10 @@ export interface CommandEvidenceFact {
   cwd: string;
   startedAt: string;
   finishedAt: string;
+  /** Elapsed command execution and verified cleanup, measured around the executor. */
+  executionDurationMs?: number;
+  /** Elapsed from the first tree capture through storage of the command's output artifacts. */
+  evidenceDurationMs?: number;
   exitCode: number | null;
   signal: string | null;
   timedOut: boolean;
@@ -101,13 +105,37 @@ export function evidenceFactArtifactHashes(fact: EvidenceFact): string[] {
   }
 }
 
+export function commandEvidenceElapsedMs(fact: CommandEvidenceFact): number | undefined {
+  if (fact.reused_from) return undefined;
+  const duration = fact.evidenceDurationMs;
+  if (duration !== undefined && Number.isSafeInteger(duration) && duration >= 0) return duration;
+  const elapsed = Date.parse(fact.finishedAt) - Date.parse(fact.startedAt);
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined;
+}
+
+export function commandEvidenceExecutionMs(fact: CommandEvidenceFact): number | undefined {
+  const duration = fact.executionDurationMs;
+  return !fact.reused_from && duration !== undefined && Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined;
+}
+
 export function evidenceFactSummary(fact: EvidenceFact): string {
   switch (fact.kind) {
-    case "command":
+    case "command": {
       // T10 (M7): name the check (label), the argv, and the true outcome so
       // the Architect can tell a test run from a lint run without
       // re-inspection. Timeouts and signals are not "exited null".
-      return `${fact.label}: ${[fact.command, ...fact.args].join(" ").slice(0, 120)} → ${fact.timedOut ? "timed out" : fact.signal ? `signal ${fact.signal}` : `exit ${fact.exitCode}`}${commandOutputsSummary(fact)}${fact.source === RUNNER_RERUN_OF_CLI_CLAIM ? "; the Runner's re-run of a CLI worker's check" : ""}`;
+      const total = commandEvidenceElapsedMs(fact);
+      const execution = commandEvidenceExecutionMs(fact);
+      const elapsed = execution ?? total;
+      let timing = "";
+      if (elapsed !== undefined && (total ?? elapsed) >= 60_000) {
+        timing = ` after ${Math.round(elapsed / 1_000)} s ${execution === undefined ? "total" : "of execution"}`;
+        if (execution !== undefined && total !== undefined && total - execution >= 1_000) {
+          timing += ` (${Math.round(total / 1_000)} s including evidence capture)`;
+        }
+      }
+      return `${fact.label}: ${[fact.command, ...fact.args].join(" ").slice(0, 120)} → ${fact.timedOut ? "timed out" : fact.signal ? `signal ${fact.signal}` : `exit ${fact.exitCode}`}${timing}${commandOutputsSummary(fact)}${fact.source === RUNNER_RERUN_OF_CLI_CLAIM ? "; the Runner's re-run of a CLI worker's check" : ""}`;
+    }
     case "browser_snapshot":
       return `browser snapshot "${fact.title}" at ${fact.url}`;
     case "browser_screenshot":
@@ -162,6 +190,8 @@ export interface ListEvidenceInput {
    * never pushes its latest attempt's records past the limit.
    */
   attempt?: number;
+  /** Return the newest page in chronological order. The cursor belongs to the requested run and task scope. */
+  newest?: { beforeEvidenceId?: string };
   limit?: number;
 }
 

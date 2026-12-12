@@ -390,8 +390,12 @@ test("CW7: an attempt's evidence lists the newest of that attempt's records, old
     }).id;
     const first = Array.from({ length: 5 }, (_, index) => record(1, index));
     const second = Array.from({ length: 4 }, (_, index) => record(2, index));
+    const otherTask = store.record({ runId, taskId: "another-task", actor: { role: "worker", id: "w" },
+      fact, createdAt: "2026-11-18T00:00:03.000Z", idempotencyKey: "other-task" });
     assert.deepEqual(store.list({ runId, taskId, attempt: 2, limit: 3 }).map((entry) => entry.id), second.slice(1));
     assert.deepEqual(store.list({ runId, taskId, attempt: 1 }).map((entry) => entry.id), first);
+    assert.deepEqual(store.list({ runId, newest: {}, limit: 3 }).map((entry) => entry.id), [...second.slice(-2), otherTask.id]);
+    assert.deepEqual(store.list({ runId, newest: { beforeEvidenceId: otherTask.id }, limit: 3 }).map((entry) => entry.id), second.slice(-3));
     // Without an attempt the list is unchanged: the oldest first, up to the limit.
     assert.deepEqual(store.list({ runId, taskId, limit: 3 }).map((entry) => entry.id), first.slice(0, 3));
   } finally {

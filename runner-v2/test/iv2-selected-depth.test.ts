@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 
 import { ArtifactStore } from "../src/artifact-store.js";
+import type { DeliveryDepthCheckpoint } from "../src/delivery-acceptance.js";
 import {
   createDeliveryDepthRunner,
   createDeliveryWorkspaceSlot,
@@ -85,6 +86,7 @@ interface DepthSetup {
     reviewId: string,
     mandates?: TaskValidationMandates,
     change?: { changedFiles: readonly string[]; diffText: string },
+    resume?: { sessionId: string; checkpoint?: DeliveryDepthCheckpoint },
   ): Promise<Awaited<ReturnType<DeliveryDepthRunner["run"]>>>;
 }
 
@@ -117,6 +119,7 @@ async function setupDepth(extraFiles: Record<string, string> = {}): Promise<Dept
   await runGit({ cwd: project, args: ["commit", "-m", "integrated T1"] });
   const head = await runGit({ cwd: project, args: ["rev-parse", "HEAD"] });
   const integrationRevision = head.stdout.trim();
+  const tree = (await runGit({ cwd: project, args: ["rev-parse", "HEAD^{tree}"] })).stdout.trim();
   assert.match(integrationRevision, /^[a-f0-9]{40}$/);
 
   const artifacts = new ArtifactStore(join(state, "artifacts"));
@@ -173,7 +176,8 @@ async function setupDepth(extraFiles: Record<string, string> = {}): Promise<Dept
       await executionHost.close();
       rmSync(root, { recursive: true, force: true });
     },
-    runDepth: async (reviewId, mandates, change) => {
+    runDepth: async (reviewId, mandates, change, resume) => {
+      const workspace = resume ? await reviewWorkspace.create(integrationRevision) : checkout;
       const runner = createDeliveryDepthRunner({
         runId: RUN_ID,
         git: deliveryGit,
@@ -182,6 +186,7 @@ async function setupDepth(extraFiles: Record<string, string> = {}): Promise<Dept
         execution: binding.commandExecution,
         reviewWorkspace,
         ambientNodeOptions,
+        ...(resume ? { checkpointEnvironment: () => executionHost.filteredEnvironmentSource() } : {}),
         probeFileSystem,
         ...(mandates ? { validationMandates: mandates } : {}),
       });
@@ -189,13 +194,15 @@ async function setupDepth(extraFiles: Record<string, string> = {}): Promise<Dept
         runId: RUN_ID,
         taskId: "T1",
         reviewId,
-        sessionId: "session:T1",
+        sessionId: resume?.sessionId ?? "session:T1",
         reviewerRuntimeId: "reviewer-runtime",
-        workspacePath: checkout.path,
+        workspacePath: workspace.path,
         taskRevision: integrationRevision,
         baselineRevision: "b".repeat(40),
         changedFiles: change ? [...change.changedFiles] : [CALC_SRC],
         diffText: change ? change.diffText : CALC_DIFF,
+        ...(resume ? { submittedTree: tree } : {}),
+        ...(resume?.checkpoint ? { checkpoint: resume.checkpoint } : {}),
       });
     },
   };
@@ -226,6 +233,39 @@ test("IV-2 depth runs the selected tests and probes with the same actual command
       assert.equal(fact.command, affectedTests.command);
       assert.deepEqual(fact.args, affectedTests.args);
     }
+  } finally {
+    await setup.close();
+  }
+});
+
+test("completed review checks survive checkout recreation; missing evidence requires fresh checks", async () => {
+  const setup = await setupDepth({
+    ".gitignore": "node_modules/\n",
+    "package.json": JSON.stringify({
+      name: "iv2-checkpoint-fixture", version: "1.0.0", type: "module", packageManager: "npm@11.0.0",
+      scripts: { test: `node --test ${CALC_TEST}` },
+    }),
+  });
+  try {
+    const reviewId = "review_T1_checkpoint";
+    const sessionId = "session:T1:original";
+    const initial = await setup.runDepth(reviewId, undefined, undefined, { sessionId });
+    const observed = setup.evidenceStore.list({ runId: RUN_ID, taskId: "delivery:T1" }).flatMap(({ fact }) =>
+      fact.kind === "command" ? [{ label: fact.label, cleanup: fact.cleanup?.state, tree: fact.workingTreeIdentity?.status, exit: fact.exitCode }] : []);
+    assert.ok(initial.checkpointDigest, `a fully recorded run can form a checkpoint (${JSON.stringify({ probe: initial.probe.notes, observed })})`);
+    const checkpoint = { ...initial, sessionId, inputDigest: initial.checkpointDigest };
+    const evidenceCount = () => setup.evidenceStore.list({ runId: RUN_ID, taskId: "delivery:T1" }).length;
+    const before = evidenceCount();
+    const resumed = await setup.runDepth(reviewId, undefined, undefined, { sessionId: "session:T1:retry1", checkpoint });
+    assert.deepEqual(resumed, { affectedTests: initial.affectedTests, probe: initial.probe });
+    assert.equal(evidenceCount(), before, "no checks were run in the recreated checkout");
+
+    const [probeEvidence] = setup.evidenceStore.getByIds({ runId: RUN_ID, ids: initial.probe.evidenceIds.slice(0, 1) });
+    assert.equal(probeEvidence?.fact.kind, "command");
+    await setup.artifacts.remove(probeEvidence.fact.stdoutArtifactHash);
+    const retried = await setup.runDepth(reviewId, undefined, undefined, { sessionId: "session:T1:retry2", checkpoint });
+    assert.notDeepEqual(retried.affectedTests.evidenceIds, initial.affectedTests.evidenceIds);
+    assert.ok(evidenceCount() > before, "a missing artifact cannot count as a retained result");
   } finally {
     await setup.close();
   }

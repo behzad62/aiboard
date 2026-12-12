@@ -52,6 +52,7 @@ import type {
   Verbosity,
 } from "@/lib/db/schema";
 import type { ModelInfo } from "@/lib/providers/base";
+import { formatModelChoiceLabel } from "@/lib/providers/catalog";
 import { formatContextWindowTokens } from "@/lib/providers/model-context";
 import { supportsInputTypes } from "@/lib/providers/capabilities";
 import { getModeLabel } from "@/lib/orchestrator/config";
@@ -506,7 +507,7 @@ export function DiscussionSessionSettings({
                       className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/35 px-3 py-2"
                     >
                       <div className="min-w-0">
-                        <span className="font-medium">{model.name}</span>
+                        <span className="font-medium">{formatModelChoiceLabel(model.fullId, model.name)}</span>
                         <span className="ml-2 text-xs text-muted-foreground">
                           {role}
                         </span>
@@ -554,7 +555,7 @@ export function DiscussionSessionSettings({
                 <SelectContent>
                   {compatibleJudgeOptions.map((model) => (
                     <SelectItem key={model.fullId} value={model.fullId}>
-                      {model.name}
+                      {formatModelChoiceLabel(model.fullId, model.name)}
                     </SelectItem>
                   ))}
                 </SelectContent>

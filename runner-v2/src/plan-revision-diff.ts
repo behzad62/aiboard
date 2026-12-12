@@ -83,12 +83,20 @@ export function planRevisionDiff(prior: ExecutionPlanRevision, current: Executio
     planningDecisions.added,
     planningDecisions.changed,
   ]);
+  const namedTaskIds = new Set<string>();
+  // A longer task id identifies one task even when it contains another id.
+  const otherPayloadText = changedPayloadText.replace(/[A-Za-z0-9_-]+/g, (token) => {
+    if (!nextTaskIds.has(token) && !priorTasksById.has(token)) return token;
+    namedTaskIds.add(token);
+    return "";
+  });
 
   const isCoupledUnchanged = (task: ExecutionPlanRevision["tasks"][number]): boolean => {
     if (touchedDeps.has(task.id)) return true;
     if ((task.dependencies ?? []).some((dep) => touchedTaskIds.has(dep))) return true;
-    if (task.id.length >= 2 && changedPayloadText.includes(task.id)) return true;
-    return false;
+    if (task.id.length < 2) return false;
+    const referenceText = /^[A-Za-z0-9_-]+$/.test(task.id) ? otherPayloadText : changedPayloadText;
+    return namedTaskIds.has(task.id) || referenceText.includes(task.id);
   };
 
   const tasks: PlanSectionDiff = {

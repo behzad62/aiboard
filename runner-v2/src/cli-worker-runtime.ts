@@ -64,6 +64,7 @@ import {
   CLI_FIX_ROUNDS,
   cliCheckDecision,
   cliFixRoundPrompt,
+  cliRerunTimeoutMs,
   type CliCheckDecision,
   type CliCheckRerun,
 } from "./cli-worker-evidence.js";
@@ -288,6 +289,7 @@ export interface CliWorkerAttemptInput {
    * The driver sets it only on this runtime's first run after the switch.
    */
   earlierWork?: string;
+  priorEvidence?: readonly string[];
   /**
    * CW7 (§3.5 step 10): the handoff this CLI gets when the work before this run is not the switch handoff's: an earlier
    * run of its own that left no CLI session to resume (as after a Runner restart that cut it off before it reported
@@ -540,8 +542,11 @@ async function runCliWorkerRun(deps: CliWorkerRuntimeDeps, input: CliWorkerAttem
     // or a fresh start after an earlier run of its own).
     const prompt = buildCliWorkerPrompt({
       taskContext,
+      deadlineAt,
+      rerunTimeoutMs: cliRerunTimeoutMs(deps.budgetLedger, input.runId, input.taskId, input.submission.validationBudgetMs, input.attempt),
       ...(browser.note ? { browserNote: browser.note } : {}),
       ...(earlierWork ? { earlierWork } : {}),
+      ...(input.priorEvidence?.length ? { priorEvidence: input.priorEvidence } : {}),
     });
     let handle: CliProcessHandle;
     try {
@@ -1155,6 +1160,10 @@ async function waitForRun(
   } finally {
     reader.end();
     live.finish();
+  }
+  // A pending read can report the owner's stop before the loop checks the abort again.
+  if (exited && exitCode === null && input.signal?.aborted && reader.noteRunnerStop("cancelled")) {
+    stoppedBy = "cancelled";
   }
   return { reader, stderr, exited, exitCode, ...(stoppedBy ? { stoppedBy } : {}), ...(delivered ? { delivered } : {}) };
 }

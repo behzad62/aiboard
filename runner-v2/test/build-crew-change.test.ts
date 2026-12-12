@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { BuildRuntime } from "../src/build-runtime.js";
 import { withBuildCrew, type NativeBuildSpec } from "../src/build-spec.js";
@@ -70,6 +71,7 @@ async function fixture(options: {
   closeFailures?: number;
   configs?: readonly RunnerProviderConfig[];
   saved?: readonly NativeBuildSpec[];
+  onArchitect?: () => Promise<void>;
   onFiles?: () => Promise<import("../src/integration-manager.js").IntegrationFileSnapshot>;
   onClose?: () => void;
 } = {}): Promise<Fixture> {
@@ -106,7 +108,7 @@ async function fixture(options: {
         store: scheduler,
         evidenceStore,
         workerDriver: { run: async () => ({ type: "paused", reason: "unused" }) },
-        architectDriver: { run: async () => undefined },
+        architectDriver: { run: async () => { await options.onArchitect?.(); } },
         integrationDriver: { integrate: async () => ({ status: "integrated", integrationRevision: "a".repeat(40) }) },
         maxConcurrency: current.maxConcurrency,
         workspaceFor: async () => "unused",
@@ -122,6 +124,10 @@ async function fixture(options: {
       const store = scheduler;
       return {
         runtime,
+        endProviderCooldown: (providerId, source) => {
+          runtime.clearProviderCooldowns([providerId], source);
+          return true;
+        },
         usage: () => { throw new Error("unused"); },
         observability: async () => { throw new Error("unused"); },
         transcript: async () => ({ turns: [], cursor: 0 }),
@@ -186,6 +192,46 @@ test("the owner changes a paused run's models: recorded, spec rewritten, runtime
   }
 });
 
+test("changing the crew immediately after Pause waits for the admitted step to settle", async () => {
+  let markStepStarted!: () => void;
+  let releaseStep!: () => void;
+  const stepStarted = new Promise<void>((resolve) => { markStepStarted = resolve; });
+  const stepStopped = new Promise<void>((resolve) => { releaseStep = resolve; });
+  const f = await fixture({ onArchitect: async () => {
+    markStepStarted();
+    await stepStopped;
+  } });
+  try {
+    await f.manager.resume(spec.runId, "resume:start");
+    f.manager.activate(spec.runId);
+    await stepStarted;
+    const paused = await f.manager.pause(spec.runId, "user", "pause:1");
+    assert.equal(paused.status, "paused");
+
+    const change = f.manager.changeCrew(spec.runId, newCrew, "crew:1");
+    const earlyResult = await Promise.race([
+      change.then(() => "applied", () => "refused"),
+      setImmediate("waiting"),
+    ]);
+    assert.equal(earlyResult, "waiting");
+    assert.deepEqual(f.specs.get(spec.runId).workerRuntimeIds, spec.workerRuntimeIds);
+    assert.equal(f.created.length, 1);
+
+    releaseStep();
+    assert.equal((await change).status, "paused");
+    await f.manager.resume(spec.runId, "resume:new-crew");
+    assert.deepEqual(f.specs.get(spec.runId).workerRuntimeIds, newCrew.workerRuntimeIds);
+    const lifecycle = f.manager.events(spec.runId).filter((event) =>
+      event.type === "run.paused" || event.type === "run.crew_changed" || event.type === "run.resumed"
+    );
+    assert.deepEqual(lifecycle.slice(-3).map((event) => event.type), ["run.paused", "run.crew_changed", "run.resumed"]);
+    assert.equal(f.created.length, 2);
+  } finally {
+    releaseStep();
+    await f.close();
+  }
+});
+
 test("a crew change whose old session will not close keeps the session for shutdown and says how to apply", async () => {
   const f = await fixture({ closeFailures: 1 });
   try {
@@ -225,6 +271,32 @@ test("new credentials for a paused Build's provider end its cooldown and rebuild
     await f.manager.resume(spec.runId, "resume:1");
     assert.deepEqual(await f.manager.providerCredentialsChanged([{ runtimeId: "deepseek:flash", providerId: "deepseek" }]), [], "a running Build keeps its session");
     assert.equal(f.created.length, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a rotated account peer token clears the paused Build's transport cooldown without rebuilding", async () => {
+  const f = await fixture();
+  try {
+    const recordCooldown = (providerId: string, failureKind: "authentication" | "usage_limit", failureMessage: string) =>
+      f.scheduler().append({
+        runId: spec.runId, type: "provider.health_changed", occurredAt: "2026-10-25T00:00:03.000Z",
+        actor: { role: "runner", id: "runtime-router" }, idempotencyKey: `provider-health:${providerId}`,
+        payload: { state: { providerId, status: "cooldown", consecutiveFailures: 1, updatedAt: 1, failureKind, failureMessage, cooldownUntil: Date.now() + 86_400_000 } },
+      });
+    recordCooldown("deepseek", "authentication", "Unauthorized runner token");
+    recordCooldown("openrouter", "usage_limit", "Usage limit reached");
+
+    assert.deepEqual(await f.manager.providerCredentialsChanged([
+      { runtimeId: "deepseek:flash", providerId: "deepseek", accountPeerTokenRotated: true },
+      { runtimeId: "openrouter:mimo", providerId: "openrouter", accountPeerTokenRotated: true },
+    ]), [spec.runId]);
+    const projection = f.manager.projection(spec.runId);
+    assert.equal(projection.status, "paused");
+    assert.equal(projection.runtime.providerHealth.deepseek?.status, "healthy");
+    assert.equal(projection.runtime.providerHealth.openrouter?.failureKind, "usage_limit");
+    assert.equal(f.created.length, 1);
   } finally {
     await f.close();
   }
@@ -584,5 +656,58 @@ test("recover() loads a paused Build with a disabled provider without auto-runni
     await manager.close();
     evidenceStore.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("re-saving the same spec crew clears a pending Architect handoff and stale provider cooldown", async () => {
+  const f = await fixture();
+  try {
+    const first = await f.manager.changeCrew(spec.runId, newCrew, "crew:initial");
+    assert.deepEqual(first.runtime.architect, { runtimeId: "openai:architect" });
+
+    // Simulate OpenAI hitting usage_limit cooldown and an Architect handoff switching to a failing fallback.
+    f.scheduler().append({
+      runId: spec.runId,
+      type: "provider.health_changed",
+      occurredAt: "2026-10-25T00:05:00.000Z",
+      actor: { role: "runner", id: "runtime-router" },
+      idempotencyKey: "health:openai-cooldown",
+      payload: {
+        state: {
+          providerId: "openai",
+          status: "cooldown",
+          consecutiveFailures: 1,
+          updatedAt: Date.parse("2026-10-25T00:05:00.000Z"),
+          failureKind: "usage_limit",
+          failureMessage: "You have no credits remaining.",
+          cooldownUntil: Date.parse("2026-10-26T00:05:00.000Z"),
+        },
+      },
+    });
+    f.scheduler().append({
+      runId: spec.runId,
+      type: "architect.handoff_required",
+      occurredAt: "2026-10-25T00:05:01.000Z",
+      actor: { role: "runner", id: "runtime-router" },
+      idempotencyKey: "handoff:req:1",
+      payload: {
+        reason: "Unauthorized runner token",
+        requiredCapabilities: ["code"],
+        candidateRuntimeIds: ["openrouter:mimo"],
+      },
+    });
+    assert.ok(f.manager.projection(spec.runId).runtime.architect.handoff);
+    assert.equal(f.manager.projection(spec.runId).runtime.providerHealth.openai?.status, "cooldown");
+
+    // Re-saving the exact same spec crew (openai:architect) after topping up credits must NOT no-op:
+    // it closes the pending Architect handoff, clears openai's stale cooldown, and rebuilds the paused runtime.
+    const recovered = await f.manager.changeCrew(spec.runId, newCrew, "crew:recover-openai");
+    assert.equal(recovered.status, "paused");
+    assert.equal(recovered.runtime.architect.handoff, undefined);
+    assert.deepEqual(recovered.runtime.architect, { runtimeId: "openai:architect" });
+    assert.equal(recovered.runtime.providerHealth.openai?.status, "healthy");
+    assert.equal(f.created.length, 3, "the paused runtime was rebuilt");
+  } finally {
+    await f.close();
   }
 });

@@ -1,7 +1,8 @@
 import type { ModelCapabilities } from "./base";
-import { formatModelId } from "./base";
+import { formatModelId, parseModelId } from "./base";
 import type { ProviderId } from "./constants";
 import { cliRuntimeDisplayName } from "./cli-workers";
+import { getProviderSourceLabel } from "./provider-registry";
 
 export interface CatalogModel {
   id: string;
@@ -445,4 +446,29 @@ export function getModelDisplayName(fullModelId: string): string {
   if (entry) return entry.name;
   // A CLI worker (Codex CLI, Claude Code, agy) is never in the catalog: it is a Build worker only.
   return cliRuntimeDisplayName(fullModelId) ?? fullModelId.split(":").slice(1).join(":") ?? fullModelId;
+}
+
+/**
+ * Unambiguous picker/header label that always distinguishes API-key vs subscription providers
+ * (for example `GPT-6.2 Sol · OpenAI API` vs `GPT-6.2 Sol · ChatGPT subscription`).
+ */
+export function formatModelChoiceLabel(fullModelId: string, explicitName?: string): string {
+  const effortRuntime = /^(.+)#(default|none|low|medium|high|xhigh|max)$/.exec(fullModelId);
+  if (effortRuntime) {
+    const baseLabel = formatModelChoiceLabel(effortRuntime[1]!, explicitName);
+    const effort = effortRuntime[2] === "default" ? "provider default" : effortRuntime[2];
+    return `${baseLabel} · ${effort} reasoning`;
+  }
+  const cliName = cliRuntimeDisplayName(fullModelId);
+  if (cliName) return explicitName ?? cliName;
+  const modelName = explicitName ?? getModelDisplayName(fullModelId);
+  const { providerId } = parseModelId(fullModelId);
+  const sourceLabel = getProviderSourceLabel(providerId);
+  if (!sourceLabel) return modelName;
+  // Always append explicit billing/auth source for OpenAI API vs ChatGPT subscription (and any non-prefixed model name).
+  const alwaysAppend = providerId === "openai" || providerId === "chatgpt" || providerId === "github-copilot" || providerId === "nvidia";
+  if (!alwaysAppend && modelName.toLowerCase().startsWith(sourceLabel.toLowerCase())) {
+    return modelName;
+  }
+  return `${modelName} · ${sourceLabel}`;
 }

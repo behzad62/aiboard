@@ -337,7 +337,7 @@ class E1JourneyReviewer implements AgentModel {
       const marker = "Runner test-integrity baseline and candidate fingerprints (observational; no automatic exception):\n";
       const start = text.indexOf(marker);
       assert.ok(start >= 0, "independent review receives runner-bound fingerprints");
-      const reference = JSON.parse(text.slice(start + marker.length).split("\nIf tests")[0]!) as Record<string, unknown>;
+      const reference = JSON.parse(text.slice(start + marker.length).split("\n", 1)[0]!) as Record<string, unknown>;
       testConsolidation = { id: "consolidation-1", disposition: "merged", affectedTestIds: ["witness"], behaviorProof: "test/value.test.mjs: value now asserts both value equality and nonnegative witness", reason: "Witness behavior remains explicitly asserted in the merged value test.", planRevisionId: reference.planRevisionId, planDigest: reference.planDigest, baselinePinDigest: reference.baselinePinDigest, candidatePinDigest: reference.candidatePinDigest, allowedChanges: ["suite_shrank"], minimumExecuted: 1 };
     }
     return journeyCall("submit_deliverable_verdict", {

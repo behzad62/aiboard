@@ -462,6 +462,11 @@ test("IV-1 reviewer prompt judges scope sufficiency on findings and verdict, nev
   const verdict = deliveryReviewerSystemPrompt("verdict", "low");
   assert.ok(verdict.includes("Weigh the worker validation-scope report"), "verdict weighs the scope");
   assert.ok(verdict.includes("as a claim, not evidence"), "verdict keeps the scope a claim");
+  const highFindings = deliveryReviewerSystemPrompt("findings", "high");
+  assert.match(highFindings, /Run slow independent suites as separate evidence commands/);
+  assert.match(highFindings, /compare the proposed case filter with completed checks on this tree and use disjoint filters/);
+  assert.match(highFindings, /inspect its recorded output.*target those cases.*A timeout is incomplete evidence.*Run any exact command or suite the contract requires/);
+  assert.match(highFindings, /retain its repair proof.*distinct risks and remaining required evidence/);
   for (const tier of ["low", "medium", "high"] as const) {
     assert.ok(
       !deliveryReviewerSystemPrompt("obligations", tier).includes("validation-scope"),

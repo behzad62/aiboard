@@ -29,6 +29,7 @@ import { createExecutionHost } from "../src/execution-host.js";
 import { SqliteBuildSpecStore } from "../src/sqlite-build-spec-store.js";
 import { SqliteEvidenceStore } from "../src/sqlite-evidence-store.js";
 import { SqliteSchedulerStore } from "../src/sqlite-scheduler-store.js";
+import { runnerRunStateSegment } from "../src/run-state-identity.js";
 import {
   IntegrationManager,
   captureGitBaseline,
@@ -754,6 +755,7 @@ interface FactoryPortFixture {
   port: ProjectDocsPort;
   factory: NativeBuildFactory;
   evidence: SqliteEvidenceStore;
+  handle: Awaited<ReturnType<NativeBuildFactory["create"]>>;
   close: () => Promise<void>;
 }
 
@@ -809,7 +811,7 @@ async function openFactoryPort(
     baselineFor: () => baseline.revision,
     providerModelFactory: () => new UnusedModel(),
   });
-  let built: { runtime: BuildRuntime; cleanup: () => Promise<void>; close: () => Promise<void> };
+  let built: Awaited<ReturnType<NativeBuildFactory["create"]>>;
   try {
     built = await factory.create(await factory.prepareSpec({
       version: 2,
@@ -826,7 +828,7 @@ async function openFactoryPort(
       budgetLimits: {},
       createdAt: CLOCK,
       idempotencyKey: `fx2-factory-${label}`,
-    })) as unknown as { runtime: BuildRuntime; cleanup: () => Promise<void>; close: () => Promise<void> };
+    }));
   } finally {
     ProductionIntegrationManager.prototype.initialize = origInitialize;
   }
@@ -843,6 +845,7 @@ async function openFactoryPort(
     port,
     factory,
     evidence,
+    handle: built,
     close: async () => {
       await built.cleanup();
       await built.close();
@@ -853,6 +856,30 @@ async function openFactoryPort(
     },
   };
 }
+
+test("factory Build JSON preserves the sequences of active runtime offers", async () => {
+  const runId = "run-runtime-offer-json";
+  const fixture = await openFactoryPort("runtime-offer-json", runId, () => [], "finish");
+  const store = new SqliteSchedulerStore(join(fixture.state, "builds", runnerRunStateSegment(runId), "scheduler.sqlite"));
+  try {
+    const initial = fixture.handle.projectionJson!();
+    const architectOffer = store.append(seedEvent(runId, "architect.handoff_required", "architect-offer", "runner", "runtime-router", {
+      reason: "architect_unavailable", requiredCapabilities: ["code"], candidateRuntimeIds: ["arch:architect"],
+    }));
+    const verifierOffer = store.append(seedEvent(runId, "verifier.selection_required", "verifier-offer", "runner", "runtime-router", {
+      reason: "verifier_unavailable", requiredCapabilities: ["code"], candidateRuntimeIds: ["rev:reviewer"],
+    }));
+    const body = fixture.handle.projectionJson!();
+    const projection = JSON.parse(body.toString("utf8"));
+    assert.notEqual(body, initial);
+    assert.equal(projection.runtime.architect.handoff.requiredSequence, architectOffer.sequence);
+    assert.equal(projection.verifierSelection.requiredSequence, verifierOffer.sequence);
+    assert.equal(fixture.handle.projectionJson!(), body, "unchanged offers keep the cached JSON");
+  } finally {
+    store.close();
+    await fixture.close();
+  }
+});
 
 /** Fail the factory integration's next snapshot read once (a transient post-commit failure). */
 function failNextSnapshotReadOnce(integration: ProductionIntegrationManager, message: string): void {

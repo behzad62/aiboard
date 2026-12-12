@@ -1137,9 +1137,11 @@ export class IntegrationManager {
    */
   private async stageHandoffSpecCopies(
     writes: readonly ProjectDocWrite[],
+    headRef?: string,
   ): Promise<{ staged: string[]; skipped: Array<{ path: string; reason: string }> }> {
     const staged: string[] = [];
     const skipped: Array<{ path: string; reason: string }> = [];
+    const resolvedHead = writes.length > 0 ? (headRef ?? await this.head()) : "HEAD";
     for (const write of writes) {
       const checked = validateProjectDocPath(write.path);
       if (!checked.ok) {
@@ -1160,7 +1162,7 @@ export class IntegrationManager {
       // commit-tree attestation is the same one the STATE.md stage uses;
       // a single variant spelling (legitimate Docs/Project) is not a
       // collision and still copies.
-      const ancestorCollision = await this.commitStateNonLinkBlocker("HEAD");
+      const ancestorCollision = await this.commitStateNonLinkBlocker(resolvedHead);
       if (ancestorCollision !== null && ancestorCollision.kind === "case-collision") {
         skipped.push({ path, reason: `spec copy skipped (write_failed): the commit tree tracks two spellings of ${ancestorCollision.component}.` });
         continue;
@@ -1168,7 +1170,7 @@ export class IntegrationManager {
       // C2d (DOCS-dir): a spec copy under a case-variant docs directory
       // writes and stages through the index's own spelling, like STATE.md.
       // The skipped record keeps the canonical path.
-      const realPath = await this.resolveIndexSpelling(path);
+      const realPath = await this.resolveIndexSpelling(path, resolvedHead);
       const outcome = await this.writeHandoffSpecCopy(realPath, write.content);
       if ("skipped" in outcome) {
         skipped.push({ path, reason: outcome.skipped });
@@ -1398,8 +1400,12 @@ export class IntegrationManager {
     // `AGENTS.md` with `agents.md`) is skipped with a recorded reason
     // instead of wedging the run. One git call on a case-insensitive
     // checkout with entry writes, zero otherwise.
+    // Resolve HEAD once to its immutable commit SHA for this serialized staging pass
+    // so repeated commit-tree `ls-tree` checks share the immutable tree cache instead
+    // of spawning dozens of duplicate git processes per snapshot commit.
+    const headRef = await this.head();
     const entryCollisions = skipClaudeAgentsLink && staged.some((write) => write.path === "AGENTS.md" || write.path === "CLAUDE.md")
-      ? await this.commitEntryCollisionSpellings("HEAD")
+      ? await this.commitEntryCollisionSpellings(headRef)
       : { agents: [], claude: [] };
     const planned: Array<{ writePath: string; physicalPath: string; content: string }> = [];
     for (const write of staged) {
@@ -1413,7 +1419,7 @@ export class IntegrationManager {
       // resolved spelling, so no write lands in a file the commit does not
       // record. Redirect targets are never resolved here: they keep the
       // NB-8 exact-spelling rule below.
-      const realPath = await this.resolveIndexSpelling(write.path);
+      const realPath = await this.resolveIndexSpelling(write.path, headRef);
       if (skipClaudeAgentsLink && write.path === "CLAUDE.md" && (await this.claudeLinksAgents())) {
         skipped.push({
           path: write.path,
@@ -1445,7 +1451,7 @@ export class IntegrationManager {
         // the AR-R05 gate accepts exactly as the CD-17 link reason -- and
         // the run hands off. Nothing is written under the blocker.
         if (write.path === "docs/project/STATE.md") {
-          const blocker = await this.commitStateNonLinkBlocker("HEAD");
+          const blocker = await this.commitStateNonLinkBlocker(headRef);
           if (blocker !== null) {
             // C2e repair cycle 1 (N-1): the recorded skip names the
             // blocker accurately; a case collision keeps the legacy
@@ -1476,7 +1482,7 @@ export class IntegrationManager {
         // collision can be written, so the batch is refused here, before
         // any write lands, instead of failing later on a raw `git add`
         // with a stray file left behind.
-        const blocker = await this.commitStateNonLinkBlocker("HEAD");
+        const blocker = await this.commitStateNonLinkBlocker(headRef);
         if (blocker !== null && (blocker.component !== "docs/project/STATE.md" || write.path === "docs/project/STATE.md")) {
           throw new Error(
             blocker.kind === "file-not-dir"
@@ -3308,20 +3314,56 @@ export class IntegrationManager {
     return undefined;
   }
 
+  /**
+   * Bounded cache of `ls-tree` results keyed strictly by immutable 40/64-hex commit
+   * tree refs (`<sha>` or `<sha>:<subpath>`). Symbolic refs like `HEAD` are never
+   * cached. Eliminates dozens of redundant git subprocesses during each handoff
+   * snapshot commit and read-back.
+   */
+  private readonly immutableExactTreeCache = new Map<string, { mode: string; name: string } | undefined>();
+  private readonly immutableFoldedTreeCache = new Map<string, Array<{ mode: string; name: string }>>();
+  private readonly immutableEntryCollisionCache = new Map<string, { agents: string[]; claude: string[] }>();
+
+  private setBoundedCache<T>(cache: Map<string, T>, key: string, value: T): void {
+    if (cache.size >= 512) cache.clear();
+    cache.set(key, value);
+  }
+
   /** One exact entry of a commit tree (mode and name), or undefined. */
   private async commitTreeEntry(treeRef: string, name: string): Promise<{ mode: string; name: string } | undefined> {
     if (!name || name.includes("/")) return undefined;
-    const listing = await this.git(this.path, ["ls-tree", treeRef, "--", name], true);
-    if (listing.exitCode !== 0) return undefined;
-    for (const record of listing.stdout.split("\n")) {
-      const line = record.trim();
-      const tab = line.lastIndexOf("\t");
-      if (tab < 0) continue;
-      if (line.slice(tab + 1) !== name) continue;
-      const mode = line.slice(0, tab).split(" ")[0];
-      if (mode) return { mode, name };
+    const immutable = isImmutableTreeRef(treeRef);
+    if (immutable) {
+      const exactKey = `${treeRef}\0${name}`;
+      if (this.immutableExactTreeCache.has(exactKey)) {
+        const hit = this.immutableExactTreeCache.get(exactKey);
+        return hit ? { ...hit } : undefined;
+      }
+      const foldedHit = this.immutableFoldedTreeCache.get(`${treeRef}\0${name.toLowerCase()}`);
+      if (foldedHit) {
+        const exact = foldedHit.find((entry) => entry.name === name);
+        return exact ? { ...exact } : undefined;
+      }
     }
-    return undefined;
+    const listing = await this.git(this.path, ["ls-tree", treeRef, "--", name], true);
+    let found: { mode: string; name: string } | undefined;
+    if (listing.exitCode === 0) {
+      for (const record of listing.stdout.split("\n")) {
+        const line = record.trim();
+        const tab = line.lastIndexOf("\t");
+        if (tab < 0) continue;
+        if (line.slice(tab + 1) !== name) continue;
+        const mode = line.slice(0, tab).split(" ")[0];
+        if (mode) {
+          found = { mode, name };
+          break;
+        }
+      }
+    }
+    if (immutable) {
+      this.setBoundedCache(this.immutableExactTreeCache, `${treeRef}\0${name}`, found);
+    }
+    return found ? { ...found } : undefined;
   }
 
   /**
@@ -3350,23 +3392,32 @@ export class IntegrationManager {
    */
   private async commitTreeFoldedMatches(treeRef: string, want: string): Promise<Array<{ mode: string; name: string }>> {
     if (!want || want.includes("/")) return [];
+    const immutable = isImmutableTreeRef(treeRef);
+    const cacheKey = `${treeRef}\0${want.toLowerCase()}`;
+    if (immutable && this.immutableFoldedTreeCache.has(cacheKey)) {
+      return this.immutableFoldedTreeCache.get(cacheKey)!.map((entry) => ({ ...entry }));
+    }
     const variants = caseVariants(want);
     if (variants.length === 0) return [];
     const wanted = new Set(variants);
     const listing = await this.git(this.path, ["ls-tree", treeRef, "--", ...variants], true);
-    if (listing.exitCode !== 0) return [];
     const matches: Array<{ mode: string; name: string }> = [];
-    for (const record of listing.stdout.split("\n")) {
-      const line = record.trim();
-      const tab = line.lastIndexOf("\t");
-      if (tab < 0) continue;
-      const name = line.slice(tab + 1);
-      if (!wanted.has(name)) continue;
-      const mode = line.slice(0, tab).split(" ")[0];
-      if (!mode) continue;
-      matches.push({ mode, name });
+    if (listing.exitCode === 0) {
+      for (const record of listing.stdout.split("\n")) {
+        const line = record.trim();
+        const tab = line.lastIndexOf("\t");
+        if (tab < 0) continue;
+        const name = line.slice(tab + 1);
+        if (!wanted.has(name)) continue;
+        const mode = line.slice(0, tab).split(" ")[0];
+        if (!mode) continue;
+        matches.push({ mode, name });
+      }
     }
-    return matches;
+    if (immutable) {
+      this.setBoundedCache(this.immutableFoldedTreeCache, cacheKey, matches);
+    }
+    return matches.map((entry) => ({ ...entry }));
   }
 
   /**
@@ -3410,22 +3461,48 @@ export class IntegrationManager {
   ): Promise<{ agents: string[]; claude: string[] }> {
     const empty = { agents: [], claude: [] };
     if (!(await this.checkoutIgnoresCase())) return empty;
+    const immutable = isImmutableTreeRef(treeRef);
+    if (immutable && this.immutableEntryCollisionCache.has(treeRef)) {
+      const hit = this.immutableEntryCollisionCache.get(treeRef)!;
+      return { agents: [...hit.agents], claude: [...hit.claude] };
+    }
     const variants = [...caseVariants("AGENTS.md"), ...caseVariants("CLAUDE.md")];
     const listing = await this.git(this.path, ["ls-tree", treeRef, "--", ...variants], true);
-    if (listing.exitCode !== 0) return empty;
+    if (listing.exitCode !== 0) {
+      if (immutable) {
+        this.setBoundedCache(this.immutableEntryCollisionCache, treeRef, empty);
+        this.setBoundedCache(this.immutableFoldedTreeCache, `${treeRef}\0agents.md`, []);
+        this.setBoundedCache(this.immutableFoldedTreeCache, `${treeRef}\0claude.md`, []);
+      }
+      return empty;
+    }
     const wanted = new Set(variants);
     const agents = new Set<string>();
     const claude = new Set<string>();
+    const agentMatches: Array<{ mode: string; name: string }> = [];
+    const claudeMatches: Array<{ mode: string; name: string }> = [];
     for (const record of listing.stdout.split("\n")) {
       const line = record.trim();
       const tab = line.lastIndexOf("\t");
       if (tab < 0) continue;
       const name = line.slice(tab + 1);
       if (!wanted.has(name)) continue;
-      if (name.toLowerCase() === "agents.md") agents.add(name);
-      else if (name.toLowerCase() === "claude.md") claude.add(name);
+      const mode = line.slice(0, tab).split(" ")[0];
+      if (name.toLowerCase() === "agents.md") {
+        agents.add(name);
+        if (mode) agentMatches.push({ mode, name });
+      } else if (name.toLowerCase() === "claude.md") {
+        claude.add(name);
+        if (mode) claudeMatches.push({ mode, name });
+      }
     }
-    return { agents: [...agents], claude: [...claude] };
+    const result = { agents: [...agents], claude: [...claude] };
+    if (immutable) {
+      this.setBoundedCache(this.immutableEntryCollisionCache, treeRef, result);
+      this.setBoundedCache(this.immutableFoldedTreeCache, `${treeRef}\0agents.md`, agentMatches);
+      this.setBoundedCache(this.immutableFoldedTreeCache, `${treeRef}\0claude.md`, claudeMatches);
+    }
+    return { agents: [...result.agents], claude: [...result.claude] };
   }
 
   /**
@@ -3525,9 +3602,9 @@ export class IntegrationManager {
    * exact `ls-tree` per level, plus one folded multi-name `ls-tree` per
    * missed level; the live worktree is never consulted.
    */
-  private async resolveIndexSpelling(canonical: string): Promise<string> {
+  private async resolveIndexSpelling(canonical: string, headRef = "HEAD"): Promise<string> {
     if (!(await this.checkoutIgnoresCase())) return canonical;
-    return await this.resolveSpellingInTree("HEAD", canonical);
+    return await this.resolveSpellingInTree(headRef, canonical);
   }
 
   /**
@@ -4767,4 +4844,10 @@ function safeName(value: string): string {
     .slice(0, 40) || "item";
   const hash = createHash("sha256").update(value).digest("hex").slice(0, 10);
   return `${readable}-${hash}`;
+}
+
+function isImmutableTreeRef(treeRef: string): boolean {
+  const colon = treeRef.indexOf(":");
+  const base = colon >= 0 ? treeRef.slice(0, colon) : treeRef;
+  return /^[a-f0-9]{40}$/.test(base) || /^[a-f0-9]{64}$/.test(base);
 }

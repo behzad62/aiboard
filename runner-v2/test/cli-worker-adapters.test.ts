@@ -38,6 +38,7 @@ import { CLI_WORKER_PROVIDER_IDS, isCliArgumentValue, scrubCliMessage, type CliW
 import { classifyCliFailureText, fixedOffsetLocalClock, statedResetFromText, type CliFailureKind, type LocalClock } from "../src/cli-worker-failures.js";
 import { CLI_RESULT_LIMITS, CLI_WORKER_RESULT_SCHEMA, cliWorkerResultSchemaJson, parseCliWorkerResult, parseCliWorkerResultText } from "../src/cli-worker-result.js";
 import { MODEL_CATALOG_SNAPSHOT } from "../src/generated/model-catalog.js";
+import { ProviderHealthRegistry } from "../src/provider-health.js";
 import type { CheckToolLookup } from "../src/check-tool-lookup.js";
 import { CLI_FIXTURES, FAKE_CLI_SCENARIO_ENV, FAKE_CLI_SCRIPT, cliFixture, fakeGrandchildAlive, readCliFixture, writeFakeCliScenario, type FakeCliRecord } from "./support/fake-cli.js";
 
@@ -56,6 +57,21 @@ function read(cli: CliWorkerProviderId, input: CliRunInput, lineEndings: "lf" | 
   const adapter = CLI_WORKER_ADAPTERS[cli];
   return adapter.readRun(lineEndings === "lf" ? input : { ...input, stdout: crlf(input.stdout), ...(input.stderr ? { stderr: crlf(input.stderr) } : {}) });
 }
+
+test("agy credit exhaustion cools down the provider after the first failure", () => {
+  const message = "Your AI credits balance is too low to continue.";
+  const stdout = JSON.stringify({ event: "result", result: { status: "ERROR", error: message } }) + "\n";
+  const { outcome } = read("agy", { stdout, exitCode: null, now: NOW });
+  assert.equal(outcome.type, "failure");
+  if (outcome.type !== "failure") return;
+  assert.deepEqual(outcome.failure, { kind: "usage_limit", message });
+
+  const health = new ProviderHealthRegistry({ clock: () => NOW });
+  const state = health.recordFailure("agy", outcome.failure);
+  assert.equal(state.status, "cooldown");
+  assert.equal(state.cooldownUntil, NOW + 60 * 60 * 1000);
+  assert.equal(health.isAvailable("agy"), false);
+});
 
 interface RunCase {
   name: string;
@@ -696,12 +712,19 @@ test("argv never contains prompt text: the prompt goes on stdin, and every Runne
 });
 
 test("the prompt restates the worker rules and ends with the result instruction", () => {
-  const prompt = buildCliWorkerPrompt({ taskContext: "Task T1: add mul.", browserNote: "A Playwright CLI session is running for you." });
+  const prompt = buildCliWorkerPrompt({ taskContext: "Task T1: add mul.", browserNote: "A Playwright CLI session is running for you.", rerunTimeoutMs: 60_000, deadlineAt: 120_000 });
   assert.ok(prompt.startsWith("Task T1: add mul."));
-  for (const rule of ["Do not commit, push", "docs/project/", "narrowest check first", "Never weaken", "own command", "Playwright CLI session", "\"needs_decision\"", "List every check you ran"])
+  for (const rule of ["Do not commit, push", "docs/project/", "narrowest check first", "Never weaken", "own command", "Playwright CLI session", "\"needs_decision\""])
     assert.ok(prompt.includes(rule), rule);
   assert.ok(!prompt.includes("Earlier work on this task"));
+  assert.match(prompt, /files, configuration and setup are unchanged.*keep the passing results.*complementary filters.*exact command or suite the project or task requires/);
+  assert.match(prompt, /current rerun limit is 60 seconds per command.*shared validation budget.*individual tests or named groups.*required coverage/);
+  assert.match(prompt, /leave time for the Runner's rechecks and any fix round/i);
+  assert.match(prompt, /runs each reported check in a fresh process.*dependencies.*task worktree.*cwd/);
+  assert.ok(prompt.includes(`Report up to ${CLI_RESULT_LIMITS.checks} commands in checks`));
   assert.ok(buildCliWorkerPrompt({ taskContext: "x", earlierWork: "Codex changed sum.js" }).includes("## Earlier work on this task\nCodex changed sum.js"));
+  const reference = JSON.stringify({ evidenceId: `evidence_${"a".repeat(64)}`, command: "node --test smoke.test.mjs", exitCode: 0 });
+  assert.ok(buildCliWorkerPrompt({ taskContext: "x", priorEvidence: [reference] }).includes(reference));
   assert.throws(() => buildCliWorkerPrompt({ taskContext: " " }));
 });
 
@@ -719,9 +742,11 @@ test("the result schema is OpenAI's strict form of CliWorkerResultV1, as one lin
   walk(CLI_WORKER_RESULT_SCHEMA as unknown as Record<string, unknown>);
   const check = CLI_WORKER_RESULT_SCHEMA.properties.checks.items.properties;
   assert.deepEqual([check.cwd.type, check.outputs.type, check.criterionIds.type], [["string", "null"], ["array", "null"], ["array", "null"]]);
-  // CW0's reduced schema is this one without the three check fields.
+  // CW0's reduced schema predates prior evidence and the three extra check fields.
   const cw0 = JSON.parse(fixture("result.schema.json"));
   const reduced = JSON.parse(SCHEMA);
+  delete reduced.properties.priorEvidence;
+  reduced.required = reduced.required.filter((field: string) => field !== "priorEvidence");
   for (const field of ["cwd", "outputs", "criterionIds"]) delete reduced.properties.checks.items.properties[field];
   reduced.properties.checks.items.required = ["label", "executable", "args"];
   assert.deepEqual(reduced, cw0);
@@ -741,6 +766,11 @@ test("the result parser maps null to absent and bounds every field", () => {
   assert.deepEqual(full.result.checks[0], { label: "c0", executable: "node", args: ["--test"], outputs: ["shot.png"], criterionIds: ["AC-1"] });
   assert.deepEqual(full.result.checks[1], { label: "c1", executable: "node", args: ["--test"] });
   assert.deepEqual(full.result.concerns, ["flaky", "The CLI reported 14 checks; only the first 12 are kept."]);
+  const priorEvidence = [{ evidenceId: `evidence_${"a".repeat(64)}`, criterionIds: ["AC-1"] }];
+  const reference = parseCliWorkerResult({ outcome: "done", summary: "Done.", checks: [], priorEvidence });
+  assert.ok(reference.ok);
+  assert.deepEqual(reference.result.priorEvidence, priorEvidence);
+  assert.equal(parseCliWorkerResult({ outcome: "done", summary: "Done.", checks: [], priorEvidence: [{ evidenceId: "foreign", criterionIds: [] }] }).ok, false);
   for (const bad of [
     {}, { outcome: "finished", summary: "s", checks: [] }, { outcome: "done", summary: "", checks: [] }, { outcome: "done", summary: "s" },
     { outcome: "needs_decision", summary: "s", question: null, checks: [] }, { outcome: "cannot_do", summary: "s", replanReason: " ", checks: [] },

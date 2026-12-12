@@ -2,6 +2,7 @@
 
 import { cn } from "@/lib/utils";
 import type { ModelInfo } from "@/lib/providers/base";
+import { getProviderSourceLabel } from "@/lib/providers/provider-registry";
 import { formatModelContextIndicator } from "@/lib/providers/model-context-format";
 import type { CapabilityInputType } from "@/lib/attachments/types";
 import { unsupportedInputTypes } from "@/lib/providers/capabilities";
@@ -88,7 +89,7 @@ export function ModelSelector({
                 )}
               >
                 <span>{model.name}</span>
-                <span className="text-xs opacity-70">{model.providerId}</span>
+                <span className="text-xs opacity-70">{getProviderSourceLabel(model.providerId) ?? model.providerId}</span>
                 {contextIndicator && (
                   <span className="rounded-full border border-current/20 px-1.5 py-0.5 text-[11px] leading-none opacity-80">
                     {contextIndicator}

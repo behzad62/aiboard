@@ -36,7 +36,7 @@ import type { CliCheckRerunner, CliWorkerOwner } from "./cli-worker-runtime.js";
 import type { CliWorkerCheckV1 } from "./cli-worker-result.js";
 import type { WorkingTreeIdentity } from "./command-evidence-identity.js";
 import type { PermissionProfile } from "./contracts.js";
-import { evidenceFactArtifactHashes, RUNNER_RERUN_OF_CLI_CLAIM, type EvidenceRecord, type EvidenceStore } from "./evidence-store.js";
+import { evidenceFactArtifactHashes, RUNNER_RERUN_OF_CLI_CLAIM, type CommandEvidenceFact, type EvidenceRecord, type EvidenceStore } from "./evidence-store.js";
 import { createEvidenceTools } from "./evidence-tools.js";
 import type { ExecutionGrantAuthority } from "./execution-grants.js";
 import type { RunGitExecutionContext } from "./git-run-context.js";
@@ -70,7 +70,7 @@ export type CliCheckNotRunReason =
   | "refused"
   | "cancelled";
 
-/** What the Runner observed when it re-ran one check the CLI reported. */
+/** A Runner-observed command offered for a CLI's submission, fresh or previously recorded. */
 export interface CliCheckRerun {
   label: string;
   /** The program and its arguments, for display. */
@@ -127,6 +127,28 @@ export class CliCheckRerunError extends Error {
   }
 }
 
+/** Only an actual, successful command from this attempt on the exact working
+ * tree can be carried into a CLI submission. A receipt is distinct from a CLI
+ * report of a command, and is checked again after the CLI has proven stopped. */
+export function validatedCliPriorCommand(record: EvidenceRecord | undefined, binding: {
+  runId: string; taskId: string; attempt: number; workspacePath: string; treeId: string;
+}, artifacts: Pick<ArtifactStore, "verifySync">): CommandEvidenceFact | undefined {
+  if (!record || record.status !== "observed" || record.runId !== binding.runId || record.taskId !== binding.taskId ||
+      record.attempt !== binding.attempt || record.actor.role !== "worker" || record.fact.kind !== "command") return undefined;
+  const fact = record.fact;
+  const comparable = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+  if (comparable(fact.cwd) !== comparable(binding.workspacePath) || fact.workingTreeIdentity?.status !== "known" ||
+      fact.workingTreeIdentity.treeId !== binding.treeId || fact.exitCode !== 0 || fact.timedOut || fact.cancelled ||
+      fact.signal !== null || fact.outputTruncated || fact.outputLossy || fact.errorCode || fact.reused_from ||
+      fact.cleanup?.state !== "verified_empty") return undefined;
+  try {
+    for (const hash of evidenceFactArtifactHashes(fact)) artifacts.verifySync(hash);
+  } catch {
+    return undefined;
+  }
+  return fact;
+}
+
 /** The production re-runner the CLI loop calls after a `done` (CliWorkerRuntimeDeps.rerunChecks). */
 export function createCliCheckRerunner(options: CliCheckRerunnerOptions): CliCheckRerunner {
   const clock = options.clock ?? (() => new Date().toISOString());
@@ -166,6 +188,21 @@ export function createCliCheckRerunner(options: CliCheckRerunnerOptions): CliChe
     broker.register(tool);
 
     const reruns: CliCheckRerun[] = [];
+    if (result.priorEvidence?.length && !input.signal?.aborted) {
+      const rows = options.evidenceStore.getByIds({ runId: owner.runId, taskId, ids: result.priorEvidence.map((ref) => ref.evidenceId) });
+      for (const { evidenceId, criterionIds } of result.priorEvidence) {
+        const fact = validatedCliPriorCommand(rows.find((row) => row.id === evidenceId),
+          { runId: owner.runId, taskId, attempt, workspacePath: workspace.path, treeId: before }, options.artifacts);
+        reruns.push(fact ? {
+          label: bounded(fact.label), command: bounded([fact.command, ...fact.args].join(" ")), criterionIds,
+          status: "passed", detail: "previously verified by the Runner on this tree", supports: true,
+          evidenceId, artifactHashes: evidenceFactArtifactHashes(fact),
+        } : {
+          label: "Prior evidence", command: evidenceId, criterionIds, status: "not_run", notRunReason: "refused",
+          detail: "The Runner could not validate this evidence for the current attempt and tree.",
+        });
+      }
+    }
     const restored = new Set<string>();
     for (const check of result.checks) {
       const base = {
@@ -202,8 +239,7 @@ export function createCliCheckRerunner(options: CliCheckRerunnerOptions): CliChe
       }
       // The budget is advisory (validation-budget.ts): a spent one still gives each re-run a minute, so every reported
       // check leaves a record, and a re-run it cut short is not run, never a failure (§3.6).
-      const remaining = remainingValidationMs(options.budgetLedger, owner.runId, taskId, submission.validationBudgetMs);
-      const timeoutMs = Math.floor(Math.min(CLI_RERUN_TIMEOUT_CAP_MS, Math.max(remaining, CLI_RERUN_MIN_TIMEOUT_MS)));
+      const timeoutMs = cliRerunTimeoutMs(options.budgetLedger, owner.runId, taskId, submission.validationBudgetMs, attempt);
       const callId = `cli-rerun:${attempt}:${randomUUID()}`;
       const output = await broker.invoke({
         type: "tool_call",
@@ -302,8 +338,9 @@ const ALWAYS_HOLD_CODES = new Set(["tool_timeout", "process_cleanup_unverified",
  * §3.6: the owner's one-shot commands (the Runner's re-runs) whose subprocess records are not settled. A re-run is a
  * one-shot command of the shared subprocess runtime, which the owner's `closeAgent` does not cover, so a stop proof of
  * a CLI attempt (proveCliStop) also requires each of them settled: cleaned with its cleanup verified empty, or never
- * launched, with no effect pending (the rule assertSubprocessCleanupSettled applies at run teardown). Read-only: the
- * runtime's own reconciliation (a Runner restart) or the owner's process recovery settles a record; Resume checks again.
+ * launched, or retired after a verified full reboot, with no effect pending. The same rule applies at run teardown. The
+ * runtime's own reconciliation or the owner's process recovery can settle eligible records; Resume checks again.
+ * Both paths hold a record while a durable effect has an unresolved outcome.
  */
 export function createCliOneShotSettlement(
   recovery: Pick<ProcessRecoveryRuntime, "list" | "listGradually" | "listUnsettled">,
@@ -326,14 +363,17 @@ export function createCliOneShotSettlement(
     const open = targets.filter((target) => target.scope.kind === "subprocess" && target.scope.runId === owner.runId &&
       target.scope.sessionId === owner.sessionId && !settledOneShot(target));
     if (open.length === 0) return undefined;
-    const named = open.slice(0, 4).map((target) => `${target.scope.invocationId} (${target.scope.state}, cleanup ${target.cleanup.state})`).join(", ");
-    return `${open.length} command(s) the Runner ran for this attempt are not proven stopped: ${named}${open.length > 4 ? ", …" : ""}. A Runner restart reconciles them, or stop them with Process recovery; Resume checks again`;
+    const named = open.slice(0, 4).map((target) => `${target.scope.invocationId} (${target.scope.state}, cleanup ${target.cleanup.state}${target.pendingEffects ? ", unresolved effect" : ""})`).join(", ");
+    const guidance = open.some((target) => target.pendingEffects)
+      ? "This attempt stays paused while any command has an unresolved effect. Startup and Process recovery leave such records held."
+      : "Restart the Runner to attempt reconciliation, or check the command in Process recovery. Resume checks again.";
+    return `${open.length} command(s) the Runner ran for this attempt are not proven stopped: ${named}${open.length > 4 ? ", …" : ""}. ${guidance}`;
   };
 }
 
 function settledOneShot(target: RecoveryTarget): boolean {
   if (target.pendingEffects) return false;
-  if (target.scope.state === "cleaned") return target.cleanup.state === "verified_empty";
+  if (target.scope.state === "cleaned" || target.scope.state === "reboot_retired") return target.cleanup.state === "verified_empty";
   return !target.backend && (target.scope.state === "reused" || target.scope.state === "launch_not_proven") && target.cleanup.state === "not_required";
 }
 
@@ -428,14 +468,49 @@ function outputTail(output: ToolResult): string | undefined {
   return redactSensitiveText(text.length > OUTPUT_TAIL_CHARS ? `…${text.slice(-OUTPUT_TAIL_CHARS)}` : text, OUTPUT_TAIL_CHARS + 1);
 }
 
-function remainingValidationMs(ledger: BudgetLedger | undefined, runId: string, taskId: string, budgetMs: number): number {
-  if (!ledger) return budgetMs;
-  try {
-    return budgetMs - summarizeValidationBudget(ledger, { runId, taskId, budgetMs }).usedMs;
-  } catch {
-    // A ledger without validation scopes counts no validation time (validation-budget.ts).
-    return budgetMs;
+/**
+ * The current per-command limit, shared by the prompt and the actual rerun.
+ *
+ * When `attempt > 1`, validation time recorded on strictly earlier task attempts
+ * (`worker:<runId>:<taskId>:<priorAttempt>:...`) and prior delivery boundaries does
+ * not consume this retry attempt's rerun budget; otherwise prior failed attempts
+ * would permanently clamp every future CLI rerun to `CLI_RERUN_MIN_TIMEOUT_MS` (60s).
+ */
+export function cliRerunTimeoutMs(
+  ledger: BudgetLedger | undefined,
+  runId: string,
+  taskId: string,
+  budgetMs: number,
+  attempt?: number,
+): number {
+  let remainingMs = budgetMs;
+  if (ledger) {
+    try {
+      const summary = summarizeValidationBudget(ledger, { runId, taskId, budgetMs });
+      if (attempt !== undefined && Number.isSafeInteger(attempt) && attempt > 1) {
+        const prefix = `validation-evidence:worker:${runId}:${taskId}:`;
+        let attemptUsedMs = 0;
+        for (const segment of summary.segments) {
+          if (segment.kind === "boundary") continue;
+          if (segment.segmentId.startsWith(prefix)) {
+            const rest = segment.segmentId.slice(prefix.length);
+            const colon = rest.indexOf(":");
+            const segmentAttempt = colon > 0 ? Number(rest.slice(0, colon)) : Number.NaN;
+            if (Number.isSafeInteger(segmentAttempt) && segmentAttempt > 0 && segmentAttempt < attempt) {
+              continue;
+            }
+          }
+          attemptUsedMs += segment.durationMs ?? 0;
+        }
+        remainingMs -= attemptUsedMs;
+      } else {
+        remainingMs -= summary.usedMs;
+      }
+    } catch {
+      // A ledger without validation scopes counts no validation time (validation-budget.ts).
+    }
   }
+  return Math.floor(Math.min(CLI_RERUN_TIMEOUT_CAP_MS, Math.max(remainingMs, CLI_RERUN_MIN_TIMEOUT_MS)));
 }
 
 /** A re-run the validation budget cut short, with the record of what it ran. */
@@ -593,7 +668,7 @@ export function cliFixRoundPrompt(input: { name: string; gaps: CliCheckGaps; rer
     lines.push("", "Some checks were shell lines (&&, pipes, redirection, or a shell given a command string) and were not run. Report each check as one program and its arguments.");
   }
   if (input.reruns.some((rerun) => rerun.notRunReason === "validation_budget_spent")) {
-    lines.push("", "A check the task's validation budget cut short supports nothing: report a narrower check that finishes quickly (a single test file, not the whole suite).");
+    lines.push("", "A check cut short by the task's validation budget has no passing evidence. Report a narrower check that still verifies the criterion, such as an individual test or named group of tests within a slow file.");
   }
   if (input.reruns.some((rerun) => rerun.notRunReason === "tool_missing")) {
     lines.push("", "A check whose program is not installed on this PC was not run. That is not a failure, but it supports nothing: support its criteria with a check this PC can run.");

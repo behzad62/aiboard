@@ -481,3 +481,38 @@ export function providerSupportsMaxTokensFeature(
   const support = getProviderDefinition(providerId)?.maxTokens;
   return typeof support === "function" ? support(modelId) : support === true;
 }
+
+/** Concise source label distinguishing API-key billing from subscription/account providers. */
+export function getProviderSourceLabel(providerId: string): string | null {
+  switch (providerId) {
+    case "openai":
+      return "OpenAI API";
+    case "chatgpt":
+      return "ChatGPT subscription";
+    case "github-copilot":
+      return "GitHub Copilot";
+    case "nvidia":
+      return "NVIDIA account";
+    default:
+      return getProviderDefinition(providerId)?.name ?? null;
+  }
+}
+
+/** Group heading for model dropdowns so API-key and subscription providers are unmistakably separated. */
+export function getProviderPickerGroupLabel(providerId: string): string {
+  switch (providerId) {
+    case "openai":
+      return "OpenAI (API key)";
+    case "chatgpt":
+      return "ChatGPT Plus/Pro (Subscription)";
+    case "github-copilot":
+      return "GitHub Copilot (Subscription)";
+    case "nvidia":
+      return "NVIDIA (Account)";
+    default: {
+      const def = getProviderDefinition(providerId);
+      if (!def) return providerId;
+      return def.accountRunner ? `${def.name} (Account)` : `${def.name} (API key)`;
+    }
+  }
+}

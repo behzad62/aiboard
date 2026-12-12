@@ -24,7 +24,7 @@ import {
   renderWorkerHandoff,
   type WorkerHandoff,
 } from "../src/cli-worker-handoff.js";
-import { captureWorkingTreeIdentity } from "../src/command-evidence-identity.js";
+import { bindWorkingTreeCapture, captureWorkingTreeIdentity } from "../src/command-evidence-identity.js";
 import {
   CliWorkerOwners,
   cliWorkerStateFolder,
@@ -49,7 +49,7 @@ import type { WorkerAssignment } from "../src/task-scheduler.js";
 import { ChildCliLauncher, FAKE_CLAUDE_SESSION, cliDoneResult, writeClaudeStream } from "./support/cli-worker-fixture.js";
 import { CLI_RUNTIME_TEST_CONCURRENCY, baselineTemplate } from "./support/cli-worker-runtime-harness.js";
 import { FAKE_CLI_SCRIPT, cliFixture, writeFakeCliScenario, type FakeCliRecord, type FakeCliScenario } from "./support/fake-cli.js";
-import { NativeWorkerDriver, WorkspaceManager, runGit } from "./support/git-fixture.js";
+import { NativeWorkerDriver, WorkspaceManager, fixtureGitContext, runGit, runGitBytes } from "./support/git-fixture.js";
 import { createTestOneShotCommandExecutor } from "./support/one-shot-command-executor.js";
 
 const RUN = "run_1";
@@ -286,12 +286,16 @@ async function handoffFixture(t: TestContext, label: string, options: FixtureOpt
   cleanup.settleLaunchers = () => launcher.settle();
   const health = new ProviderHealthRegistry();
   const models = new Map(Object.entries(options.models ?? {}).map(([runtimeId, turns]) => [runtimeId, new ScriptedModel(turns)]));
+  const captureTree = (cwd: string) => captureWorkingTreeIdentity(cwd, join(state, "tree-index"), runGit);
+  const execution = createTestOneShotCommandExecutor(t, { artifacts });
+  const git = fixtureGitContext("full", execution, { run: (options) => runGit(options), runBytes: runGitBytes });
+  bindWorkingTreeCapture(git.lifecycle("verification").run, captureTree);
   const runtime: CliWorkerRuntimeDeps = {
     schedulerStore: scheduler, sessions, workspaceManager: workspaces, launcher,
     settings: async () => ({ executable: { status: "found", path: process.execPath, source: "home", form: "exe" }, attemptLimitMs: 60_000, argsPrefix: [FAKE_CLI_SCRIPT] }),
     host: { platform: "win32", isRoot: false, jobContainment: "verified", windowsBatchArgv: "verified" },
     stateDirectory: state, owners: new CliWorkerOwners(), readWaitMs: 50,
-    captureTree: (cwd) => captureWorkingTreeIdentity(cwd, join(state, "tree-index"), runGit),
+    captureTree,
     oneShotCommands: async () => undefined,
     rerunChecks: async ({ attempt }) => {
       const output = await artifacts.put(new Uint8Array(0), "text/plain", "check output");
@@ -325,7 +329,8 @@ async function handoffFixture(t: TestContext, label: string, options: FixtureOpt
     memoryStore: memory,
     projectId: "project_1",
     projectRoot: project,
-    execution: createTestOneShotCommandExecutor(t, { artifacts }),
+    execution,
+    git: { ...git, workingTreeForCall: (_context, cwd) => captureTree(cwd) },
     providerRetryRuntime: { now: () => 0, random: () => 0.5, sleep: async () => undefined },
     managedProcesses: {
       closeAgent: async (owner: CliWorkerOwner) => { closeAgentCalls.push(owner); await options.closeAgent?.(owner); },
@@ -508,6 +513,9 @@ describe("CW7: failover across the CLI boundary, with the handoff both ways", { 
     assert.match(section, /lines added, lines removed, path\):\n1\t1\tvalue\.txt/);
     assert.match(section, new RegExp(`Evidence the Runner recorded for this attempt \\(facts\\): ${evidenceId("check")}\\.`));
     assert.match(section, /Do not repeat completed work/);
+    const proof = run.stdin.split("## Prior Runner evidence on this task attempt\n")[1]?.split("\n## ")[0] ?? "";
+    assert.ok(proof.includes(evidenceId("check")), run.stdin);
+    assert.match(proof, /value check.*verified_empty/);
     // A new CLI session: nothing of this CLI's to resume.
     assert.ok(!fixture.launcher.starts[0]!.args.includes("--resume"));
   });

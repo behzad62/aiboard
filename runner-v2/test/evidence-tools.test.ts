@@ -8,7 +8,7 @@ import type { AgentMessage, ToolResult } from "../src/agent-contracts.js";
 import { validateCriterionEvidenceLinks } from "../src/acceptance-contracts.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import type { CommandOutputCapture } from "../src/command-output-files.js";
-import { evidenceFactArtifactHashes, evidenceFactSummary, RUNNER_RERUN_OF_CLI_CLAIM, type CommandEvidenceFact } from "../src/evidence-store.js";
+import { commandEvidenceElapsedMs, evidenceFactArtifactHashes, evidenceFactSummary, RUNNER_RERUN_OF_CLI_CLAIM, type CommandEvidenceFact } from "../src/evidence-store.js";
 import { createEvidenceTools } from "../src/evidence-tools.js";
 import { createExecutionGrantAuthority } from "../src/execution-grants.js";
 import type { GenericProcessResult } from "../src/execution-safety-contracts.js";
@@ -21,29 +21,41 @@ import { ToolBroker } from "../src/tool-broker.js";
 import { createTestOneShotCommandExecutor } from "./support/one-shot-command-executor.js";
 import { createProductionOneShotCommandFixture } from "./support/one-shot-command-executor.js";
 
-test("evidence command routes through shared execution and keeps complete spill artifacts", async () => {
+test("evidence command routes through shared execution and keeps complete spill artifacts", async (t) => {
   const fixture = evidenceFixture();
   const store = new SqliteEvidenceStore(fixture.database);
   const artifacts = new ArtifactStore(fixture.artifacts);
   const complete = Buffer.from("complete spill output");
   try {
     const spill = await artifacts.put(complete, "application/octet-stream", "runtime spill");
+    const process: GenericProcessResult = {
+      logicalProcessId: "evidence-process",
+      outcome: "exited",
+      exitCode: 0,
+      startedAt: "2026-08-29T00:00:00.000Z",
+      finishedAt: "2026-08-29T00:00:07.608Z",
+      output: [
+        { stream: "stdout", tail: "bounded-tail", totalBytes: 70 * 1024 * 1024, truncated: true, spillArtifactId: spill.hash, spillBytes: complete.byteLength, lossyBytes: 6 * 1024 * 1024 },
+        { stream: "stderr", tail: "", totalBytes: 0, truncated: false, spillBytes: 0, lossyBytes: 0 },
+      ],
+      cleanup: { state: "verified_empty", verifiedAt: "2026-08-29T00:00:07.608Z" },
+    };
+    const executionSnapshot = { key: "a".repeat(64), process };
     let calls = 0;
+    let now = Date.parse("2026-08-29T00:00:00.000Z");
+    const putArtifact = artifacts.put.bind(artifacts);
+    t.mock.method(artifacts, "put", async (...args: Parameters<ArtifactStore["put"]>) => {
+      const saved = await putArtifact(...args);
+      if (args[2] === "spill stderr") now += 119_595;
+      return saved;
+    });
     const execution: OneShotCommandExecutor = {
       execute: async () => {
         calls += 1;
+        now += 7_608;
         return {
-          process: {
-            logicalProcessId: "evidence-process",
-            outcome: "exited",
-            exitCode: 0,
-            finishedAt: "2026-08-29T00:00:01.000Z",
-            output: [
-              { stream: "stdout", tail: "bounded-tail", totalBytes: 70 * 1024 * 1024, truncated: true, spillArtifactId: spill.hash, spillBytes: complete.byteLength, lossyBytes: 6 * 1024 * 1024 },
-              { stream: "stderr", tail: "", totalBytes: 0, truncated: false, spillBytes: 0, lossyBytes: 0 },
-            ],
-            cleanup: { state: "verified_empty", verifiedAt: "2026-08-29T00:00:01.000Z" },
-          },
+          process,
+          executionSnapshot,
           enforcement: "unconfined_explicit_full",
           disclosure: "unconfined_explicit_full",
           childEnvironmentAudit: { inheritedNames: ["PATH"], removedNames: [], explicitSafeNames: [], grantedNames: [], decisions: [] },
@@ -56,6 +68,7 @@ test("evidence command routes through shared execution and keeps complete spill 
       artifacts,
       taskId: "task_a",
       execution,
+      clock: () => new Date(now).toISOString(),
     })) registry.register(tool);
     const result = await registry.invoke({
       type: "tool_call",
@@ -68,15 +81,20 @@ test("evidence command routes through shared execution and keeps complete spill 
     const record = jsonValue(result) as { fact: { stdoutArtifactHash: string; outputLossy: boolean } };
     assert.deepEqual(await artifacts.get(record.fact.stdoutArtifactHash), complete);
     assert.equal(record.fact.outputLossy, true);
-    // The model sees the stdout tail inline (no empty stderr block) and no environment audit; the
-    // durable record keeps the audit.
     const texts = result.content.flatMap((block) => block.type === "text" ? [block.text] : []);
     assert.deepEqual(texts, [
       `stdout (last 12 of ${70 * 1024 * 1024} bytes; artifact.read hash=${spill.hash} for the rest):\nbounded-tail`,
     ]);
-    assert.equal("childEnvironmentAudit" in (record.fact as object), false);
-    const stored = store.list({ runId: "run_1", taskId: "task_a" })[0]?.fact as { childEnvironmentAudit?: { inheritedNames: string[] } };
+    assert.equal("childEnvironmentAudit" in record.fact, false);
+    assert.equal("executionSnapshot" in record.fact, false);
+    const stored = store.list({ runId: "run_1", taskId: "task_a" })[0]?.fact;
+    assert.equal(stored?.kind, "command");
+    assert.equal(stored.executionDurationMs, 7_608);
+    assert.equal(commandEvidenceElapsedMs(stored), 127_203);
+    assert.equal(stored.startedAt, process.startedAt);
+    assert.equal(stored.finishedAt, process.finishedAt);
     assert.deepEqual(stored.childEnvironmentAudit?.inheritedNames, ["PATH"]);
+    assert.deepEqual(stored.executionSnapshot, executionSnapshot);
   } finally {
     store.close();
     fixture.cleanup();
@@ -280,6 +298,26 @@ test("evidence command records mechanical facts and artifacts without a verdict"
       assert.equal(recovered[0].fact.exitCode, 3);
     }
     assert.equal(recovered[0].attempt, 1);
+  } finally {
+    store.close();
+    fixture.cleanup();
+  }
+});
+
+test("a test deadline preserves the timeout fact and suggests smaller checks", async () => {
+  const fixture = evidenceFixture();
+  const store = new SqliteEvidenceStore(fixture.database);
+  const artifacts = new ArtifactStore(fixture.artifacts);
+  const fake = fakeExecution({ process: { outcome: "timed_out", exitCode: undefined } });
+  const registry = new ToolRegistry();
+  for (const tool of createEvidenceTools({ store, artifacts, taskId: "task_a", execution: fake.execution })) registry.register(tool);
+  try {
+    const result = await registry.invoke({ type: "tool_call", callId: "deadline", name: "run_evidence_command",
+      arguments: { label: "large suite", command: "node", args: ["--test", "large.test.js"], timeoutMs: 600_000 },
+    }, workerContext(fixture.workspace));
+    assert.equal(fake.requests[0]?.timeoutMs, 600_000);
+    assert.equal((jsonValue(result) as { fact: CommandEvidenceFact }).fact.timedOut, true);
+    assert.ok(result.content.some((block) => block.type === "text" && /600000 ms deadline.*split the required coverage/.test(block.text)));
   } finally {
     store.close();
     fixture.cleanup();

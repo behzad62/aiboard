@@ -20,7 +20,7 @@ import type {
   RunCommand,
   RunEvent,
 } from "./contracts.js";
-import type { BuildControlPlane } from "./build-runtime-registry.js";
+import type { BuildControlPlane, ProviderCredentialChange } from "./build-runtime-registry.js";
 import {
   acceptanceContractAuditProjection,
   MAX_REPAIR_CYCLE_EXTENSION,
@@ -54,7 +54,7 @@ import type { McpManager } from "./mcp-tools.js";
 import type { LocalMcpSessions } from "./local-stdio-mcp.js";
 import type { SqlitePermissionStore } from "./permission-store.js";
 import { ProcessRecoveryError, type ProcessRecoveryControlPlane } from "./process-recovery.js";
-import { OwnerProcessRecoveryRequiredError } from "./native-build-manager.js";
+import { BuildCrewChangeConflictError, OwnerProcessRecoveryRequiredError } from "./native-build-manager.js";
 import { BaselineSyncError } from "./baseline-sync.js";
 import { WindowsJobHostError } from "./windows-job-process-host.js";
 import { ManagedProcessError } from "./managed-process-contracts.js";
@@ -1328,18 +1328,17 @@ export class ControlServer {
         if (body.reviewerRuntimeId !== undefined && (!isNonEmptyString(body.reviewerRuntimeId) || !body.verifierRuntimeIds.includes(body.reviewerRuntimeId))) {
           invalidBody();
         }
-        const builds = this.requireBuilds();
-        if (!builds.changeCrew) throw new HttpError(409, "unsupported", "This runner cannot change a Build's models.");
-        sendJson(
-          response,
-          200,
-          await builds.changeCrew(runId, {
+        const projection = await this.serializeRunCommand(runId, async () => {
+          const builds = this.requireBuilds();
+          if (!builds.changeCrew) throw new HttpError(409, "unsupported", "This runner cannot change a Build's models.");
+          return await builds.changeCrew(runId, {
             architectRuntimeId: body.architectRuntimeId,
             workerRuntimeIds: [...body.workerRuntimeIds],
             verifierRuntimeIds: [...body.verifierRuntimeIds],
             ...(body.reviewerRuntimeId !== undefined ? { reviewerRuntimeId: body.reviewerRuntimeId } : {}),
-          }, body.idempotencyKey),
-        );
+          }, body.idempotencyKey);
+        });
+        sendJson(response, 200, projection);
         return;
       }
       if (
@@ -2341,36 +2340,30 @@ export class ControlServer {
 function credentialChanges(
   previous: readonly RunnerProviderConfig[],
   next: readonly RunnerProviderConfig[],
-): { runtimeId: string; providerId: string }[] {
+): ProviderCredentialChange[] {
   const before = new Map(previous.map((config) => [config.runtimeId, config]));
-  return next
-    .filter((config) => {
-      const old = before.get(config.runtimeId);
-      if (old === undefined) return false;
-      const loopbackAccountRunnerPortRotated =
-        old.transport === "account-runner" &&
-        config.transport === "account-runner" &&
-        // When runnerToken is absent on both sides, `secret` holds the ephemeral loopback Account
-        // Runner pairing token (`native-build-engine.ts`), which rotates alongside the port across
-        // Runner restarts and is resolved dynamically per turn by `AccountRunnerModel`. When
-        // `runnerToken` is set on either side, `secret` carries a providerApiKey and must match.
-        (old.runnerToken || config.runnerToken ? old.secret === config.secret : true) &&
-        isLoopbackAccountRunnerBaseUrl(old.baseUrl) &&
-        isLoopbackAccountRunnerBaseUrl(config.baseUrl) &&
-        old.baseUrl !== config.baseUrl;
-      // Ephemeral loopback Account Runner port + runnerToken changes across Runner restarts are
-      // resolved dynamically per turn by AccountRunnerModel + HomeBackedProviderConfigStore and do
-      // not need a Build rebuild. Same-port token rotations or secret/non-loopback changes still rebuild.
-      if (loopbackAccountRunnerPortRotated) return false;
-      const secretOrTransportChanged =
-        old.secret !== config.secret ||
-        old.runnerToken !== config.runnerToken ||
-        old.transport !== config.transport;
-      if (secretOrTransportChanged) return true;
-      if (old.baseUrl === config.baseUrl) return false;
-      return true;
-    })
-    .map((config) => ({ runtimeId: config.runtimeId, providerId: config.providerId }));
+  return next.flatMap((config): ProviderCredentialChange[] => {
+    const old = before.get(config.runtimeId);
+    if (old === undefined) return [];
+    const change = { runtimeId: config.runtimeId, providerId: config.providerId };
+    const loopbackAccountPeerMoved =
+      old.transport === "account-runner" &&
+      config.transport === "account-runner" &&
+      // With an explicit runnerToken, secret holds the provider API key.
+      (old.runnerToken || config.runnerToken ? old.secret === config.secret : true) &&
+      isLoopbackAccountRunnerBaseUrl(old.baseUrl) &&
+      isLoopbackAccountRunnerBaseUrl(config.baseUrl) &&
+      old.baseUrl !== config.baseUrl;
+    // AccountRunnerModel reads the live connection per turn. A new token can recover an
+    // authentication cooldown without reopening the Build's worker and Architect sessions.
+    if (loopbackAccountPeerMoved) {
+      const tokenChanged = (old.runnerToken ?? old.secret) !== (config.runnerToken ?? config.secret);
+      return tokenChanged ? [{ ...change, accountPeerTokenRotated: true }] : [];
+    }
+    const changed = old.secret !== config.secret || old.runnerToken !== config.runnerToken ||
+      old.transport !== config.transport || old.baseUrl !== config.baseUrl;
+    return changed ? [change] : [];
+  });
 }
 
 function mergeProviderConfigs(
@@ -2764,7 +2757,7 @@ function toHttpError(error: unknown): HttpError {
   // CW4: a Build start or crew change refused by a CLI crew rule, with its code and reason.
   if (error instanceof CliCrewRuleError) return new HttpError(error.status, error.code, error.message);
   if (error instanceof ExtensionManagementError || error instanceof ChatSessionError || error instanceof WorkspaceStorageError) return new HttpError(error.status, error.code, error.message);
-  if (error instanceof OwnerProcessRecoveryRequiredError || error instanceof BaselineSyncError) {
+  if (error instanceof OwnerProcessRecoveryRequiredError || error instanceof BaselineSyncError || error instanceof BuildCrewChangeConflictError) {
     return new HttpError(error.status, error.code, error.message);
   }
   if (error instanceof WindowsJobHostError) {

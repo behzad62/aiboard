@@ -68,3 +68,36 @@ test("planRevisionDiff expands coupled unchanged tasks and includes priorChanged
   assert.ok("acceptance" in procobs, "coupled unchanged task T-PROCOBS rides in full");
   assert.equal((procobs.acceptance as { definitionOfDone: string }).definitionOfDone, "Fix >90s late observation hang");
 });
+
+test("planRevisionDiff matches named tasks without expanding shorter ids contained in them", () => {
+  const tasks = [
+    { id: "T-SNAPSHOT", outcome: "Original snapshot" },
+    { id: "T-NAMED", outcome: "Referenced by name" },
+    { id: "T.PRIVATE", outcome: "Referenced by an id with punctuation" },
+    { id: "T-FIXTURE", outcome: "Referenced in a fixture path" },
+    { id: "T-DEPENDENCY", outcome: "Needed by the changed task" },
+  ];
+  const prior = makeRevision("rev-8", [
+    ...tasks,
+    { id: "T-SNAPSHOT-SMOKE", outcome: "Original smoke test" },
+  ]);
+  const current = makeRevision("rev-9", [
+    ...tasks,
+    {
+      id: "T-SNAPSHOT-SMOKE",
+      outcome: "Check T-SNAPSHOT-SMOKE with T-NAMED, T.PRIVATE, and tests/T-FIXTURE-case.ts",
+      dependencies: ["T-DEPENDENCY"],
+    },
+  ]);
+
+  const diff = planRevisionDiff(prior, current);
+  const unchanged = diff.tasks.unchanged as { id: string; acceptance?: unknown }[];
+  assert.deepEqual(
+    unchanged.filter((task) => task.acceptance !== undefined).map((task) => task.id),
+    ["T-NAMED", "T.PRIVATE", "T-FIXTURE", "T-DEPENDENCY"],
+  );
+  assert.deepEqual(unchanged.find((task) => task.id === "T-SNAPSHOT"), {
+    id: "T-SNAPSHOT",
+    outcome: "Original snapshot",
+  });
+});

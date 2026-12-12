@@ -12,7 +12,7 @@ import type { EvidenceStore, EvidenceRecord } from "../src/evidence-store.js";
 import { inspectTestIntegrityPin } from "../src/test-integrity-profile.js";
 import {
   assertNoConfiguredTestSuite, testIntegrityBaselineFindings, executedTestCount, testIntegrityCountFindings, testIntegrityExceptionMatches,
-  testIntegrityProfileFindings, unresolvedTestIntegrityFindings,
+  compareTestIntegrityProfiles, testIntegrityProfileFindings, unresolvedTestIntegrityFindings,
   type TestIntegrityBinding, type TestIntegrityException, type TestIntegrityPin,
 } from "../src/test-integrity.js";
 
@@ -34,6 +34,20 @@ test("E1 mechanical counts flag deleted cases and exclude skipped/selected total
   assert.deepEqual(testIntegrityCountFindings(42, 42), []);
   assert.deepEqual(testIntegrityCountFindings(42, 43), []);
   assert.equal(testIntegrityCountFindings(undefined, 41)[0]!.code, "baseline_counts_unknown");
+});
+
+test("test-profile comparison attributes inherited drift separately from submission changes", () => {
+  const starting = { ...baseline, revision: "accepted-integration", configDigest: "d".repeat(64) };
+  const fixtureOnly = { ...starting, revision: "fixture-repair" };
+  const first = compareTestIntegrityProfiles(baseline, starting, fixtureOnly);
+  assert.equal(first.startingRevision, "accepted-integration");
+  assert.deepEqual(first.inheritedFindings.map((finding) => finding.code), ["test_config_changed"]);
+  assert.deepEqual(first.submissionFindings, []);
+  assert.deepEqual(testIntegrityProfileFindings(baseline, fixtureOnly), first.inheritedFindings, "the candidate still fails the original pin check");
+  const changedAgain = { ...fixtureOnly, script: "node --test test/single.test.mjs" };
+  const second = compareTestIntegrityProfiles(baseline, starting, changedAgain);
+  assert.deepEqual(second.submissionFindings.map((finding) => finding.code), ["test_command_changed"]);
+  assert.deepEqual(second.inheritedFindings, first.inheritedFindings);
 });
 
 test("E1 mechanical exceptions bind every authority identity and require consolidation proof", () => {

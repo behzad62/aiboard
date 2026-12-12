@@ -19,11 +19,12 @@ import {
 import { validateDeliveryFindings, validateReviewDelta } from "../src/delivery-acceptance.js";
 import type { PlanningFinding } from "../src/planning-contracts.js";
 import { NativeDeliverableReviewRuntime, deliveryReviewerSystemPrompt } from "../src/native-deliverable-review.js";
-import type { ContextSection } from "../src/context-assembler.js";
+import { ContextAssembler, type ContextSection } from "../src/context-assembler.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { createFilesystemTools } from "../src/filesystem-tools.js";
 import { captureReviewReads } from "../src/review-evidence.js";
 import { SqliteToolLedger } from "../src/sqlite-tool-ledger.js";
+import { SqliteAgentSessionStore } from "../src/sqlite-agent-session-store.js";
 
 // W2 delta-first re-review and bounded late findings. Pure mechanics plus
 // genuine Git fixtures: no seeded authority, no source-string assertions.
@@ -839,7 +840,7 @@ test("W2 F5 captured one-line read cannot prove untouched line fifty", async (t)
       artifacts: ArtifactStore;
       resolveFixDelta: (input: { priorBaseTree?: string; priorHeadTree: string; headTree: string }) => Promise<{ deltaFiles: string[]; deltaText: string; priorReviewed: string[] } | undefined>;
     };
-    assembleFixDelta(task: unknown, inputs: unknown, prior: unknown, headTree: string, tier: string): Promise<{
+    assembleFixDelta(task: unknown, inputs: unknown, prior: unknown, headTree: string, tier: string, runId: string): Promise<{
       deltaFiles: string[]; priorReviewedFiles: string[]; priorReadRanges: Array<{ path: string; startLine: number; endLine: number }>;
       priorShownLines?: Record<string, number[]>; invalidatedEvidenceIds: string[]; filesWithoutPriorFindings: string[];
     }>;
@@ -857,6 +858,7 @@ test("W2 F5 captured one-line read cannot prove untouched line fifty", async (t)
     },
     head,
     "medium",
+    "r",
   );
   // The read authorizes exactly its line: the path is NOT widened to the file.
   assert.deepEqual(delta.priorReviewedFiles, ["repair.js"]);
@@ -875,13 +877,61 @@ test("W2 F5 captured one-line read cannot prove untouched line fifty", async (t)
   assert.deepEqual(near.followUp.map((item) => item.id), ["near"], "the actually read line demotes");
 });
 
+test("a linked cumulative diff only grants line coverage after an exact read", async (t) => {
+  const fixture = repository(t, "shown-diff");
+  const artifacts = new ArtifactStore(join(fixture.cwd, "artifacts"));
+  const sessions = new SqliteAgentSessionStore(join(fixture.cwd, "sessions.sqlite"), artifacts);
+  const seam = Object.create(NativeDeliverableReviewRuntime.prototype) as {
+    options: { artifacts: ArtifactStore; sessions: SqliteAgentSessionStore };
+    readPriorShownLines(runId: string, prior: unknown): Promise<Record<string, number[]> | undefined>;
+  };
+  seam.options = { artifacts, sessions };
+  const diff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
+  const artifact = await artifacts.put(Buffer.from(diff), "text/x-diff");
+  const date = "2026-12-08T13:10:00.000Z";
+  const actor = { role: "verifier" as const, id: "reviewer" };
+  const prior = { reviewId: "review", reviewerRuntimeId: actor.id, diffArtifactHash: artifact.hash };
+  try {
+    for (const [sessionId, content] of [
+      ["prior-inline", `Changed files:\n- a.ts\n\nUnified diff:\n${diff}`],
+      ["prior-link", `Changed files:\n- a.ts\n\nRead the diff at ${artifact.hash}.`],
+    ] as const) {
+      const pack = new ContextAssembler({ maxBytes: 4096, maxEstimatedTokens: 1024 }).assemble([
+        { id: "criteria", kind: "criteria", content: "Review the change.", required: true, priority: 1000 },
+        { id: "submitted-diff", kind: "diff", content, artifactHash: artifact.hash, required: true, priority: 1000 },
+      ]);
+      await sessions.create({ sessionId, runId: "r", actor, occurredAt: date });
+      await sessions.checkpoint(sessionId, {
+        turns: 1,
+        seenCallIds: [],
+        messages: [
+          { id: "delivery-findings-system", role: "system", content: "Inspect the submitted change." },
+          { id: `context:${pack.digest}`, role: "user", content: pack.text },
+        ],
+      }, date);
+      sessions.complete(sessionId, date);
+    }
+    const inline = { ...prior, sessionIds: ["prior-inline", "prior-verdict"] };
+    const linked = { ...prior, sessionIds: ["prior-link", "prior-verdict"] };
+    assert.deepEqual(await seam.readPriorShownLines("r", inline), { "a.ts": [1] });
+    assert.equal(await seam.readPriorShownLines("other-run", inline), undefined);
+    assert.equal(await seam.readPriorShownLines("r", linked), undefined);
+    assert.deepEqual(await seam.readPriorShownLines("r", {
+      ...linked,
+      readCapture: { runId: "r", reviewId: prior.reviewId, sessionId: "prior-verdict", reads: [{ toolName: "artifact.read", artifactHash: artifact.hash }] },
+    }), { "a.ts": [1] });
+  } finally {
+    sessions.close();
+  }
+});
+
 test("W2 F6 invalidation spans runner depth/probe and finding evidence, ids only", async () => {
   const seam = Object.create(NativeDeliverableReviewRuntime.prototype) as unknown as {
     options: {
       artifacts: { put(bytes: Buffer, mediaType: string, label?: string): Promise<{ hash: string }> };
       resolveFixDelta: (input: { priorBaseTree?: string; priorHeadTree: string; headTree: string }) => Promise<{ deltaFiles: string[]; deltaText: string; priorReviewed: string[] } | undefined>;
     };
-    assembleFixDelta(task: unknown, inputs: unknown, prior: unknown, headTree: string, tier: string): Promise<{ invalidatedEvidenceIds: string[] }>;
+    assembleFixDelta(task: unknown, inputs: unknown, prior: unknown, headTree: string, tier: string, runId: string): Promise<{ invalidatedEvidenceIds: string[] }>;
   };
   seam.options = {
     artifacts: { put: async () => ({ hash: "d".repeat(64) }) },
@@ -905,6 +955,7 @@ test("W2 F6 invalidation spans runner depth/probe and finding evidence, ids only
     prior,
     "c".repeat(40),
     "medium",
+    "r",
   );
   assert.deepEqual(
     new Set(delta.invalidatedEvidenceIds),

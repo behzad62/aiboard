@@ -5,10 +5,12 @@ import { runDeliveryFactoryScenario, LOW_CONTENT, HIGH_CONTENT, BUILD_SCRIPTS } 
 
 test("B2/B9: a high-tier factory review runs the real affected-test command and OA-11 probe through the audited executor", async () => {
   const { review } = await runDeliveryFactoryScenario(HIGH_CONTENT);
-  assert.equal(review.depth!.affectedTests!.executedScope, "full_test_script", "the record states that the whole test script ran");
   assert.equal(review.risk!.tier, "high");
   assert.ok(review.obligations && review.obligations.length > 0);
   const affected = review.depth!.affectedTests!;
+  assert.equal(affected.executedScope, "selected", "the review executes selected tests when the import graph resolves the change");
+  assert.deepEqual(affected.selectedTests, ["test/value.test.mjs"]);
+  assert.ok(affected.args.includes("test/value.test.mjs"), "the executed command includes the selected test file");
   assert.equal(affected.outcome, "passed", JSON.stringify(affected));
   assert.equal(affected.exitCode, 0);
   assert.ok(affected.evidenceIds.length > 0);

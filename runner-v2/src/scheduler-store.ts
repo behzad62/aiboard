@@ -19,6 +19,7 @@ import {
   emptyDeliveryState,
   evaluatePhaseAcceptance,
   finalReadyCoverageIssues,
+  completedDeliveryProbe,
   finalReadyRequirementIssues,
   latestBoundary,
   latestCompletedReview,
@@ -308,6 +309,7 @@ export type SchedulerEventType =
   | "delivery.review_requested"
   | "delivery.obligations_recorded"
   | "delivery.criteria_and_diff_delivered"
+  | "delivery.depth_recorded"
   | "delivery.reads_captured"
   | "delivery.findings_recorded"
   | "delivery.report_delivered"
@@ -3281,8 +3283,8 @@ function validateDeliveryCommandEvidence(
   evidenceStore: EvidenceStore,
 ): void {
   const commandOutcomes: Array<{ label: string; evidenceIds: string[]; exitCode: unknown }> = [];
-  if (event.type === "delivery.findings_recorded") {
-    const depth = event.payload.depth;
+  if (event.type === "delivery.findings_recorded" || event.type === "delivery.depth_recorded") {
+    const depth = event.type === "delivery.depth_recorded" ? event.payload : event.payload.depth;
     if (!isRecord(depth)) return;
     if (isRecord(depth.affectedTests)) {
       commandOutcomes.push({
@@ -3395,7 +3397,7 @@ export function validateSchedulerEvidenceEvent(
     }
     return;
   }
-  if (event.type === "delivery.findings_recorded" || event.type === "delivery.boundary_checked") {
+  if (event.type === "delivery.findings_recorded" || event.type === "delivery.boundary_checked" || event.type === "delivery.depth_recorded") {
     validateDeliveryCommandEvidence(event, evidenceStore); validateSelectedCommandEvidenceBinding(event, evidenceStore);
     return;
   }
@@ -6882,6 +6884,7 @@ function reduceSchedulerEventInternal(
     case "delivery.review_requested":
     case "delivery.obligations_recorded":
     case "delivery.criteria_and_diff_delivered":
+    case "delivery.depth_recorded":
     case "delivery.findings_recorded":
     case "delivery.report_delivered":
     case "delivery.reads_captured":
@@ -8559,6 +8562,23 @@ function reduceDeliveryEvent(
     case "delivery.criteria_and_diff_delivered":
       deliveryDiffDelivered(state, event);
       return;
+    case "delivery.depth_recorded": {
+      requireDeliveryRunner(event, DELIVERY_REVIEW_RUNNER_ID);
+      const review = requireDeliveryReview(state, event, ["diff_delivered"]);
+      if (!review.reviewKey || event.payload.reviewKey !== review.reviewKey ||
+          !deliveryReviewDepthForTier(review.risk!.tier, review.reviewIntegrityPolicyVersion).affectedTests) {
+        throw new Error("A review depth checkpoint requires the current review key and affected checks.");
+      }
+      const inputDigest = requiredString(event.payload, "inputDigest");
+      const sessionId = requiredString(event.payload, "sessionId");
+      const { affectedTests, probe } = parseDeliveryDepth({ ...event.payload, inspectionToolCalls: 0 });
+      if (!/^[a-f0-9]{64}$/.test(inputDigest) || !affectedTests || affectedTests.exitCode === null ||
+          !probe || !completedDeliveryProbe(probe)) {
+        throw new Error("A review depth checkpoint requires completed test and probe evidence.");
+      }
+      review.depthCheckpoint = { sessionId, inputDigest, affectedTests, probe };
+      return;
+    }
     case "delivery.findings_recorded":
       deliveryFindingsRecorded(state, event);
       return;
@@ -9066,6 +9086,11 @@ function deliveryFindingsRecorded(state: DeliveryState, event: SchedulerEvent): 
   requireDeliveryReviewer(event, review);
   const sessionId = requireFreshDeliverySession(state, event);
   const findings = validateDeliveryFindings(event.payload.findings);
+  for (const finding of findings) {
+    if (finding.repairProof?.criterionId && !review.criteriaIds.includes(finding.repairProof.criterionId)) {
+      throw new Error(`Deliverable finding ${finding.id} repair proof must name a criterion of this submission.`);
+    }
+  }
   if (review.runnerScope && findings.some((finding) => finding.id.startsWith("submission-scope:"))) throw new Error("Reviewer findings cannot use reserved runner scope identities.");
   for (const fact of review.runnerScope?.findings ?? []) findings.push({ id: fact.id, category: "scope_creep", severity: "blocking", location: fact.path, claim: fact.message, evidenceRefs: [review.runnerScope!.changeSetId] });
   if (review.runnerEncoding && findings.some((finding) => finding.id.startsWith("submission-encoding:"))) throw new Error("Reviewer findings cannot use reserved runner encoding identities.");
@@ -9103,6 +9128,7 @@ function deliveryFindingsRecorded(state: DeliveryState, event: SchedulerEvent): 
   }
   review.findings = findings;
   review.depth = depth;
+  delete review.depthCheckpoint;
   review.sessionIds.push(sessionId);
   review.stage = "findings_recorded";
 }
@@ -9199,6 +9225,7 @@ function deliveryReviewRecorded(current: SchedulerProjection, state: DeliverySta
         ...(priorFinding.location ? { location: priorFinding.location } : {}),
         claim: `Outstanding from ${prior.reviewId}: ${priorFinding.claim}`,
         evidenceRefs: [...priorFinding.evidenceRefs],
+        ...(priorFinding.repairProof ? { repairProof: { ...priorFinding.repairProof } } : {}),
       });
     }
     review.priorFindingChecks = checks;

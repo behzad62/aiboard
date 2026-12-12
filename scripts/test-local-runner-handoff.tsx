@@ -250,6 +250,24 @@ for (const badHash of [
     "invalid_ports"
   );
   assert.equal(badFetch.calls.length, 0);
+
+  // Manual fallback with a co-launched account peer on an ephemeral port succeeds and pairs both runners.
+  const PEER_INSTANCE = "manual_accounts_peer";
+  const PEER_CODE = `v1.${PEER_INSTANCE}.${"M".repeat(43)}`;
+  const PEER_TOKEN = `session_${"N".repeat(43)}`;
+  const peerStorage = memoryStorage();
+  const peerFetch = (async (url: string) => {
+    if (url.startsWith("http://127.0.0.1:8787/")) {
+      return { ok: true, status: 200, json: async () => ({ version: 1, instanceId: INSTANCE, kind: "runner", port: 8787, sessionToken: SESSION_TOKEN, peers: [{ instanceId: PEER_INSTANCE, kind: "accounts", port: 65377, code: PEER_CODE }] }) };
+    }
+    assert.equal(url, "http://127.0.0.1:65377/v1/local-pair/exchange");
+    return { ok: true, status: 200, json: async () => ({ version: 1, instanceId: PEER_INSTANCE, kind: "accounts", port: 65377, sessionToken: PEER_TOKEN, peers: [] }) };
+  }) as FetchLike;
+  const manualCombined = await connectManually({ code: CODE, port: "8787", fetchImpl: peerFetch, storage: peerStorage });
+  assert.equal(manualCombined.peerSessions.length, 2);
+  assert.equal(manualCombined.failures.length, 0);
+  assert.equal(getPeerConnection("accounts", peerStorage)?.url, "http://127.0.0.1:65377");
+  clearLauncherSession(peerStorage);
 }
 
 // --- Consumers resolve the launcher session first, legacy token second ---

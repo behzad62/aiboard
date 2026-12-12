@@ -291,6 +291,39 @@ test("large outputs become artifacts and timeouts abort the tool", async () => {
       true
     );
 
+    // When a large-context model allows a high inline budget (e.g. 512 KB) and a tool output
+    // still exceeds it, the artifact-spill preview stays bounded at 16 KB instead of echoing
+    // 512 KB of preview text into every later turn.
+    broker.register({
+      definition: {
+        name: "huge_diff_read",
+        description: "Return huge diff exceeding high inline budget",
+        inputSchema: { type: "object" },
+        readOnly: true,
+        effect: "none",
+      },
+      validate: () => ({ ok: true, value: {} }),
+      execute: async () => ({
+        content: [{ type: "text", text: `HEAD-${"z".repeat(600 * 1024)}-TAIL` }],
+        isError: false,
+      }),
+    });
+    const spilledHighBudget = await broker.invoke(
+      { type: "tool_call", callId: "huge-diff", name: "huge_diff_read", arguments: {} },
+      { ...context(), inlineOutputBytes: 512 * 1024 }
+    );
+    const spilledArtifact = spilledHighBudget.content.find((block) => block.type === "artifact");
+    const spilledPreview = spilledHighBudget.content.find((block) => block.type === "text");
+    assert.ok(spilledArtifact && spilledArtifact.type === "artifact");
+    assert.ok(spilledPreview && spilledPreview.type === "text");
+    assert.ok(
+      Buffer.byteLength(spilledPreview.text) < 20 * 1024,
+      `spilled preview should be capped near 16 KB, got ${Buffer.byteLength(spilledPreview.text)} bytes`
+    );
+    assert.match(spilledPreview.text, /HEAD-/);
+    assert.match(spilledPreview.text, /-TAIL/);
+    assert.ok(spilledPreview.text.includes(spilledArtifact.hash));
+
     broker.register({
       definition: {
         name: "large_json_read",

@@ -506,6 +506,7 @@ function requiresAuthoritativeEvidenceStore(
   // resolve to durable evidence.
   if (event.type === "repair.approach_decided" && event.payload.contentPolicyVersion !== undefined) return true;
   if (event.type === "delivery.boundary_checked") return true;
+  if (event.type === "delivery.depth_recorded") return true;
   if (event.type === "delivery.test_integrity_baseline_recorded") return true;
   if (event.type === "delivery.findings_recorded") {
     const depth = event.payload.depth;

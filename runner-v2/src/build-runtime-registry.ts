@@ -19,6 +19,12 @@ import type {
   ValidatedSourceAmendmentRequest,
 } from "./planning-controls.js";
 
+export interface ProviderCredentialChange {
+  readonly runtimeId: string;
+  readonly providerId: string;
+  readonly accountPeerTokenRotated?: true;
+}
+
 export interface BuildControlPlane {
   projection(runId: string): SchedulerProjection;
   /** Optional pre-encoded UTF-8 JSON for HTTP polling (`GET /build`) without cloning multi-MB state. */
@@ -53,8 +59,8 @@ export interface BuildControlPlane {
   ): Promise<SchedulerProjection>;
   /** The owner's new role models for a paused run (absent on registries without stored specs). */
   changeCrew?(runId: string, crew: import("./build-spec.js").NativeBuildCrew, idempotencyKey: string): Promise<SchedulerProjection>;
-  /** Rebuilds paused Builds whose providers' credentials changed; returns the refreshed run ids. */
-  providerCredentialsChanged?(changes: readonly { runtimeId: string; providerId: string }[]): Promise<string[]>;
+  /** Refreshes paused Builds whose providers' credentials changed; returns the refreshed run ids. */
+  providerCredentialsChanged?(changes: readonly ProviderCredentialChange[]): Promise<string[]>;
   /** A Settings test of this provider passed: its cooldowns end in running and paused Builds (CLI workers §3.4, CWD-4). */
   providerTestPassed?(providerId: string): Promise<string[]>;
   /** Wait for any in-flight per-run runtime rebuild (e.g. crew/credential refresh) before reading the handle. */

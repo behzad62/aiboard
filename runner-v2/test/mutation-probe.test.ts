@@ -544,3 +544,23 @@ test("configured project tool runs scoped to changed files in a disposable copy"
   assert.equal(result.blocks, false);
   assert.ok(seenArgs.includes("src/a.ts"));
 });
+
+test("mutator does not emit overlapping ==/!= mutants inside ===/!== tokens", () => {
+  const line = "if (a !== b && c === d && e != f && g == h) {}";
+  const mutants = generateMutants([{ path: "src/a.ts", content: line, changedLineNumbers: [1] }]);
+  const comparisons = mutants.filter((m) => m.description.startsWith("comparison "));
+  assert.deepEqual(
+    comparisons.map((m) => [m.column, m.original, m.mutated]),
+    [
+      [line.indexOf("!=="), "!==", "==="],
+      [line.indexOf("==="), "===", "!=="],
+      [line.indexOf(" != ") + 1, "!=", "=="],
+      [line.indexOf(" == ") + 1, "==", "!="],
+    ].sort((a, b) => (a[0] as number) - (b[0] as number)),
+  );
+  for (const mutant of comparisons) {
+    const applied = applyMutant(line, mutant);
+    assert.ok(!applied.includes("!!="), `corrupt mutant: ${applied}`);
+    assert.ok(!applied.includes("=!="), `corrupt mutant: ${applied}`);
+  }
+});

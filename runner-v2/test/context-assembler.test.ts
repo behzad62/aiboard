@@ -46,7 +46,9 @@ test("protected context overflow fails mechanically instead of dropping task int
 });
 
 test("worker context carries provenance for instructions, skills, memory, and evidence", () => {
-  const pack = buildWorkerContext({
+  const workspaceBaseline = "a".repeat(40);
+  const currentIntegration = "b".repeat(40);
+  const input = {
     limits: { maxBytes: 8_000, maxEstimatedTokens: 4_000 },
     task: {
       id: "task_a",
@@ -55,6 +57,7 @@ test("worker context carries provenance for instructions, skills, memory, and ev
       status: "running",
       requiredCapabilities: ["code"],
       attempt: 1,
+      workspaceBaselineRevision: workspaceBaseline,
     },
     guidance: [
       { requestId: "g1", answer: "Preserve the existing API.", version: 2 },
@@ -98,7 +101,8 @@ test("worker context carries provenance for instructions, skills, memory, and ev
       { id: "evidence_1", summary: "npm test exited 0", artifactHashes: ["c".repeat(64)] },
     ],
     recentHistory: ["Earlier worker message"],
-  });
+  } satisfies Parameters<typeof buildWorkerContext>[0];
+  const pack = buildWorkerContext(input);
   assert.match(pack.text, new RegExp(RUNNER_KERNEL_INVARIANTS.split("\\n")[0]));
   assert.match(pack.text, /AGENTS\.md/);
   assert.match(pack.text, /\.agents\/skills\/testing\/SKILL\.md/);
@@ -106,6 +110,37 @@ test("worker context carries provenance for instructions, skills, memory, and ev
   assert.match(pack.text, /evidence_1/);
   assert.match(pack.text, /Preserve the existing API/);
   assert.equal(pack.digest.length, 64);
+
+  const stale = buildWorkerContext({ ...input, integrationState: { integrationRevision: currentIntegration } });
+  const notice = stale.sections.find((section) => section.id === "task-baseline");
+  assert.equal(notice?.required, true);
+  assert.ok(stale.text.includes(`The current integration revision is ${currentIntegration}`));
+  assert.match(stale.text, /before running long validation/);
+
+  const current = { integrationRevision: workspaceBaseline };
+  assert.equal(buildWorkerContext({ ...input, integrationState: current }).digest, pack.digest);
+  const docsOnly = {
+    integrationRevision: currentIntegration,
+    projectDocsPolicyVersion: 2,
+    projectDocs: { snapshots: [{ revision: currentIntegration, commit: workspaceBaseline, parent: currentIntegration }] },
+  };
+  assert.equal(buildWorkerContext({ ...input, integrationState: docsOnly }).digest, pack.digest);
+
+  const budgetTotals = { budgetMs: 1_000, usedMs: 1_200, overBudget: true, scopeId: "validation-budget:run:task_a" };
+  const segments = [
+    { segmentId: "previous-test", kind: "evidence" as const, startedAt: "2026-07-01T00:00:00.000Z", durationMs: 800 },
+    { segmentId: "previous-boundary", kind: "boundary" as const, startedAt: "2026-07-01T00:00:01.000Z", durationMs: 400 },
+  ];
+  const validationBudget = { summary: { ...budgetTotals, segments }, justification: "The test covered recovery." };
+  const retryPack = buildWorkerContext({ ...input, task: { ...input.task, attempt: 2, validationBudget } });
+  const taskSection = retryPack.text.split("\n\n").find((part) => part.startsWith("## TASK: current-task"));
+  assert.ok(taskSection);
+  const retryTask = JSON.parse(taskSection.slice(taskSection.indexOf("\n") + 1));
+  assert.deepEqual(retryTask.validationBudget, {
+    justification: validationBudget.justification,
+    summary: { ...budgetTotals, segmentCount: 2, evidenceSegmentCount: 1, boundarySegmentCount: 1 },
+  });
+  assert.equal(validationBudget.summary.segments.length, 2);
 });
 
 test("Architect review context protects the immutable current submission descriptor", () => {

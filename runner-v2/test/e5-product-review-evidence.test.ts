@@ -256,7 +256,7 @@ class E5JourneyReviewer implements AgentModel {
       return journeyCall("record_deliverable_obligations", { obligations: [{ id: "o1", description: "value must be 2." }] }, `obl-${seen}`);
     }
     if (pass === "delivery-findings-system") {
-      if (seen === 0) return journeyCall("fs.read", { path: "src/value.mjs" }, "read-1");
+      if (seen === 0) return journeyCall("fs.read", { path: "src/value.mjs", startLine: 1, endLine: 1 }, "read-1");
       return journeyCall("record_deliverable_findings", { findings: [] }, `findings-${seen}`);
     }
     if (request.tools.some((tool) => tool.name === "record_verification_expectations")) {
@@ -288,15 +288,15 @@ class E5JourneyReviewer implements AgentModel {
         }],
       }, "verifier-verdict-1");
     }
-    if (pass === "delivery-verdict-system" && seen === 0) return journeyCall("fs.read", { path: "src/value.mjs", startLine: 1, endLine: 1 }, "verdict-read");
-    if (pass === "delivery-verdict-system" && seen === 1) return journeyCall("fs.read", { path: "src/missing.mjs" }, "failed-read");
     const text = request.messages.filter((message) => typeof message.content === "string").map((message) => message.content as string).join("\n");
+    assert.match(text, /VERDICT EVIDENCE: runner-verdict-read-\d+/);
+    assert.match(text, /export const value = 2/);
     const claimIds = [...new Set([...text.matchAll(/"id"\s*:\s*"(claim:[^"]+)"/g)].map((match) => match[1]!))];
     return journeyCall("submit_deliverable_verdict", {
       summary: "The module exports 2 and the cited test run passed.",
       satisfied: true,
       survivorDispositions: [...text.matchAll(/"id"\s*:\s*"(mutation-survivor:[^"]+)"/g)].map((match) => ({ findingId: match[1], disposition: "not_a_real_gap", rationale: "The changed arithmetic branch is deliberately unconstrained by the value-only criterion; this survivor does not weaken that criterion." })),
-      claimVerdicts: claimIds.map((claimId) => ({ claimId, status: "verified", rationale: "Confirmed in the checkout.", ...(seen === 2 ? {} : { citations: seen === 3 ? [{ evidenceId: "foreign-evidence" }] : [{ path: "src/value.mjs", line: seen === 4 ? 99 : 1 }] }) })),
+      claimVerdicts: claimIds.map((claimId) => ({ claimId, status: "verified", rationale: "Confirmed using the verdict's rechecked read.", citations: [{ path: "src/value.mjs", line: 1 }] })),
     }, `verdict-${seen}`);
   }
 }
@@ -349,7 +349,9 @@ describe("E5 product journey", { concurrency: 2 }, () => {
         assert.ok(review.findings!.some((finding) => finding.id.startsWith("mutation-survivor:")));
         assert.ok(review.survivorDispositions!.length > 0);
         assert.equal(review.satisfied, true);
+        assert.equal(reviewer.requests.filter((request) => request.messages[0]?.id === "delivery-verdict-system").length, 1);
         assert.ok(review.readCapture!.reads.some((read) => read.path === "src/value.mjs" && read.startLine === 1 && read.endLine === 1));
+        assert.ok(review.readCapture!.reads.every((read) => read.invocationKey.includes("\0runner-verdict-read-")));
         assert.ok(review.claimVerdicts!.every((claim) => JSON.stringify(claim.citations) === JSON.stringify([{path:"src/value.mjs",line:1}])));
         const events = manager.events(E5_RUN);
         const verdictIndex = events.findIndex((event) => event.type === "delivery.review_recorded");

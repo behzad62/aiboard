@@ -1160,6 +1160,106 @@ test("R1-B3 restart counts all four durable in-flight writers and admits no fift
   }
 });
 
+const replannedDependencyCases = ["stopped", "claimed", "replanned-during-stop", "unproven"] as const;
+
+async function checkReplannedDependency(recovery: typeof replannedDependencyCases[number]): Promise<void> {
+  const fixture = openFixture(`replan-dependency-${recovery}`);
+  const file = ["src/shared.ts"];
+  try {
+    seedReadyPlan(fixture.store, buildReadyPlanFixture("run_t4", [
+      { id: "A", files: file },
+    ], { revisionId: "before_dependency", reviewId: "coverage_before_dependency" }));
+    const firstDriver = new DeferredDriver();
+    const first = schedulerFor(fixture.store, firstDriver, { maxConcurrency: 1 });
+    await first.tick();
+    assert.deepEqual(firstDriver.assignments, ["A"]);
+    const hasLiveClaim = recovery === "claimed" || recovery === "unproven";
+    if (!hasLiveClaim) {
+      firstDriver.resolve("A", {
+        type: "guidance", requestId: "add-prerequisite", blocking: true,
+        question: "This checkpoint needs a prerequisite.", evidenceSequence: 1,
+      });
+      await first.awaitIdle();
+    }
+    const before = projectionOf(fixture.store, "run_t4");
+    assert.equal(before.tasks.A.status, hasLiveClaim ? "running" : "waiting_guidance");
+    assert.ok(Object.values(before.planning!.assignments).some(
+      (entry) => entry.claim.packetId === "A" && entry.status === (hasLiveClaim ? "claimed" : "stopped_fenced"),
+    ));
+
+    const revised = buildReadyPlanFixture("run_t4", [
+      { id: "A", dependencies: ["B"], files: file },
+      { id: "B", files: file },
+    ], {
+      revisionId: "with_dependency",
+      createdAt: "2026-09-25T00:01:00.000Z",
+      reviewId: "coverage_with_dependency",
+    });
+    const revision = buildExecutionPlanRevision(revised.revision);
+    const approveNewDependency = () => {
+      appendEvent(fixture.store, {
+        type: "planning.plan_revised",
+        actor: { role: "architect", id: "architect_1" },
+        idempotencyKey: "plan:with_dependency",
+        payload: {
+          revision,
+          expectedRevisionId: before.planning!.plan!.currentRevisionId,
+          expectedDigest: before.planning!.plan!.currentDigest,
+        },
+      });
+      seedBoundCoverageAndReady(fixture.store, "run_t4", {
+        revision, manifest: revised.manifest, review: revised.review,
+        hostCapabilities: buildPlanningFixtureScenario().hostCapabilities,
+      });
+      authorizeCurrentReadyPlan(fixture.store, "run_t4", "owner-start:with_dependency");
+    };
+    if (recovery !== "replanned-during-stop") approveNewDependency();
+    if (!hasLiveClaim) {
+      appendEvent(fixture.store, {
+        type: "guidance.answered",
+        actor: { role: "architect", id: "architect_1" },
+        idempotencyKey: "answer:add-prerequisite",
+        payload: { requestId: "add-prerequisite", expectedVersion: 1, answer: "Wait for B." },
+      });
+    }
+
+    const resumedDriver = new DeferredDriver();
+    const stopChecks: string[] = [];
+    const resumed = schedulerFor(fixture.store, {
+      run: (assignment) => resumedDriver.run(assignment),
+      async retryStop(assignment) {
+        stopChecks.push(assignment.task.id);
+        if (recovery === "unproven") throw new Error("Fixture could not prove stop");
+        if (recovery === "replanned-during-stop") approveNewDependency();
+      },
+    }, { maxConcurrency: 1 });
+    if (recovery !== "replanned-during-stop") {
+      const schedule = resumed.schedulingView();
+      assert.equal(schedule.capacityInUse, hasLiveClaim ? 1 : 0);
+      assert.match(schedule.tasks.find((task) => task.taskId === "A")!.reasons.join(" "), /waits for dependency B/);
+      assert.equal(schedule.tasks.find((task) => task.taskId === "B")!.eligible, !hasLiveClaim);
+    }
+    await resumed.tick();
+    assert.deepEqual(stopChecks, recovery === "stopped" ? [] : ["A"]);
+    const after = projectionOf(fixture.store, "run_t4");
+    assert.deepEqual(resumedDriver.assignments, recovery === "unproven" ? [] : ["B"]);
+    assert.equal(after.tasks.A.attempt, before.tasks.A.attempt);
+    assert.equal(after.tasks.A.workspacePath, before.tasks.A.workspacePath);
+    assert.equal(Object.values(after.planning!.assignments).filter(
+      (entry) => entry.claim.packetId === "A" && entry.status === "claimed",
+    ).length, recovery === "unproven" ? 1 : 0);
+    assert.equal(after.status, recovery === "unproven" ? "paused" : "running");
+    resumedDriver.resolve("B", { type: "failed", reason: "Fixture complete" });
+    await resumed.awaitIdle();
+  } finally {
+    fixture.close();
+  }
+}
+
+for (const recovery of replannedDependencyCases) {
+  test(`a replanned dependency gates worker admission (${recovery})`, () => checkReplannedDependency(recovery));
+}
+
 test("R1-B4 a released claim admits the next generation and rejected work retries", async () => {
   const fixture = openFixture("repair-b4-released");
   try {

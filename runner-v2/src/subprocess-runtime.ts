@@ -1,14 +1,22 @@
 import { findWindowsPathTooLongError } from "./windows-path-limits.mjs";
 import { reserveExecutionGrantForProcessRecovery, type ExecutionGrantAuthority, type OpaqueExecutionGrant, type ExecutionGrantBinding } from "./execution-grants.js";
 import { createHmac, randomUUID } from "node:crypto";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { types as nodeTypes } from "node:util";
 import type {
   BoundedOutputSpoolResult,
   OutputStream,
 } from "./bounded-output-spool.js";
 import type { ChildEnvironmentFactory } from "./child-environment.js";
+import { ArtifactStore } from "./artifact-store.js";
 import { AUTHORIZED_STOP_CLEANUP_TIMEOUT_MS } from "./cleanup-timeouts.js";
 import { annotateFailure, describeFailureChain, lifecycleTrace } from "./lifecycle-diagnostics.js";
+import { tryAcquireLock } from "./launcher-instance.js";
+import { runnerRunStateSegment } from "./run-state-identity.js";
+import { rebuildSchedulerProjection } from "./scheduler-store.js";
+import { SqliteEvidenceStore } from "./sqlite-evidence-store.js";
+import { SqliteSchedulerStore } from "./sqlite-scheduler-store.js";
 import {
   lifecycleScopeSatisfies,
   parseExecutionInvocationIntent,
@@ -2747,6 +2755,85 @@ function runtimeWriterFromOwnedKernel(
       return value as DurableProcessRuntimeWriter;
   }
   throw new Error("Durable process kernel authority is invalid.");
+}
+
+/** The launcher's explicit offline owner recovery. No move, new attempt, or backend signal is part of this operation. */
+export async function retireInterruptedWindowsObservation(input: {
+  readonly stateDirectory: string;
+  readonly runId: string;
+  readonly invocationId: string;
+  readonly sameInstallationConfirmed: true;
+}): Promise<{ readonly bootStartedAt: string; readonly bootRecordId: number }> {
+  if (process.platform !== "win32" || input.sameInstallationConfirmed !== true || !/^inv-[a-f0-9]{64}$/.test(input.invocationId)) {
+    throw new Error("Windows reboot recovery requires the exact invocation and confirmation of the original Windows installation.");
+  }
+  const release = tryAcquireLock(input.stateDirectory, "lifetime");
+  if (!release) throw new Error("instance_running: Stop this project's Runner before Windows reboot recovery.");
+  let key: Buffer | undefined;
+  try {
+    const runDirectory = join(input.stateDirectory, "builds", runnerRunStateSegment(input.runId));
+    const statePath = join(runDirectory, "subprocess-runtime.sqlite");
+    const keyPath = join(runDirectory, "subprocess-runtime.key");
+    const schedulerPath = join(runDirectory, "scheduler.sqlite");
+    const evidencePath = join(runDirectory, "evidence.sqlite");
+    const stateFileIdentity = async (file: string) => {
+      const stat = await lstat(file, { bigint: true });
+      if (!stat.isFile() || (await realpath(file)).toLowerCase() !== file.toLowerCase()) {
+        throw new Error("Windows reboot recovery requires the original local Runner state files.");
+      }
+      return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+    };
+    const files = [statePath, keyPath, schedulerPath, evidencePath];
+    const identities = await Promise.all(files.map(stateFileIdentity));
+    const evidenceStore = new SqliteEvidenceStore(evidencePath, { readOnly: true });
+    const artifacts = new ArtifactStore(join(input.stateDirectory, "artifacts"));
+    let scheduler: SqliteSchedulerStore | undefined;
+    let expectedSession: string;
+    try {
+      scheduler = new SqliteSchedulerStore(schedulerPath, { readOnly: true, evidenceStore, artifacts });
+      const projection = rebuildSchedulerProjection(scheduler.readRun(input.runId));
+      const taskId = projection.pauseReason?.taskId;
+      const task = taskId ? projection.tasks[taskId] : undefined;
+      if (projection.status !== "paused" || !taskId || !task ||
+          projection.pauseReason?.reason !== `process_stop_unproven:${taskId}` ||
+          !projection.pauseReason.detail?.includes(input.invocationId)) {
+        throw new Error("Windows reboot recovery applies only to the exact process holding a paused Build attempt.");
+      }
+      expectedSession = `worker:${input.runId}:${taskId}:${task.attempt}`;
+    } finally { scheduler?.close(); evidenceStore.close(); }
+    key = await readFile(keyPath);
+    if (key.byteLength !== 32) throw new Error("The Runner subprocess state key is invalid.");
+    const readOnly = openSqliteDurableProcessKernel(statePath, key, { readOnly: true });
+    let record: DurableSubprocessRecord | undefined;
+    try { record = readOnly.store.readByInvocation(input.invocationId); }
+    finally { readOnly.store.close(); }
+    if (!record || record.runId !== input.runId || record.sessionId !== expectedSession) {
+      throw new Error("The authenticated Windows Job record does not belong to the paused Build attempt.");
+    }
+    const { attestWindowsObservationReboot } = await import("./windows-reboot-recovery.js");
+    const proof = await attestWindowsObservationReboot({ stateDirectory: input.stateDirectory, record, sameInstallationConfirmed: true });
+    const currentIdentities = await Promise.all(files.map(stateFileIdentity));
+    if (currentIdentities.some((identity, index) => identity !== identities[index])) {
+      throw new Error("Runner state changed while the Windows reboot was being verified.");
+    }
+    const kernel = openSqliteDurableProcessKernel(statePath, key);
+    try {
+      // The durable writer revalidates the revision, fence, effect and boot chronology in one transaction.
+      runtimeWriterFromOwnedKernel(kernel).apply({
+        type: "retire_windows_observation_after_reboot",
+        invocationId: record.invocationId,
+        expectedRevision: record.revision,
+        ownerId: `owner-${randomUUID()}`,
+        fencingToken: record.fencingToken + 1,
+        at: new Date().toISOString(),
+        proof,
+      });
+    } finally { kernel.store.close(); }
+    return { bootStartedAt: proof.bootStartedAt, bootRecordId: proof.bootRecordId };
+  } finally {
+    key?.fill(0);
+    release();
+  }
 }
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === "object") {

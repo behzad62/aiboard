@@ -194,34 +194,29 @@ export class SqliteEvidenceStore implements ExtendedEvidenceStore {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000) {
       throw new Error("Evidence limit must be from 1 to 1000.");
     }
-    if (input.taskId && input.attempt !== undefined) {
-      // A store opened before the attempt column existed has no record of any attempt.
-      if (!this.hasAttemptColumn()) return [];
-      const newest = this.database
-        .prepare(
-          `SELECT ${this.selectColumns()}
-           FROM evidence_records WHERE run_id = ? AND task_id = ? AND attempt = ?
-           ORDER BY sequence DESC LIMIT ?`
-        )
-        .all(input.runId, input.taskId, input.attempt, limit) as unknown as EvidenceRow[];
-      return newest.reverse().map(decode);
+    const where = ["run_id = ?"];
+    const parameters: (string | number)[] = [input.runId];
+    const newest = input.newest !== undefined || Boolean(input.taskId && input.attempt !== undefined);
+    if (input.taskId) {
+      where.push("task_id = ?");
+      parameters.push(input.taskId);
+      if (input.attempt !== undefined) {
+        // A store opened before the attempt column existed has no record of any attempt.
+        if (!this.hasAttemptColumn()) return [];
+        where.push("attempt = ?");
+        parameters.push(input.attempt);
+      }
     }
-    const rows = input.taskId
-      ? this.database
-          .prepare(
-            `SELECT ${this.selectColumns()}
-             FROM evidence_records WHERE run_id = ? AND task_id = ?
-             ORDER BY sequence LIMIT ?`
-          )
-          .all(input.runId, input.taskId, limit)
-      : this.database
-          .prepare(
-            `SELECT ${this.selectColumns()}
-             FROM evidence_records WHERE run_id = ?
-             ORDER BY sequence LIMIT ?`
-          )
-          .all(input.runId, limit);
-    return (rows as unknown as EvidenceRow[]).map(decode);
+    if (input.newest?.beforeEvidenceId !== undefined) {
+      where.push(`sequence < (SELECT sequence FROM evidence_records WHERE evidence_id = ? AND run_id = ?${input.taskId ? " AND task_id = ?" : ""})`);
+      parameters.push(input.newest.beforeEvidenceId, input.runId);
+      if (input.taskId) parameters.push(input.taskId);
+    }
+    const rows = this.database.prepare(
+      `SELECT ${this.selectColumns()} FROM evidence_records WHERE ${where.join(" AND ")}
+       ORDER BY sequence ${newest ? "DESC" : "ASC"} LIMIT ?`
+    ).all(...parameters, limit) as unknown as EvidenceRow[];
+    return (newest ? rows.reverse() : rows).map(decode);
   }
 
   getByIds(input: GetEvidenceByIdsInput): EvidenceRecord[] {

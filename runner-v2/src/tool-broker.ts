@@ -41,6 +41,8 @@ import {
   type ToolInvocationLedger,
 } from "./tool-ledger.js";
 
+const MAX_ARTIFACT_SPILL_PREVIEW_BYTES = 16 * 1024;
+
 export interface ToolApprovalRequest {
   runId: string;
   sessionId: string;
@@ -718,10 +720,17 @@ export class ToolBroker implements AgentToolRuntime {
             } output`
           )
         : undefined;
+      const totalBytes = Buffer.byteLength(serialized);
+      // Once an output spills to an artifact, cap the inline preview at 16 KB so a 1M-context
+      // model's 551 KB-1 MB inline allowance does not dump 150K+ tokens of preview into every
+      // subsequent turn when the full content is already addressable via artifact.read.
+      const previewBudget = artifact
+        ? Math.min(maxInlineOutputBytes, MAX_ARTIFACT_SPILL_PREVIEW_BYTES)
+        : maxInlineOutputBytes;
       content.push({
         type: "text",
         text: artifact
-          ? `${structured ? "Structured output" : "Output"} exceeded ${maxInlineOutputBytes} inline bytes and was stored as an artifact.\n\n${previewText(serialized, maxInlineOutputBytes)}`
+          ? `${structured ? "Structured output" : "Output"} exceeded ${maxInlineOutputBytes} inline bytes (${totalBytes} bytes total) and was stored as an artifact (use artifact.read with hash ${artifact.hash} to inspect specific ranges).\n\n${previewText(serialized, previewBudget)}`
           : previewText(serialized, maxInlineOutputBytes),
       });
       if (artifact) {

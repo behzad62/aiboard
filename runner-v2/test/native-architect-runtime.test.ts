@@ -277,7 +277,7 @@ test("Architect reviews inspect the submitted attempt workspace instead of the p
   );
 });
 
-test("Native Architect steering cancellation does not create a user-decision pause", async () => {
+test("Native Architect cancellation preserves owner guidance and owner pauses", async () => {
   const root = mkdtempSync(join(tmpdir(), "aiboard-native-architect-steering-"));
   const project = join(root, "project");
   const state = join(root, "state");
@@ -417,15 +417,26 @@ test("Native Architect steering cancellation does not create a user-decision pau
 
     const directObjective = "Direct native initialization\nkeeps\tthese bytes.  ";
     const directHealth = new ProviderHealthRegistry();
+    const ownerPause = new AbortController();
     const directArchitect = new NativeArchitectRuntime({
       schedulerStore: scheduler,
       router: new RuntimeRouter({ candidates: [candidate], health: directHealth }),
       health: directHealth,
       candidates: [candidate],
-      models: new Map([[candidate.runtimeId, new ScriptedModel([{
-        blocks: [],
-        stopReason: "cancelled",
-      }])]]),
+      models: new Map([[candidate.runtimeId, {
+        async complete(): Promise<ModelTurn> {
+          scheduler.append({
+            runId: "run-direct-native-init",
+            type: "run.paused",
+            occurredAt: "2026-08-27T00:00:03.000Z",
+            actor: { role: "user", id: "local-user" },
+            idempotencyKey: "owner-pause",
+            payload: { reason: "user" },
+          });
+          ownerPause.abort();
+          return { blocks: [], stopReason: "cancelled" };
+        },
+      }]]),
       initialRuntimeId: candidate.runtimeId,
       sessions,
       artifacts,
@@ -450,11 +461,14 @@ test("Native Architect steering cancellation does not create a user-decision pau
         runId: "run-direct-native-init",
         sessionId: "architect:run-direct-native-init",
         actor: { role: "architect", id: "architect" },
+        signal: ownerPause.signal,
       },
     });
     const directEvents = scheduler.readRun("run-direct-native-init");
     assert.equal(directEvents[0].type, "run.initialized");
     assert.equal(directEvents[0].payload.objective, directObjective);
+    const pauses = directEvents.filter((event) => event.type === "run.paused");
+    assert.deepEqual(pauses.map((event) => event.payload), [{ reason: "user" }]);
   } finally {
     sessions.close();
     scheduler.close();

@@ -482,7 +482,7 @@ test("the verdict pass can run the product live and its processes end with its s
     for (const name of ["process.start", "process.poll", "process.list", "process.signal", "run_evidence_command"]) {
       assert.ok(request.tools.some((tool) => tool.name === name), `${name} is offered to the verifier`);
     }
-    assert.match(JSON.stringify(request.messages[0]), /start long-running programs/);
+    assert.match(JSON.stringify(request.messages[0]), /reserve process\.start strictly for long-running background programs/);
     assert.deepEqual(closed, [{
       runId: "run_live",
       sessionId: result.sessionId,

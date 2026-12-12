@@ -1946,3 +1946,48 @@ test("DeepSeek reasoning is kept and sent back as reasoning_content; other provi
   await model("openai").complete(history as never);
   assert.equal(Object.hasOwn(bodies.at(-1)!.messages[1]!, "reasoning_content"), false, "only providers whose docs ask for it");
 });
+
+test("OpenAI prompt_cache_key stays within 64 characters for long session IDs and preserves primary /responses errors on fallback failure", async () => {
+  const longSessionId = "delivery:native-39b8c502-f8ce-4dca-b86b-8fd35e34072b:fa19efaaffcd10975c31f563";
+  assert.ok(longSessionId.length > 64);
+  const seenKeys: string[] = [];
+  const okModel = new OpenAICompatibleModel({
+    baseUrl: "https://api.openai.example/v1",
+    apiKey: "secret",
+    modelId: "gpt-6.2-sol",
+    providerId: "openai",
+    protocol: "responses",
+    promptCaching: true,
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { prompt_cache_key?: string };
+      seenKeys.push(String(body.prompt_cache_key ?? ""));
+      return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] });
+    },
+  });
+  await okModel.complete({ sessionId: longSessionId, tools: [], messages: [{ id: "u1", role: "user", content: "hi" }] });
+  await okModel.complete({ sessionId: longSessionId, tools: [], messages: [{ id: "u2", role: "user", content: "hi" }] });
+  await okModel.complete({ sessionId: "short-session", tools: [], messages: [{ id: "u3", role: "user", content: "hi" }] });
+  assert.equal(seenKeys[0]!.length, 64);
+  assert.equal(seenKeys[0], seenKeys[1], "hashed prompt_cache_key must stay stable across turns of the same session");
+  assert.equal(seenKeys[2], "short-session", "short session IDs remain unchanged");
+
+  const failingModel = new OpenAICompatibleModel({
+    baseUrl: "https://api.openai.example/v1",
+    apiKey: "secret",
+    modelId: "gpt-6.2-sol",
+    providerId: "openai",
+    protocol: "responses",
+    promptCaching: true,
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/responses")) {
+        return new Response(JSON.stringify({ error: { message: "primary responses rejection" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ error: { message: "fallback chat rejection" } }), { status: 400 });
+    },
+  });
+  await assert.rejects(
+    () => failingModel.complete({ sessionId: longSessionId, tools: [], messages: [{ id: "u1", role: "user", content: "hi" }] }),
+    /fallback chat rejection.*primary \/responses error:.*primary responses rejection/i,
+  );
+});

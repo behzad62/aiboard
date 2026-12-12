@@ -173,6 +173,7 @@ export interface NativeArchitectRuntimeOptions {
   projectRoot: string;
   canonicalProjectRoot?: string;
   objective: string;
+  inspectReviewTestIntegrity?: (submission: ArchitectReviewSubmission, projection: ReturnType<typeof rebuildSchedulerProjection>) => Promise<ArchitectReviewSubmission["testIntegrity"]>;
   budgetLedger?: BudgetLedger;
   contextLimits?: ContextLimits;
   outputTokenReserve?: number;
@@ -273,9 +274,7 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
 
   async run(request: ArchitectActionRequest): Promise<void> {
     this.ensureInitialized(request.runId);
-    let projection = rebuildSchedulerProjection(
-      this.options.schedulerStore.readRun(request.runId)
-    );
+    let projection = this.readProjection(request.runId);
     let runtimeId = projection.runtime.architect.runtimeId;
     if (!runtimeId) {
       this.options.router.confirmArchitectHandoff(
@@ -291,9 +290,7 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
         payload: { runtimeId: this.options.initialRuntimeId },
       });
       runtimeId = this.options.initialRuntimeId;
-      projection = rebuildSchedulerProjection(
-        this.options.schedulerStore.readRun(request.runId)
-      );
+      projection = this.readProjection(request.runId);
     }
     const model = this.options.models.get(runtimeId);
     const candidate = this.candidateById.get(runtimeId);
@@ -603,16 +600,13 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
       this.requireHandoff(request.runId, failure.message, ["code"], runtimeId);
       return;
     }
-    if (
-      result.status === "suspended" &&
-      result.reason === "cancelled" &&
-      Object.values(
-        rebuildSchedulerProjection(
-          this.options.schedulerStore.readRun(request.runId)
-        ).userGuidance
-      ).some((guidance) => guidance.status === "submitted")
-    ) {
-      return;
+    if (result.status === "suspended" && result.reason === "cancelled") {
+      const current = this.readProjection(request.runId);
+      // The interrupted turn must not replace a pause already recorded by the owner.
+      if (
+        current.status !== "running" ||
+        Object.values(current.userGuidance).some((guidance) => guidance.status === "submitted")
+      ) return;
     }
     const reason =
       result.status === "suspended"
@@ -631,6 +625,11 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
     } finally {
       await this.closeArchitectCommandCopy();
     }
+  }
+
+  private readProjection(runId: string): SchedulerProjection {
+    const store = this.options.schedulerStore;
+    return store.readProjection?.(runId) ?? rebuildSchedulerProjection(store.readRun(runId));
   }
 
   /**
@@ -1027,12 +1026,15 @@ export class NativeArchitectRuntime implements ArchitectRuntimeDriver {
     request: ArchitectActionRequest,
     projection: ReturnType<typeof rebuildSchedulerProjection>
   ): Promise<ArchitectReviewSubmission | undefined> {
-    return await loadArchitectReviewSubmission(
+    const submission = await loadArchitectReviewSubmission(
       this.options.sessions,
       request.runId,
       request.reason,
       projection
     );
+    if (!submission || !this.options.inspectReviewTestIntegrity) return submission;
+    const testIntegrity = await this.options.inspectReviewTestIntegrity(submission, projection).catch(() => undefined);
+    return testIntegrity?.findings.length ? { ...submission, testIntegrity } : submission;
   }
 }
 
@@ -1640,7 +1642,7 @@ export function selectArchitectPromptEvidence(input: {
   if (reviewSubmission) {
     const focusedWorkerId = projection.tasks[reviewSubmission.taskId]?.assignedWorkerId;
     records = evidenceStore
-      .list({ runId, taskId: reviewSubmission.taskId, limit: 1_000 })
+      .list({ runId, taskId: reviewSubmission.taskId, newest: {}, limit: 1_000 })
       .filter(
         (record) =>
           !focusedWorkerId ||
@@ -1650,11 +1652,11 @@ export function selectArchitectPromptEvidence(input: {
       )
       .slice(-ARCHITECT_EVIDENCE_REVIEW_LIMIT);
   } else if (focusTaskId) {
-    const taskRecords = evidenceStore.list({ runId, taskId: focusTaskId, limit: 1_000 });
+    const taskRecords = evidenceStore.list({ runId, taskId: focusTaskId, newest: {}, limit: 1_000 });
     const deliveryTaskId = `delivery:${focusTaskId}`;
     const deliveryRecords = deliveryTaskId === focusTaskId
       ? []
-      : evidenceStore.list({ runId, taskId: deliveryTaskId, limit: 1_000 });
+      : evidenceStore.list({ runId, taskId: deliveryTaskId, newest: {}, limit: 1_000 });
     const merged: EvidenceRecord[] = [];
     const seen = new Set<string>();
     for (const record of [...taskRecords, ...deliveryRecords]) {
@@ -1673,11 +1675,11 @@ export function selectArchitectPromptEvidence(input: {
         .filter(([, task]) => ARCHITECT_EVIDENCE_SETTLED_STATUSES.has(task.status))
         .map(([taskId]) => taskId)
     );
-    const listed = evidenceStore.list({ runId, limit: 1_000 });
+    const listed = evidenceStore.list({ runId, newest: {}, limit: 1_000 });
     const extraRecords: EvidenceRecord[] = [];
     if (reason.type === "final_verification_repair_plan_required") {
       if (typeof reason.finalVerificationTaskId === "string" && reason.finalVerificationTaskId.length > 0) {
-        extraRecords.push(...evidenceStore.list({ runId, taskId: reason.finalVerificationTaskId, limit: 1_000 }));
+        extraRecords.push(...evidenceStore.list({ runId, taskId: reason.finalVerificationTaskId, newest: {}, limit: 1_000 }));
       }
       if (Array.isArray(reason.evidenceIds) && reason.evidenceIds.length > 0) {
         extraRecords.push(...evidenceStore.getByIds({ runId, ids: reason.evidenceIds }));

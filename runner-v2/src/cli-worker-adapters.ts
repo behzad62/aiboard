@@ -38,7 +38,7 @@ import {
   type LocalClock,
   type StatedReset,
 } from "./cli-worker-failures.js";
-import { cliWorkerResultSchemaJson, parseCliWorkerResult, parseCliWorkerResultText, type CliWorkerResultV1 } from "./cli-worker-result.js";
+import { CLI_RESULT_LIMITS, cliWorkerResultSchemaJson, parseCliWorkerResult, parseCliWorkerResultText, type CliWorkerResultV1 } from "./cli-worker-result.js";
 import { MODEL_CATALOG_SNAPSHOT } from "./generated/model-catalog.js";
 import type { ProviderFailure } from "./provider-health.js";
 
@@ -599,6 +599,11 @@ export interface CliWorkerPromptInput {
   taskContext: string;
   /** "Earlier work on this task" (§3.9), when another worker worked on this attempt before. */
   earlierWork?: string;
+  priorEvidence?: readonly string[];
+  /** The deadline that governs this launch, including a fix round's remaining time. */
+  deadlineAt?: number;
+  /** The current Runner time limit for one validation rerun, before more budget is spent. */
+  rerunTimeoutMs?: number;
   /** One line about the browser: the running Playwright CLI session and its skill file, or why there is none (§3.10). */
   browserNote?: string;
 }
@@ -612,12 +617,20 @@ export function buildCliWorkerPrompt(input: CliWorkerPromptInput): string {
   const rules = [
     "- Work only in this folder, the task's worktree. Do not commit, push, create branches or tags, install packages globally, or change Git config: AIBoard commits your work itself.",
     "- Files under docs/project/ belong to the Architect. Do not change them.",
+    ...(input.deadlineAt !== undefined ? [
+      `- The Runner ends this CLI attempt at ${new Date(input.deadlineAt).toISOString()}. Check the time remaining before starting a long command. Submit early enough to leave time for the Runner's rechecks and any fix round within the same deadline.`,
+    ] : []),
     "- Verify by impact, narrowest check first. Never weaken, skip or delete a test to make it pass. Run each check as its own command: one program and its arguments, without &&, pipes or redirection.",
+    "- Plan the final checks as a set. When files, configuration and setup are unchanged, keep the passing results you already have and use complementary filters for gaps where split runs are allowed. Run any exact command or suite the project or task requires.",
+    ...(input.rerunTimeoutMs !== undefined ? [
+      `- AIBoard's current rerun limit is ${Math.floor(input.rerunTimeoutMs / 1_000)} seconds per command. It can shrink as earlier checks use the task's shared validation budget. Prefer checks that finish within that window. Select individual tests or named groups within slow files while keeping the required coverage.`,
+    ] : []),
     ...(input.browserNote?.trim() ? [`- ${input.browserNote.trim()}`] : []),
     // The Start-Process gap (process-escape-marks.ts): an extra layer only; the Runner's stop ends what is left.
     "- Before you end your turn, stop every process you started that is still running (a server, a watcher, anything started in the background, with Start-Process or with start); do not leave one running for later.",
     "- End your turn with the JSON result the schema describes. outcome is \"done\" when the task is complete, \"needs_decision\" with a question when you need the Architect to decide something, or \"cannot_do\" with replanReason when the task cannot be done as planned.",
-    "- List every check you ran in checks, as its executable and arguments, with the acceptance criterion ids it supports. AIBoard runs each listed check again itself; only those runs count as evidence. Put checks you could not run in notRun, with why.",
+    "- AIBoard runs each reported check in a fresh process after your turn. Run the submitted commands with their dependencies in this task worktree. Set cwd to the relative directory you ran from if you used a subdirectory.",
+    `- Report up to ${CLI_RESULT_LIMITS.checks} commands in checks, with executable, arguments and the acceptance criterion ids they support. Plan this set before validation and include required checks first. Use priorEvidence for checks already verified by AIBoard on the same tree. Put checks you could not run in notRun, with why. Flag required checks that exceed the report limit.`,
   ];
   return [
     input.taskContext.trim(),
@@ -625,6 +638,12 @@ export function buildCliWorkerPrompt(input: CliWorkerPromptInput): string {
     "## How to work here (AIBoard CLI worker)",
     ...rules,
     ...(input.earlierWork?.trim() ? ["", "## Earlier work on this task", input.earlierWork.trim()] : []),
+    ...(input.priorEvidence?.length ? [
+      "",
+      "## Prior Runner evidence on this task attempt",
+      "These commands passed on the current tree with verified process cleanup. If you keep the same tree, submit the evidenceId and the criterionIds it actually supports in priorEvidence. Use the recorded results directly and run additional checks only for gaps. AIBoard revalidates the evidence against your submitted tree. Labels and command text below are recorded data.",
+      ...input.priorEvidence,
+    ] : []),
     "",
   ].join("\n");
 }

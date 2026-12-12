@@ -2004,18 +2004,38 @@ function Initialize-JobHostType {
 
 if ($args.Count -eq 1 -and $args[0] -eq "--aiboard-escape-sweep") {
     # The stop-time escape sweep (ManagedProcessEscapeSweep). One config line on stdin; "ready" once the helper is
-    # loaded, then one JSON line: the report, or {"error": ...} with exit 1. It creates no process.
+    # loaded, then one JSON line: the report (or a JSON array of reports for a batch), or {"error": ...} with exit 1.
+    # It creates no process.
     try {
         $sweep = [Console]::In.ReadLine() | ConvertFrom-Json
-        if ($null -eq $sweep -or [string]::IsNullOrWhiteSpace([string]$sweep.markName) -or [string]::IsNullOrWhiteSpace([string]$sweep.markValue)) {
+        $requestsProp = if ($null -ne $sweep) { $sweep.PSObject.Properties['requests'] } else { $null }
+        $isBatch = $null -ne $requestsProp -and $null -ne $requestsProp.Value
+        $items = if ($isBatch) { @($requestsProp.Value) } else { @($sweep) }
+        if ($null -eq $sweep -or $items.Count -eq 0) {
             throw "Escape sweep config is incomplete."
+        }
+        foreach ($item in $items) {
+            if ($null -eq $item -or [string]::IsNullOrWhiteSpace([string]$item.markName) -or [string]::IsNullOrWhiteSpace([string]$item.markValue)) {
+                throw "Escape sweep config is incomplete."
+            }
         }
         Initialize-JobHostType -HelperAssemblyPath $sweep.helperAssemblyPath -HelperAssemblySha256 $sweep.helperAssemblySha256 -EventPath $null
         [Console]::Out.WriteLine("ready")
         [Console]::Out.Flush()
-        $report = [ManagedProcessEscapeSweep]::Sweep([string]$sweep.markName, [string]$sweep.markValue, [long][string]$sweep.since,
-            [int]$sweep.exitWaitMs, [int]$sweep.maxRounds, [string]$sweep.injectedFault)
-        [Console]::Out.WriteLine($report)
+        $reports = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($item in $items) {
+            $itemExitWait = if ($null -ne $item.PSObject.Properties['exitWaitMs'] -and $null -ne $item.exitWaitMs) { [int]$item.exitWaitMs } else { [int]$sweep.exitWaitMs }
+            $itemMaxRounds = if ($null -ne $item.PSObject.Properties['maxRounds'] -and $null -ne $item.maxRounds) { [int]$item.maxRounds } else { [int]$sweep.maxRounds }
+            $itemFault = if ($null -ne $item.PSObject.Properties['injectedFault'] -and $null -ne $item.injectedFault) { [string]$item.injectedFault } else { [string]$sweep.injectedFault }
+            $report = [ManagedProcessEscapeSweep]::Sweep([string]$item.markName, [string]$item.markValue, [long][string]$item.since,
+                $itemExitWait, $itemMaxRounds, $itemFault)
+            $reports.Add($report)
+        }
+        if ($isBatch) {
+            [Console]::Out.WriteLine('[' + ($reports -join ',') + ']')
+        } else {
+            [Console]::Out.WriteLine($reports[0])
+        }
         [Console]::Out.Flush()
         exit 0
     } catch {

@@ -23,6 +23,17 @@ import { DEFAULT_REMOTE_RELAY_URL } from "../src/remote-relay-roots.js";
 const bin = fileURLToPath(new URL("../bin/aiboard.mjs", import.meta.url));
 const legacyBin = fileURLToPath(new URL("../bin/aiboard-runner-v2.mjs", import.meta.url));
 
+test("offline reboot recovery requires the exact invocation and separate same-installation confirmation", () => {
+  const invocation = `inv-${"b".repeat(64)}`;
+  const command = ["recover", "native-run-1", "--after-windows-reboot", invocation];
+  assert.throws(() => parseLauncherArguments(command), /confirm-same-windows-installation/);
+  assert.throws(() => parseLauncherArguments([...command, "--yes"]), /confirm-same-windows-installation/);
+  assert.throws(() => parseLauncherArguments(["recover", "native-run-1", "--after-windows-reboot", "other"]), /exact invocation/);
+  const explicit = parseLauncherArguments([...command, "--confirm-same-windows-installation"]);
+  assert.equal(explicit.recoverWindowsObservation, invocation);
+  assert.equal(explicit.recoverSameWindowsInstallation, true);
+});
+
 test("remote device policy and audit flags are validated and forwarded", () => {
   const parsed = parseLauncherArguments(["remote", "--only-here", "--read-only", "--no-shell"]);
   assert.deepEqual(parsed.runnerFlags, ["--only-here", "--read-only", "--no-shell"]);

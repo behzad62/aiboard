@@ -688,7 +688,7 @@ test("Architect prose or no-op return cannot fabricate scheduler progress", asyn
   }
 });
 
-test("fresh native Builds expose an empty projection and obey durable user pause/resume", async () => {
+test("fresh native Builds expose an empty projection and obey durable user pause/resume", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "aiboard-build-runtime-control-"));
   const store = new SqliteSchedulerStore(join(root, "scheduler.sqlite"));
   try {
@@ -708,7 +708,11 @@ test("fresh native Builds expose an empty projection and obey durable user pause
     const paused = runtime.pause("user", "pause:1");
     assert.equal(paused.status, "paused");
     assert.deepEqual(paused.pauseReason, { reason: "user" });
+    const history = t.mock.method(store, "readRun");
+    paused.pauseReason!.reason = "mutated caller copy";
+    assert.deepEqual(runtime.projection().pauseReason, { reason: "user" });
     assert.equal((await runtime.step()).status, "paused");
+    assert.equal(history.mock.callCount(), 0, "SQLite's validated snapshot supplies the paused step and projection");
     const resumed = runtime.resume("resume:1");
     assert.equal(resumed.status, "running");
     assert.equal(resumed.pauseReason, undefined);

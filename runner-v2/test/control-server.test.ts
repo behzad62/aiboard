@@ -14,6 +14,7 @@ import { LOCAL_ENDPOINT_PLACEHOLDER_SECRET } from "../src/home-runtime.js";
 import { ModelProxy } from "../src/model-proxy.js";
 import { publishLiveModelOutput } from "../src/live-model-output.js";
 import { NativeBuildRuntimeInitializationError } from "../src/native-build-factory.js";
+import { BuildCrewChangeConflictError } from "../src/native-build-manager.js";
 import { BuildRuntimeRegistry, type BuildControlPlane } from "../src/build-runtime-registry.js";
 import { BuildRuntime } from "../src/build-runtime.js";
 import type { NativeBuildSpec } from "../src/build-spec.js";
@@ -508,6 +509,7 @@ test("control API stores provider credentials without returning secrets and prov
         {
           runId: "run_native",
           projectId: "project_native",
+          quarantinedForOwnerRecovery: false,
           state: "created",
           createdAt: "2026-07-11T00:00:00.000Z",
           updatedAt: "2026-07-11T00:00:00.000Z",
@@ -515,6 +517,7 @@ test("control API stores provider credentials without returning secrets and prov
         {
           runId: "run_budgeted",
           projectId: "project_native",
+          quarantinedForOwnerRecovery: false,
           state: "created",
           createdAt: "2026-07-11T00:00:00.000Z",
           updatedAt: "2026-07-11T00:00:00.000Z",
@@ -522,6 +525,7 @@ test("control API stores provider credentials without returning secrets and prov
         {
           runId: "run_plan_only",
           projectId: "project_native",
+          quarantinedForOwnerRecovery: false,
           state: "created",
           createdAt: "2026-07-11T00:00:00.000Z",
           updatedAt: "2026-07-11T00:00:00.000Z",
@@ -1922,6 +1926,7 @@ test("the crew route passes the owner's new role models to the Build and validat
   const builds = {
     projection: () => { throw new Error("Unknown build runtime run_crew"); },
     changeCrew: async (runId: string, crew: unknown, idempotencyKey: string) => {
+      if (idempotencyKey === "crew:running") throw new BuildCrewChangeConflictError();
       changes.push({ runId, crew, idempotencyKey });
       return { runId, status: "paused", lastSequence: 9 };
     },
@@ -1938,6 +1943,9 @@ test("the crew route passes the owner's new role models to the Build and validat
     const changed = await call({ ...crew, idempotencyKey: "crew:1" });
     assert.equal(changed.status, 200, await changed.text());
     assert.deepEqual(changes, [{ runId: "run_crew", crew, idempotencyKey: "crew:1" }]);
+    const conflict = await call({ ...crew, idempotencyKey: "crew:running" });
+    assert.equal(conflict.status, 409);
+    assert.equal((await json(conflict)).code, "build_crew_change_requires_pause");
     for (const invalid of [
       { ...crew, workerRuntimeIds: [], idempotencyKey: "crew:2" },
       { ...crew, reviewerRuntimeId: "openai:a", idempotencyKey: "crew:3" },
@@ -1987,9 +1995,9 @@ test("a provider-config save that changes a credential refreshes the paused Buil
     assert.equal((await put({ ...chatgpt, runnerToken: "token-after-restart", priority: 3, baseUrl: "http://127.0.0.1:59804" })).status, 200);
     assert.equal(refreshes.length, 1, "an ephemeral loopback Account Runner port sync does not rebuild paused Builds");
     assert.equal((await put({ ...chatgpt, runnerToken: "token-after-second-restart", priority: 3, baseUrl: "http://127.0.0.1:63007" })).status, 200);
-    assert.equal(refreshes.length, 1, "an ephemeral loopback Account Runner port + token rotation across restarts does not rebuild paused Builds");
+    assert.deepEqual(refreshes[1], [{ runtimeId: chatgpt.runtimeId, providerId: chatgpt.providerId, accountPeerTokenRotated: true }]);
     assert.equal((await put({ ...chatgpt, runnerToken: "token-after-second-restart", priority: 3, baseUrl: "https://proxy.example.com" })).status, 200);
-    assert.equal(refreshes.length, 2, "a non-loopback endpoint change still refreshes paused Builds");
+    assert.deepEqual(refreshes[2], [{ runtimeId: chatgpt.runtimeId, providerId: chatgpt.providerId }]);
     // Browser-pushed account-runner configs omit `runnerToken` and place the ephemeral loopback
     // Account Runner pairing token in `secret` (`native-build-engine.ts`). Rotating port + secret
     // across a Runner restart must not rebuild paused Builds; rotating secret on the same port still does.
@@ -1999,11 +2007,11 @@ test("a provider-config save that changes a credential refreshes the paused Buil
       capabilities: ["*"], priority: 2,
     };
     assert.equal((await put(browserAccount)).status, 200);
-    assert.equal(refreshes.length, 2);
+    assert.equal(refreshes.length, 3);
     assert.equal((await put({ ...browserAccount, baseUrl: "http://127.0.0.1:62602", secret: "pair-token-after-restart" })).status, 200);
-    assert.equal(refreshes.length, 2, "browser loopback Account Runner port + pairing token rotation does not rebuild paused Builds");
+    assert.deepEqual(refreshes[3], [{ runtimeId: browserAccount.runtimeId, providerId: browserAccount.providerId, accountPeerTokenRotated: true }]);
     assert.equal((await put({ ...browserAccount, baseUrl: "http://127.0.0.1:62602", secret: "pair-token-same-port-rotated" })).status, 200);
-    assert.equal(refreshes.length, 3, "same-port pairing token rotation still refreshes paused Builds");
+    assert.deepEqual(refreshes[4], [{ runtimeId: browserAccount.runtimeId, providerId: browserAccount.providerId }]);
   } finally {
     await server.close();
     supervisor.close();
@@ -2105,11 +2113,11 @@ test("health reports the home, model proxy and secretless provider config capabi
   const without = await homeControlFixture({ withHome: false });
   try {
     const health = await json(await fetch(`${withHome.url}/v2/health`, authorized()));
-    assert.deepEqual(health.capabilities, { soloToolBench: false, extensions: false, chatSessions: false, home: true, modelProxy: true, secretlessProviderConfigs: true, browserInstall: false, cliWorkerChecks: false });
+    assert.deepEqual(health.capabilities, { soloToolBench: false, extensions: false, chatSessions: false, home: true, modelProxy: true, secretlessProviderConfigs: true, browserInstall: false, cliWorkerChecks: false, workspaceStorage: false });
     assert.equal(health.catalogVersion, catalogVersion);
     assert.match(String(health.catalogVersion), /\S/);
     const old = await json(await fetch(`${without.url}/v2/health`, authorized()));
-    assert.deepEqual(old.capabilities, { soloToolBench: false, extensions: false, chatSessions: false, home: false, modelProxy: false, secretlessProviderConfigs: false, browserInstall: false, cliWorkerChecks: false });
+    assert.deepEqual(old.capabilities, { soloToolBench: false, extensions: false, chatSessions: false, home: false, modelProxy: false, secretlessProviderConfigs: false, browserInstall: false, cliWorkerChecks: false, workspaceStorage: false });
     const refused = await without.put([pushedOpenAi]);
     assert.equal(refused.status, 422, "a Runner without the home refuses a config with no secret");
     assert.equal(refused.body.code, "home_unavailable");

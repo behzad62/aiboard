@@ -177,13 +177,43 @@ function result(checks: CliWorkerCheckV1[]): CliWorkerResultV1 {
   return { outcome: "done", summary: "Changed value.txt to two.", checks, notRun: [], concerns: [] };
 }
 
-async function rerun(r: Repo, rerunner: CliCheckRerunner, checks: CliWorkerCheckV1[], options: { budgetMs?: number; browserUnavailable?: boolean; treeBefore?: string } = {}) {
+async function rerun(r: Repo, rerunner: CliCheckRerunner, checks: CliWorkerCheckV1[], options: { budgetMs?: number; browserUnavailable?: boolean; treeBefore?: string; priorEvidence?: CliWorkerResultV1["priorEvidence"] } = {}) {
   return await rerunner({
-    owner: OWNER, workspace: r.workspace, taskId: "task_e", attempt: 1, result: result(checks),
+    owner: OWNER, workspace: r.workspace, taskId: "task_e", attempt: 1, result: { ...result(checks), ...(options.priorEvidence ? { priorEvidence: options.priorEvidence } : {}) },
     browserUnavailable: options.browserUnavailable ?? false, submission: r.submission(options.budgetMs),
     ...(options.treeBefore ? { treeBefore: options.treeBefore } : {}),
   });
 }
+
+test("a CLI can link an existing verified command without running it again, with exact attempt, tree and artifact checks", async (t) => {
+  const r = await repo(t);
+  const originalRun = scriptedExecution([{ exitCode: 0, stdout: "recovery and retention checks passed" }]);
+  const original = await rerun(r, createCliCheckRerunner(r.options(originalRun)), [check("node", ["--test"], { criterionIds: ["value"] })]);
+  const evidenceId = original.criterionEvidenceLinks[0]!.evidenceId;
+  const evidence = r.evidence.getByIds({ runId: OWNER.runId, ids: [evidenceId] })[0]!;
+  assert.equal(evidence.fact.kind, "command");
+  const { source: _source, ...nativeFact } = evidence.fact;
+  const priorNative = r.evidence.record({ runId: OWNER.runId, taskId: "task_e", actor: OWNER.actor,
+    attempt: 1, createdAt: evidence.createdAt, fact: nativeFact, idempotencyKey: "previous-native-command" });
+  const foreignAttempt = r.evidence.record({ runId: OWNER.runId, taskId: "task_e", actor: OWNER.actor,
+    attempt: 2, createdAt: evidence.createdAt, fact: nativeFact, idempotencyKey: "different-attempt" });
+  const currentRun = scriptedExecution([]);
+  const collect = createCliCheckRerunner(r.options(currentRun));
+  const request = (id: string) => rerun(r, collect, [], { priorEvidence: [{ evidenceId: id, criterionIds: ["value"] }] });
+  const previous = await request(priorNative.id);
+  assert.deepEqual(previous.criterionEvidenceLinks.map((link) => link.evidenceId), [priorNative.id]);
+  assert.equal(previous.reruns?.[0]?.status, "passed");
+  assert.match(previous.reruns?.[0]?.detail ?? "", /previously verified/);
+  assert.deepEqual((await request(foreignAttempt.id)).criterionEvidenceLinks, []);
+
+  writeFileSync(join(r.workspace.path, "value.txt"), "new tree\n");
+  assert.deepEqual((await request(priorNative.id)).criterionEvidenceLinks, []);
+  writeFileSync(join(r.workspace.path, "value.txt"), "two\n");
+  const hash = nativeFact.stdoutArtifactHash;
+  writeFileSync(join(r.root, "artifacts", hash.slice(0, 2), hash), "tampered");
+  assert.deepEqual((await request(priorNative.id)).criterionEvidenceLinks, []);
+  assert.equal(currentRun.requests.length, 0, "old receipts never execute a CLI-supplied command");
+});
 
 describe("CW6 re-runner", { concurrency: CLI_RUNTIME_TEST_CONCURRENCY }, () => {
   test("a reported check becomes the worker's evidence: run_evidence_command as that worker and attempt, outputs kept, source marked", async (t) => {
@@ -257,6 +287,44 @@ describe("CW6 re-runner", { concurrency: CLI_RUNTIME_TEST_CONCURRENCY }, () => {
         [["docs", spent.reruns![1]!.evidenceId], ["value", spent.reruns![0]!.evidenceId]]);
     }
     assert.ok(spent.notRun.some((entry) => /validation budget/.test(entry.why)), "the Architect is told");
+  });
+
+  test("Fix 19: prior failed attempts do not clamp a retry attempt's CLI rerun timeout to 60s, while current-attempt checks still count", async (t) => {
+    const r = await repo(t);
+    const execution = scriptedExecution([{ exitCode: 0 }, { exitCode: 0 }]);
+    const rerunner = createCliCheckRerunner(r.options(execution, { budgetLedger: r.budget }));
+    // Prior attempt 1 burned 30 minutes (> 15m budget); attempt 2 should start with its full per-attempt budget.
+    recordValidationEvidenceSegment(r.budget, {
+      runId: OWNER.runId, taskId: "task_e", sessionId: `worker:${OWNER.runId}:task_e:1`, callId: "call_prior_1",
+      startedAt: "2026-11-18T00:00:00.000Z", finishedAt: "2026-11-18T00:30:00.000Z",
+    });
+    const out1 = await rerunner({
+      owner: OWNER,
+      workspace: r.workspace,
+      taskId: "task_e",
+      attempt: 2,
+      result: { outcome: "done", summary: "retry", checks: [check("node", ["--test"])] },
+      browserUnavailable: false,
+      submission: r.submission(15 * 60_000),
+    });
+    assert.equal(out1.reruns?.[0]?.status, "passed");
+    assert.equal(execution.requests[0]!.timeoutMs, CLI_RERUN_TIMEOUT_CAP_MS);
+    // Current attempt 2 spends 12 minutes; the next check on attempt 2 gets the remaining 3 minutes (not 60s, not 10m).
+    recordValidationEvidenceSegment(r.budget, {
+      runId: OWNER.runId, taskId: "task_e", sessionId: `worker:${OWNER.runId}:task_e:2`, callId: "cli-rerun:2:prior",
+      startedAt: "2026-11-18T01:00:00.000Z", finishedAt: "2026-11-18T01:12:00.000Z",
+    });
+    await rerunner({
+      owner: OWNER,
+      workspace: r.workspace,
+      taskId: "task_e",
+      attempt: 2,
+      result: { outcome: "done", summary: "retry-2", checks: [check("node", ["--test"])] },
+      browserUnavailable: false,
+      submission: r.submission(15 * 60_000),
+    });
+    const secondTimeout = execution.requests[1]!.timeoutMs;
+    assert.ok(secondTimeout <= 3 * 60_000 && secondTimeout > CLI_RERUN_MIN_TIMEOUT_MS, String(secondTimeout));
   });
 
   test("a shell line is not run and asks for single commands; a missing tool is not_run, never a failure", async (t) => {
@@ -532,6 +600,7 @@ describe("CW6 re-runner", { concurrency: CLI_RUNTIME_TEST_CONCURRENCY }, () => {
     const check = createCliOneShotSettlement({ listGradually: async () => { scans += 1; return listed; } });
     listed = [
       target("inv-cleaned", "cleaned", "verified_empty"),
+      target("inv-reboot-retired", "reboot_retired", "verified_empty"),
       target("inv-never", "launch_not_proven", "not_required", { backend: false }),
       target("inv-other-session", "cleanup_blocked", "failed", { sessionId: "worker:other" }),
       target("inv-other-run", "running", "pending", { runId: "run_other" }),
@@ -547,7 +616,9 @@ describe("CW6 re-runner", { concurrency: CLI_RUNTIME_TEST_CONCURRENCY }, () => {
       target("inv-cleaned-failed", "cleaned", "failed"),
     ]) {
       listed = [target("inv-cleaned", "cleaned", "verified_empty"), open];
-      assert.match(await check(OWNER) ?? "", new RegExp(`1 command\\(s\\) the Runner ran for this attempt are not proven stopped: ${open.scope.invocationId}`), open.scope.invocationId);
+      const detail = await check(OWNER) ?? "";
+      assert.match(detail, new RegExp(`1 command\\(s\\) the Runner ran for this attempt are not proven stopped: ${open.scope.invocationId}`), open.scope.invocationId);
+      assert.match(detail, open.pendingEffects ? /unresolved effect\).+recovery leave such records held/ : /Restart the Runner to attempt reconciliation/);
     }
     assert.match(await createCliOneShotSettlement({}).call(undefined, OWNER) ?? "", /cannot list/);
     // A store that cannot list its records never lists none: the production recovery view throws, and the stop proof
@@ -638,7 +709,7 @@ describe("CW6 re-runner", { concurrency: CLI_RUNTIME_TEST_CONCURRENCY }, () => {
     const first = cliCheckDecision("Claude Code", CRITERIA, out, false, { taskId: "task_e", attempt: 1 });
     assert.equal(first.type, "fix_round");
     assert.match(first.type === "fix_round" ? cliFixRoundPrompt({ name: "Claude Code", gaps: first.gaps, reruns: out.reruns ?? [] }) : "",
-      /cut short supports nothing: report a narrower check/);
+      /cut short by the task's validation budget has no passing evidence\. Report a narrower check that still verifies the criterion.*individual test or named group/);
   });
 });
 

@@ -112,7 +112,19 @@ export class OpenAICompatibleModel implements AgentModel {
         return await this.completeResponses(request, toolNames);
       } catch (error) {
         if (!shouldFallbackFromResponses(this.options.providerId, error)) throw error;
-        return await this.completeChatCompletions(request, toolNames);
+        try {
+          return await this.completeChatCompletions(request, toolNames);
+        } catch (fallbackError) {
+          if (fallbackError instanceof ProviderTransportError && error instanceof ProviderTransportError) {
+            throw new ProviderTransportError(
+              `${fallbackError.message} (primary /responses error: ${error.message})`,
+              fallbackError.status ?? error.status,
+              fallbackError.code ?? error.code,
+              fallbackError.retryAfterMs ?? error.retryAfterMs,
+            );
+          }
+          throw fallbackError;
+        }
       }
     }
     return await this.completeChatCompletions(request, toolNames);
@@ -149,7 +161,7 @@ export class OpenAICompatibleModel implements AgentModel {
       }),
       ...(this.options.promptCaching
         ? {
-            prompt_cache_key: request.sessionId,
+            prompt_cache_key: openAIPromptCacheKey(request.sessionId),
             prompt_cache_retention: "24h",
           }
         : {}),
@@ -261,7 +273,7 @@ export class OpenAICompatibleModel implements AgentModel {
       }),
       ...(this.options.promptCaching
         ? {
-            prompt_cache_key: request.sessionId,
+            prompt_cache_key: openAIPromptCacheKey(request.sessionId),
             prompt_cache_retention: "24h",
           }
         : {}),
@@ -350,6 +362,15 @@ export class OpenAICompatibleModel implements AgentModel {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function openAIPromptCacheKey(sessionId: string): string {
+  // OpenAI enforces a hard 64-character limit on prompt_cache_key; Runner session IDs such as
+  // `delivery:<runId>:<reviewHash>` (77-84 chars) and `worker:<runId>:<taskId>:<attempt>` (68+ chars)
+  // exceed 64 chars and otherwise fail /v1/responses with HTTP 400.
+  return sessionId.length <= 64
+    ? sessionId
+    : createHash("sha256").update(sessionId).digest("hex");
 }
 
 function shouldFallbackFromResponses(providerId: string | undefined, error: unknown): boolean {

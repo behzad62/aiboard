@@ -580,6 +580,36 @@ function nativeContextWindow(modelRef: string): { contextWindowTokens?: number }
 }
 
 /**
+ * Pushes fresh provider configs for the discussion's saved crew plus any extra candidate runtimes
+ * (such as a retired account-backed runtime chosen from an Architect handoff offer) without
+ * mutating the paused Build's crew or closing a pending handoff offer.
+ */
+export async function refreshNativeBuildRuntimeConfigs(
+  connection: NativeRunnerConnection,
+  discussion: Discussion,
+  extraRuntimeIds: readonly string[] = [],
+): Promise<void> {
+  const crew = buildCrewFromDiscussion(discussion);
+  const selected = crew ? selectBuildCrewRuntimes(crew) : null;
+  const runtimes: Array<{ runtimeId: string; reasoningEffort?: string | null }> = selected
+    ? selected.runtimes.map((runtime) => ({ runtimeId: runtime.runtimeId, reasoningEffort: runtime.reasoningEffort }))
+    : [];
+  const seen = new Set(runtimes.map((runtime) => runtime.runtimeId));
+  for (const runtimeId of extraRuntimeIds) {
+    if (!runtimeId || seen.has(runtimeId)) continue;
+    seen.add(runtimeId);
+    const hashIndex = runtimeId.indexOf("#");
+    const reasoningEffort = hashIndex >= 0 ? runtimeId.slice(hashIndex + 1) : undefined;
+    runtimes.push({ runtimeId, reasoningEffort });
+  }
+  if (runtimes.length === 0) return;
+  await configureNativeProviders(
+    connection,
+    runtimes.map((runtime, index) => createNativeProviderConfig(runtime.runtimeId, index, runtime.reasoningEffort)),
+  );
+}
+
+/**
  * Gives a paused native Build the discussion's saved crew: the provider configs first, so the runner
  * can construct the new runtimes, then the crew change itself. The runner treats the same crew as a
  * no-op and refuses while the Build is running.

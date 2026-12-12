@@ -1368,6 +1368,79 @@ test("model working context compacts deterministically without deleting raw sess
   );
 });
 
+test("compacted history keeps the outcome and artifact IDs of an inspected command", () => {
+  const evidenceId = `evidence_${"a".repeat(64)}`;
+  const stdoutArtifactHash = "b".repeat(64);
+  const stderrArtifactHash = "c".repeat(64);
+  const workingTreeId = "d".repeat(40);
+  const reusedFrom = `evidence_${"e".repeat(64)}`;
+  const result = {
+    callId: "read-evidence",
+    toolName: "inspect_evidence",
+    isError: false,
+    content: [{ type: "json" as const, value: [{
+      id: evidenceId,
+      fact: {
+        kind: "command",
+        label: "Exact-tree tests",
+        exitCode: 0,
+        timedOut: false,
+        reused_from: reusedFrom,
+        stdoutArtifactHash,
+        stderrArtifactHash,
+        cleanup: { state: "verified_empty", verifiedAt: "2026-12-07T16:00:00.000Z" },
+        workingTreeIdentity: { status: "known", treeId: workingTreeId },
+        childEnvironmentIdentity: { fingerprint: "unneeded-environment-fingerprint" },
+      },
+    }] }],
+  };
+  const messages: AgentMessage[] = [
+    { id: "system", role: "system", content: "Review the submitted tree." },
+    { id: "evidence-call", role: "assistant", content: [{ type: "tool_call", callId: result.callId, name: result.toolName, arguments: { evidenceId: evidenceId.slice(0, 18) } }] },
+    { id: "evidence-result", role: "tool", content: result },
+    ...Array.from({ length: 18 }, (_, index): AgentMessage => ({
+      id: `assistant-${index}`,
+      role: "assistant",
+      content: "Additional inspection details ".repeat(16),
+    })),
+  ];
+  const working = compactAgentMessages(messages, { maxMessages: 9, maxBytes: 8 * 1024, retainRecent: 3 });
+  const summary = working.find((message) => message.id.startsWith("compacted-history:"));
+  assert.ok(summary && typeof summary.content === "string");
+  assert.equal(working.some((message) => message.id === "evidence-result"), false);
+  const receipt = summary.content.split("\n").filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line)).find((entry) => entry.callId === result.callId);
+  assert.deepEqual(receipt?.commandEvidence, {
+    evidenceId, label: "Exact-tree tests", exitCode: 0, reusedFrom, cleanup: "verified_empty",
+    workingTreeId, stdoutArtifactHash, stderrArtifactHash,
+  });
+  assert.doesNotMatch(summary.content, /unneeded-environment-fingerprint/);
+});
+
+test("working context removes command reuse snapshots from existing checkpoints", () => {
+  const visibleFact = { kind: "command", exitCode: 0, stdoutArtifactHash: "a".repeat(64), reused_from: "earlier-evidence" };
+  const fact = { ...visibleFact, executionSnapshot: { key: "b".repeat(64), process: { output: ["duplicate tail"] } } };
+  const result = {
+    callId: "evidence-call",
+    toolName: "run_evidence_command",
+    isError: false,
+    content: [
+      { type: "json" as const, value: { id: "evidence-id", fact } },
+      { type: "text" as const, text: "stdout: duplicate tail" },
+    ],
+  };
+  const messages: AgentMessage[] = [
+    { id: "call", role: "assistant", content: [{ type: "tool_call", callId: result.callId, name: result.toolName, arguments: {} }] },
+    { id: "result", role: "tool", content: result },
+  ];
+  const before = structuredClone(messages);
+  assert.deepEqual(compactAgentMessages(messages), [messages[0], {
+    ...messages[1],
+    content: { ...result, content: [{ type: "json", value: { id: "evidence-id", fact: visibleFact } }, result.content[1]] },
+  }]);
+  assert.deepEqual(messages, before);
+});
+
 test("working-set compaction never orphans a tool result from its call", () => {
   const messages: AgentMessage[] = [
     { id: "system", role: "system", content: "Stable policy" },

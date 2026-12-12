@@ -440,7 +440,13 @@ export function sanitizeRunnerTokenForPersistence(
 
 interface PeerDescriptor { instanceId: string; kind: LocalRunnerKind; port: number; code: string }
 
-function parsePeerDescriptors(value: unknown, anchorKind: LocalRunnerKind, anchorPort: number, ports: readonly number[]): PeerDescriptor[] {
+function parsePeerDescriptors(
+  value: unknown,
+  anchorKind: LocalRunnerKind,
+  anchorPort: number,
+  ports: readonly number[],
+  allowAnchorPeerPorts = false,
+): PeerDescriptor[] {
   if (!Array.isArray(value) || value.length > 3) {
     throw new LocalRunnerHandoffError("invalid_response", "The Runner returned an invalid response. Run `aiboard` again.");
   }
@@ -450,7 +456,8 @@ function parsePeerDescriptors(value: unknown, anchorKind: LocalRunnerKind, ancho
         typeof entry.instanceId !== "string" || !INSTANCE_ID.test(entry.instanceId) ||
         typeof entry.kind !== "string" || !(LOCAL_RUNNER_KINDS as readonly string[]).includes(entry.kind) ||
         entry.kind === anchorKind || peers.some((peer) => peer.kind === entry.kind) ||
-        typeof entry.port !== "number" || !isValidPort(entry.port) || entry.port === anchorPort || !ports.includes(entry.port) ||
+        typeof entry.port !== "number" || !isValidPort(entry.port) || entry.port === anchorPort ||
+        (!allowAnchorPeerPorts && !ports.includes(entry.port)) ||
         typeof entry.code !== "string") {
       throw new LocalRunnerHandoffError("invalid_response", "The Runner returned an invalid response. Run `aiboard` again.");
     }
@@ -469,6 +476,7 @@ async function exchangeAtPort(input: {
   expectedKind?: LocalRunnerKind;
   port: number;
   ports: readonly number[];
+  allowAnchorPeerPorts?: boolean;
   fetchImpl: FetchLike;
 }): Promise<{ session: LauncherSession; peers: PeerDescriptor[] }> {
   let response: { ok: boolean; status: number; json(): Promise<unknown> };
@@ -520,7 +528,7 @@ async function exchangeAtPort(input: {
     );
   }
   const kind = record.kind as LocalRunnerKind;
-  const peers = parsePeerDescriptors(record.peers, kind, input.port, input.ports);
+  const peers = parsePeerDescriptors(record.peers, kind, input.port, input.ports, input.allowAnchorPeerPorts === true);
   if (input.expectedKind !== undefined && peers.length > 0) {
     // A peer must never hand out further runners.
     throw new LocalRunnerHandoffError("invalid_response", "The Runner returned an invalid response. Run `aiboard` again.");
@@ -531,6 +539,7 @@ async function exchangeAtPort(input: {
 export async function exchangeLocalPairCode(input: {
   code: string;
   ports: readonly number[];
+  allowAnchorPeerPorts?: boolean;
   fetchImpl?: FetchLike;
   storage?: StorageLike | null;
   channelFactory?: BroadcastChannelFactory | null;
@@ -550,6 +559,7 @@ export async function exchangeLocalPairCode(input: {
     expectedInstanceId: instanceId,
     port: ports[0]!,
     ports,
+    allowAnchorPeerPorts: input.allowAnchorPeerPorts === true,
     fetchImpl,
   });
   // A new anchor exchange replaces any sessions from an earlier Runner launch
@@ -605,7 +615,15 @@ export async function connectManually(input: {
   if (ports.length !== 1) {
     throw new LocalRunnerHandoffError("invalid_ports", "Enter the single Runner port printed by `aiboard`.");
   }
-  return exchangeLocalPairCode({ code: input.code.trim(), ports, fetchImpl: input.fetchImpl, storage: input.storage });
+  return exchangeLocalPairCode({
+    code: input.code.trim(),
+    ports,
+    // Manual fallback asks only for the single anchor port; co-launched peers (such as the
+    // ephemeral-port account runner) are returned by the authenticated anchor exchange.
+    allowAnchorPeerPorts: true,
+    fetchImpl: input.fetchImpl,
+    storage: input.storage,
+  });
 }
 
 export interface ConnectFragmentDeps {

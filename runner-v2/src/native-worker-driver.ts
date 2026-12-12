@@ -10,7 +10,10 @@ import {
   workerContextSections,
   type PromptEvidence,
 } from "./agent-prompts.js";
-import { evidenceFactArtifactHashes, evidenceFactSummary } from "./evidence-store.js";
+import { commandEvidenceElapsedMs, commandEvidenceExecutionMs, evidenceFactArtifactHashes, evidenceFactSummary } from "./evidence-store.js";
+import { workingTreeForRunner } from "./command-evidence-identity.js";
+import { validatedCliPriorCommand } from "./cli-worker-evidence.js";
+import { redactSensitiveText } from "./sensitive-redaction.js";
 import type { ArtifactStore } from "./artifact-store.js";
 import type {
   BudgetLedger,
@@ -40,7 +43,7 @@ import {
   type ProviderHealthRegistry,
 } from "./provider-health.js";
 import type { RuntimeRouter, AgentRuntimeCandidate, WorkerSelectionPreference } from "./runtime-router.js";
-import type { SchedulerProjection, SchedulerStore } from "./scheduler-store.js";
+import type { SchedulerEvent, SchedulerProjection, SchedulerStore } from "./scheduler-store.js";
 import { rebuildSchedulerProjection, repairParentContractId, resolveTaskContractReference } from "./scheduler-store.js";
 import type { ExecutionTaskContract } from "./planning-contracts.js";
 import type { TaskContractRef } from "./task-contracts.js";
@@ -143,7 +146,7 @@ export interface NativeWorkerDriverOptions {
 
 export function buildWorkerSystemPrompt(criterionIds: readonly string[] = []): string {
   return [
-    "You are an AIBoard native worker. Use tools and finish with submit_task.",
+    "You are an AIBoard native worker. Use tools and finish with submit_task. Calling submit_task is how AIBoard triggers its independent non-author delivery review — never call ask_architect to request a code review, independent review, or pre-check of finished work (ask_architect suspends your attempt without submitting).",
     "Batch independent read-only tool calls in one turn when that reduces model round trips.",
     "Keep command output narrow: prefer native search/read tools and targeted ranges over broad file dumps.",
     "Move from inspection to editing promptly well within your turn budget (target <15 turns before first edit; prolonged read-only research without workspace edits triggers stall warnings at 20 turns and suspends at 35). If the isolated worktree needs dependencies installed to run tests, check and install them once early rather than near the turn limit.",
@@ -155,6 +158,7 @@ export function buildWorkerSystemPrompt(criterionIds: readonly string[] = []): s
         ]
       : []),
     "Verify by impact, narrowest first: run the new or changed tests first, then the owning test file or suite, then direct dependents and affected scope. Do not run the whole suite by default.",
+    "Use recorded runtimes when planning fresh validation. Check which case names a test filter matches before running a slow suite. Split long coverage into disjoint groups that can finish before the deadline and record a completed result for each.",
     "Widen beyond affected scope only for a failure, a shared or public contract change, or a reviewer-named risk.",
     "Stay near the task's validation budget and justify anything broader in your submission.",
     "Extend or parameterize existing tests before adding new test files where sensible.",
@@ -365,9 +369,13 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
   private async subagentOwnersWithLiveProcesses(owner: ReturnType<NativeWorkerDriver["attemptOwner"]>) {
     if (!this.options.managedProcesses) return [];
     const owners = new Map<string, { runId: string; sessionId: string; actor: { role: "subagent"; id: string } }>();
-    for (const record of await this.options.managedProcesses.listRun(owner.runId)) {
-      if (record.status === "stopped" || record.actor.role !== "subagent") continue;
-      if (!record.actor.id.startsWith(`${owner.actor.id}:`) || !record.sessionId.startsWith(`${owner.sessionId}:subagent:`)) continue;
+    const processes = await this.options.managedProcesses.listRun(owner.runId, {
+      ownerFilter: record => record.actor.role === "subagent"
+        && record.actor.id.startsWith(`${owner.actor.id}:`)
+        && record.sessionId.startsWith(`${owner.sessionId}:subagent:`),
+    });
+    for (const record of processes) {
+      if (record.status === "stopped") continue;
       owners.set(JSON.stringify([record.sessionId, record.actor.id]), { runId: owner.runId, sessionId: record.sessionId, actor: { role: "subagent", id: record.actor.id } });
     }
     return [...owners.values()];
@@ -573,6 +581,7 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
       if (cli) {
         // CW5 (§3.5): the CLI runs in place of the model loop; everything before it (selection, contract, worktree,
         // context pack, context manifest) is the same.
+        const priorEvidence = await this.cliPriorEvidence(assignment, workspace);
         const result = await runCliWorkerAttempt(cli.deps, {
           runId: assignment.runId,
           taskId: assignment.task.id,
@@ -583,6 +592,7 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
           workspace,
           config: cli.config,
           contextText: context.pack.text,
+          ...(priorEvidence.length ? { priorEvidence } : {}),
           ...(handoff ? { earlierWork: earlierWorkSection(handoff.handoff) } : {}),
           freshRestartWork: async (from) => earlierWorkSection(await freshRestartHandoff(handoffSources, from)),
           submission: workerSubmissionContext({
@@ -882,6 +892,31 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
     return { type: "next", runtimeId: selection.runtime.runtimeId };
   }
 
+  /** Give a resumed or replacement CLI only the command receipts valid for the files it receives. */
+  private async cliPriorEvidence(assignment: WorkerAssignment, workspace: TaskWorkspace): Promise<string[]> {
+    const { runId, task: { id: taskId }, attempt } = assignment;
+    const records = this.options.evidenceStore.list({ runId, taskId, attempt, limit: 12 });
+    if (!this.options.git || !records.some((record) => record.fact.kind === "command")) return [];
+    const identity = await workingTreeForRunner(this.options.git.lifecycle("verification").run, workspace.path);
+    if (identity.status !== "known") return [];
+    const binding = { runId, taskId, attempt, workspacePath: workspace.path, treeId: identity.treeId };
+    return records.flatMap((record) => {
+      const fact = validatedCliPriorCommand(record, binding, this.options.artifacts);
+      if (!fact) return [];
+      const execution = commandEvidenceExecutionMs(fact);
+      const total = commandEvidenceElapsedMs(fact);
+      return [JSON.stringify({
+        evidenceId: record.id,
+        label: redactSensitiveText(fact.label, 250).slice(0, 250),
+        command: redactSensitiveText([fact.command, ...fact.args].join(" "), 700).slice(0, 700),
+        exitCode: fact.exitCode,
+        cleanup: fact.cleanup?.state,
+        ...(execution !== undefined ? { executionSeconds: Math.round(execution / 1_000) } : {}),
+        ...(total !== undefined ? { totalSeconds: Math.round(total / 1_000) } : {}),
+      })];
+    });
+  }
+
   /** CW7 (§3.9): what the handoff reads of this attempt, each only when a handoff is due. */
   private handoffSources(assignment: WorkerAssignment, runtimeId: string, sessionId: string, workspace: TaskWorkspace): WorkerHandoffSources {
     return {
@@ -1001,20 +1036,38 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
       concepts: assignment.task.requiredCapabilities,
       limit: 10,
     });
-    const projection = rebuildSchedulerProjection(
-      this.options.schedulerStore.readRun(assignment.runId)
+    const events = this.options.schedulerStore.readRun(assignment.runId);
+    const projection = rebuildSchedulerProjection(events);
+    const guidance = selectRelevantWorkerGuidance(
+      events,
+      projection,
+      assignment.task.id,
+      assignment.attempt
     );
-    const guidance = Object.values(projection.guidance)
-      .filter(
-        (item) => item.taskId === assignment.task.id && item.status === "answered"
-      )
-      .map((item) => ({
-        requestId: item.requestId,
-        answer: item.answer ?? "",
-        version: item.version,
-      }));
-    const evidence: PromptEvidence[] = this.options.evidenceStore
-      .list({ runId: assignment.runId, taskId: assignment.task.id })
+    const evidenceScope = { runId: assignment.runId, taskId: assignment.task.id };
+    const recentAttemptRecords = [assignment.attempt, assignment.attempt - 1]
+      .filter((attempt) => attempt > 0)
+      .flatMap((attempt) =>
+        this.options.evidenceStore.list({ ...evidenceScope, attempt, limit: 12 }).reverse()
+      );
+    // Surface recent long commands ahead of other optional evidence. Their timing helps plan fresh validation.
+    const recentLongEvidence = recentAttemptRecords.filter(
+      ({ fact }) =>
+        fact.kind === "command" &&
+        (commandEvidenceExecutionMs(fact) ?? commandEvidenceElapsedMs(fact) ?? 0) >= 60_000
+    );
+    const fallbackNewestEvidence =
+      recentAttemptRecords.length < 12
+        ? this.options.evidenceStore.list({ ...evidenceScope, newest: {}, limit: 12 }).reverse()
+        : [];
+    const evidence: PromptEvidence[] = [
+      ...new Map(
+        [...recentLongEvidence, ...recentAttemptRecords, ...fallbackNewestEvidence].map(
+          (record) => [record.id, record]
+        )
+      ).values(),
+    ]
+      .slice(0, 16)
       .map((record) => ({
         id: record.id,
         summary: evidenceFactSummary(record.fact),
@@ -1045,6 +1098,7 @@ export class NativeWorkerDriver implements WorkerRuntimeDriver {
     const input = {
       limits: this.contextLimits,
       task: projection.tasks[assignment.task.id],
+      integrationState: projection,
       ...(resolved ? { contract: resolved.contract, contractRef: resolved.ref } : {}),
       ...(dependencySummaries.length > 0 ? { dependencySummaries } : {}),
       ...(priorReviewFeedback ? { priorReviewFeedback } : {}),
@@ -1141,6 +1195,84 @@ export function recoverableWorkerSuspension(
   return undefined;
 }
 
+export function selectRelevantWorkerGuidance(
+  events: readonly SchedulerEvent[],
+  projection: SchedulerProjection,
+  taskId: string,
+  attempt: number
+): Array<{ requestId: string; answer: string; version: number }> {
+  let attemptStartSequence = 0;
+  const rejectionSequences: number[] = [];
+  const guidanceAnswerSequence = new Map<string, number>();
+
+  for (const event of events) {
+    if (
+      event.type === "task.transitioned" &&
+      event.payload.taskId === taskId &&
+      event.payload.status === "assigned"
+    ) {
+      const patch = event.payload.patch as { attempt?: unknown } | undefined;
+      if (patch?.attempt === attempt) {
+        attemptStartSequence = Math.max(attemptStartSequence, event.sequence);
+      }
+    } else if (
+      event.type === "review.decided" &&
+      event.payload.taskId === taskId &&
+      event.payload.decision === "rejected"
+    ) {
+      rejectionSequences.push(event.sequence);
+    } else if (
+      event.type === "guidance.answered" &&
+      typeof event.payload.requestId === "string"
+    ) {
+      guidanceAnswerSequence.set(event.payload.requestId, event.sequence);
+    }
+  }
+
+  // Keep all answers from the current attempt plus recent prior answers that
+  // were not superseded by at least two subsequent rejections.
+  const staleCutoffSequence =
+    rejectionSequences.length >= 2
+      ? rejectionSequences[rejectionSequences.length - 2]!
+      : 0;
+  const currentExemptionRequests = new Set(
+    (projection.staleEvidenceExemptions?.[taskId] ?? [])
+      .filter((exemption) => exemption.attempt === attempt)
+      .map((exemption) => exemption.guidanceRequestId)
+  );
+
+  const currentAttemptItems: Array<{ requestId: string; answer: string; version: number; seq: number }> = [];
+  const priorAttemptItems: Array<{ requestId: string; answer: string; version: number; seq: number }> = [];
+
+  for (const item of Object.values(projection.guidance)) {
+    if (item.taskId !== taskId || item.status !== "answered") continue;
+    const seq = guidanceAnswerSequence.get(item.requestId) ?? 0;
+    const answer = item.answer ?? "";
+    const entry = { requestId: item.requestId, answer, version: item.version, seq };
+    const isCurrentAttempt =
+      (attemptStartSequence > 0 && seq >= attemptStartSequence) ||
+      currentExemptionRequests.has(item.requestId);
+    if (isCurrentAttempt) {
+      currentAttemptItems.push(entry);
+      continue;
+    }
+    if (/^plan_reconciled:\d+$/.test(answer.trim())) continue;
+    if (staleCutoffSequence > 0 && seq > 0 && seq < staleCutoffSequence) continue;
+    priorAttemptItems.push(entry);
+  }
+
+  const keptPrior = priorAttemptItems
+    .sort((left, right) => left.seq - right.seq)
+    .slice(-3);
+  const keptCurrent = currentAttemptItems.sort((left, right) => left.seq - right.seq);
+
+  return [...keptPrior, ...keptCurrent].map(({ requestId, answer, version }) => ({
+    requestId,
+    answer,
+    version,
+  }));
+}
+
 export function guidanceOutcomeFromProjection(
   projection: SchedulerProjection,
   requestId: string,
@@ -1180,7 +1312,7 @@ export function workerContinuationMessages(
       content: [
         "Resume the same durable task attempt with its existing workspace, tool results, and evidence.",
         "Do not repeat completed work. Inspect current state only as needed.",
-        "Finish with submit_task when the task is ready; use ask_architect when an Architect decision is genuinely required; use request_replan when the task cannot be completed within its objective.",
+        "Finish with submit_task when the task is ready (submit_task triggers the independent non-author delivery review); use ask_architect only when genuinely blocked on an Architect decision — never to request a code review or pre-check; use request_replan when the task cannot be completed within its objective.",
         "Do not submit while your own fresh evidence still shows a known acceptance failure.",
       ].join("\n"),
     },

@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   createInMemoryDurableProcessKernel,
+  durableRecoveryIdentity,
   openSqliteDurableProcessKernel,
   semanticRequestFingerprint,
   parseDurableSubprocessRecord,
@@ -16,6 +17,7 @@ import {
   type PreparedSubprocessClaim,
 } from "../src/durable-process-store.js";
 import { assertSubprocessCleanupSettled } from "../src/inspection-cleanup.js";
+import { verifyFullWindowsBoot } from "../src/windows-reboot-recovery.js";
 
 const stateKey = new Uint8Array(32).fill(7);
 const semantic = {
@@ -102,6 +104,71 @@ test("current prepared claims durably bind explicit lifecycle scope", () => {
   } as unknown as PreparedSubprocessClaim;
   const record = writerFor(kernel).claim(claim).record;
   assert.equal((record as DurableSubprocessRecord & { requiredLifecycleScope?: string }).requiredLifecycleScope, "process_group");
+});
+
+test("offline full Windows reboot retires only the fenced pending observation and preserves unknown output", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "aiboard-windows-reboot-store-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "state.sqlite");
+  const kernel = openSqliteDurableProcessKernel(file, stateKey);
+  try {
+    const writer = writerFor(kernel);
+    let record = writer.claim(prepared()).record;
+    const apply = (command: Record<string, unknown>) => writer.apply({ invocationId: record.invocationId, expectedRevision: record.revision, ...command });
+    record = apply({ type: "mark_output_prepared", at: "2026-01-01T00:00:01.000Z" });
+    record = apply({ type: "mark_launching", at: "2026-01-01T00:00:02.000Z" });
+    const binding = {
+      registryId: "registry", backendId: "runner-windows-job-v1", implementationGeneration: "generation",
+      implementationDigest: "b".repeat(64), attestationVersion: 1, attestationDigest: "c".repeat(64), opaqueIdentity: "identity",
+      birthFingerprint: { observedAt: "2026-01-01T00:00:03.000Z", discriminator: "birth" },
+      rootPid: 123, startedAt: "2026-01-01T00:00:03.000Z",
+    };
+    record = apply({ type: "bind_launch", at: binding.startedAt, binding });
+    record = apply({ type: "begin_effect", at: "2026-01-01T00:00:04.000Z", effectId: "observe-1", family: "backend_observe", resolution: "commit" });
+    const proof = {
+      originalBootStartedAt: "2025-12-31T23:00:00.000Z", originalBootRecordId: 10, bootStartedAt: "2026-01-01T01:00:00.000Z",
+      bootRecordId: 100, bootTypeRecordId: 105, supervisorLogHash: "d".repeat(64), bindingFingerprint: durableRecoveryIdentity(binding),
+      interruptedEffectId: "observe-1", sameInstallationConfirmed: true,
+    };
+    const retire = { type: "retire_windows_observation_after_reboot", at: "2026-01-01T02:00:00.000Z", ownerId: "recovery-1", fencingToken: 2, proof };
+    assert.throws(() => apply({ type: "takeover_lease", at: retire.at, leaseExpiresAt: retire.at, ownerId: "recovery-1", fencingToken: 2 }), /unresolved/i);
+    assert.throws(() => apply({ ...retire, expectedRevision: record.revision - 1 }), /revision/i);
+    assert.throws(() => apply({ ...retire, fencingToken: 1 }), /fence/i);
+    assert.throws(() => apply({ ...retire, proof: { ...proof, sameInstallationConfirmed: false } }), /installation/i);
+    assert.throws(() => apply({ ...retire, proof: { ...proof, bindingFingerprint: "e".repeat(64) } }), /match/i);
+    assert.throws(() => apply({ ...retire, proof: { ...proof, interruptedEffectId: "observe-2" } }), /stale/i);
+    assert.throws(() => apply({ ...retire, proof: { ...proof, bootStartedAt: "2026-01-01T00:02:00.000Z" } }), /expired lease/i);
+    const retired = apply(retire);
+    assert.deepEqual(retired.mutations.slice(0, -1), record.mutations);
+    assert.equal(retired.observation, undefined);
+    assert.equal(retired.output, undefined);
+    assert.equal(retired.result, undefined);
+    assert.deepEqual(retired.pendingEffects, []);
+  } finally { kernel.store.close(); }
+  const reopened = openSqliteDurableProcessKernel(file, stateKey, { readOnly: true });
+  try {
+    assert.deepEqual(reopened.store.listUnsettledRowIds?.(), []);
+    assert.equal(reopened.store.readByInvocation("invoke-1")?.state, "reboot_retired");
+    assert.deepEqual(assertSubprocessCleanupSettled(reopened.store).cleaned, []);
+  } finally { reopened.store.close(); }
+});
+
+test("Windows boot recovery requires the current full boot, matching local events, and stable chronology", () => {
+  const old = "2026-01-01T00:00:00.000Z";
+  const birth = "2026-01-01T06:00:00.000Z";
+  const boot = "2026-01-02T00:00:00.000Z";
+  const now = "2026-01-02T08:00:00.000Z";
+  const records = {
+    machine: "localhost", osBoot: boot,
+    starts: [{ id: 20, machine: "localhost", at: boot, logged: boot }, { id: 10, machine: "localhost", at: old, logged: old }],
+    type: { id: 23, machine: "localhost", at: boot, value: "0" }, adjustments: [],
+  };
+  assert.equal(verifyFullWindowsBoot(records, birth, now).bootRecordId, 20);
+  assert.throws(() => verifyFullWindowsBoot(records, boot, now), /verified/i);
+  assert.throws(() => verifyFullWindowsBoot({ ...records, osBoot: old }, birth, now), /verified/i);
+  assert.throws(() => verifyFullWindowsBoot({ ...records, type: { ...records.type, value: "1" } }, birth, now), /verified/i);
+  assert.throws(() => verifyFullWindowsBoot({ ...records, type: { ...records.type, machine: "other" } }, birth, now), /verified/i);
+  assert.throws(() => verifyFullWindowsBoot({ ...records, adjustments: [{ id: 11, old, new: birth }] }, birth, now), /clock change/i);
 });
 
 test("Runner-created store kernel rejects structural authority and claims output intent durably", () => {

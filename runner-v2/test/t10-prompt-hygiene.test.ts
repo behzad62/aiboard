@@ -150,6 +150,18 @@ test("T10 M7: command evidence summaries carry label, argv, and outcome", () => 
     evidenceFactSummary({ ...base, exitCode: null, signal: null, timedOut: true }),
     "unit tests: npm test -- runner-v2 \u2192 timed out",
   );
+  const timed = { ...base, finishedAt: new Date(Date.parse(AT) + 615_000).toISOString(), exitCode: null, signal: null, timedOut: true };
+  assert.match(evidenceFactSummary(timed), /timed out after 615 s total$/);
+  assert.doesNotMatch(evidenceFactSummary({ ...timed, reused_from: "evidence_previous" }), /after 615 s/);
+  const slowCapture = { ...base, finishedAt: new Date(Date.parse(AT) + 127_203).toISOString(), executionDurationMs: 7_608, exitCode: 0, signal: null, timedOut: false };
+  assert.match(evidenceFactSummary(slowCapture), /exit 0 after 8 s of execution \(127 s including evidence capture\)$/);
+  const processTimestamps = {
+    ...slowCapture,
+    finishedAt: new Date(Date.parse(AT) + 7_608).toISOString(),
+    evidenceDurationMs: 127_203,
+  };
+  assert.equal(evidenceFactSummary(processTimestamps), evidenceFactSummary(slowCapture));
+  assert.doesNotMatch(evidenceFactSummary({ ...processTimestamps, reused_from: "evidence_previous" }), /after 8 s/);
   const long = evidenceFactSummary({
     ...base,
     args: [`x${"y".repeat(200)}`],
@@ -786,7 +798,7 @@ test("docs-v2 Architect task graph condenses settled work and points at the full
       tasks: {
         done: task("done", "integrated"),
         active: task("active", "architect_review"),
-        focus: task("focus", "integrated"),
+        focus: { ...task("focus", "integrated"), integrationDependencies: ["done"], implementationDependencies: ["old-a"] },
         ...Object.fromEntries(["a", "b", "c", "d", "e"].map((id) => [`old-${id}`, task(`old-${id}`, "cancelled")])),
       },
       reviews: { "review-done": review("done"), "review-active": review("active"), "review-focus": review("focus") },
@@ -827,6 +839,9 @@ test("docs-v2 Architect task graph condenses settled work and points at the full
     const graph = JSON.parse(section.slice(section.indexOf("\n") + 1));
     assert.equal(graph.tasks.done.validationScope, undefined, "a settled task drops its working detail");
     assert.deepEqual(graph.tasks.done.acceptanceCriteria, [{ id: "done-c1", text: "done works." }]);
+    assert.deepEqual(graph.tasks["old-a"].acceptanceCriteria, [{ id: "old-a-c1", text: "old-a works." }]);
+    assert.deepEqual(graph.tasks["old-b"].acceptanceCriterionIds, ["old-b-c1"]);
+    assert.equal(graph.tasks["old-b"].acceptanceCriteria, undefined);
     assert.ok(graph.tasks.active.validationScope, "an active task keeps its detail");
     assert.ok(graph.tasks.focus.validationScope, "the task the action names keeps its detail");
     assert.equal(graph.reviews["review-done"].criterionVerdicts, undefined);

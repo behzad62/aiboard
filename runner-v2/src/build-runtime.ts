@@ -954,6 +954,37 @@ export function buildStepResultForProjection(
  */
 export const ANSWER_REVIEW_ID = "answer_review_1";
 
+/** Attach offer identities for the live API without changing the durable replay. */
+export function withRuntimeSelectionSequences(
+  projection: SchedulerProjection,
+  events: readonly SchedulerEvent[],
+): SchedulerProjection {
+  const handoff = projection.runtime.architect.handoff;
+  const verifierSelection = projection.verifierSelection;
+  if (!handoff && verifierSelection?.status !== "required") return projection;
+  return {
+    ...projection,
+    ...(handoff && {
+      runtime: {
+        ...projection.runtime,
+        architect: {
+          ...projection.runtime.architect,
+          handoff: {
+            ...handoff,
+            requiredSequence: events.findLast((event) => event.type === "architect.handoff_required")?.sequence,
+          },
+        },
+      },
+    }),
+    ...(verifierSelection?.status === "required" && {
+      verifierSelection: {
+        ...verifierSelection,
+        requiredSequence: events.findLast((event) => event.type === "verifier.selection_required")?.sequence,
+      },
+    }),
+  };
+}
+
 export class BuildRuntime {
   readonly id: string;
   private readonly runId: string;
@@ -1189,15 +1220,21 @@ export class BuildRuntime {
   }
 
   projection(): SchedulerProjection {
-    const events = this.store.readRun(this.runId);
-    // A store that keeps its replay already holds the projection these events fold to.
-    const projection = events.length === 0
-      ? emptyProjection(this.runId)
-      : this.store.readProjection?.(this.runId) ?? rebuildSchedulerProjection(events);
-    // Live API seam only; historical reducers and persisted projections stay unchanged.
-    if (projection.runtime.architect.handoff) projection.runtime.architect.handoff.requiredSequence = events.findLast((event) => event.type === "architect.handoff_required")?.sequence;
-    if (projection.verifierSelection?.status === "required") projection.verifierSelection.requiredSequence = events.findLast((event) => event.type === "verifier.selection_required")?.sequence;
-    return projection;
+    const { events, projection } = this.readSchedulerState();
+    return withRuntimeSelectionSequences(projection, events);
+  }
+
+  private readSchedulerState(): { events: readonly SchedulerEvent[]; projection: SchedulerProjection } {
+    const snapshot = this.store.readRunSnapshot?.(this.runId);
+    if (snapshot?.projection) {
+      // Drivers get an owned projection. The validated event history is read-only.
+      return { events: snapshot.events, projection: structuredClone(snapshot.projection) };
+    }
+    const events = snapshot?.events ?? this.store.readRun(this.runId);
+    return {
+      events,
+      projection: events.length === 0 ? emptyProjection(this.runId) : rebuildSchedulerProjection(events),
+    };
   }
 
   events(afterSequence = 0) {
@@ -1853,13 +1890,12 @@ export class BuildRuntime {
 
   private async dispatchStep(): Promise<BuildStepResult> {
     this.recordingFailureContext = {};
-    let events = this.store.readRun(this.runId);
+    let { events, projection } = this.readSchedulerState();
     if (events.length === 0) {
-      await this.runArchitect({ type: "plan_required" }, emptyProjection(this.runId));
+      await this.runArchitect({ type: "plan_required" }, projection);
       return this.afterArchitect("plan_required");
     }
 
-    let projection = rebuildSchedulerProjection(events);
     if (projection.status === "completed") return { status: "completed" };
     // C3a (AR-R08): snapshot at every stop other than handoff. Order
     // against C2's handoff commit below is irrelevant: while a handoff is
@@ -1889,10 +1925,7 @@ export class BuildRuntime {
       return { status: "paused", action: this.projection().pauseReason?.reason };
     }
     await this.recoverPendingProjectDocs();
-    events = this.store.readRun(this.runId);
-    projection = events.length === 0
-      ? emptyProjection(this.runId)
-      : rebuildSchedulerProjection(events);
+    ({ events, projection } = this.readSchedulerState());
     if (projection.status === "running") {
       await this.maybeReclaimTaskWorkspaces(projection);
     }
@@ -1900,21 +1933,18 @@ export class BuildRuntime {
     // start, then each resume), so the first planning turn sees one and a
     // resumed run sees a fresh one.
     if (projection.status === "running" && this.recordBrowsingIfDue(events, projection)) {
-      events = this.store.readRun(this.runId);
-      projection = rebuildSchedulerProjection(events);
+      ({ events, projection } = this.readSchedulerState());
     }
     // VF4b: the run's browsing before its inventory, so the inventory's tool lookup searches the
     // PATH the run's commands launch with (the CLI shims for a run that browses). The browser is
     // the last inventory's until the new one is recorded; the call below sets this epoch's.
     this.configureBrowsing(projection);
     if (projection.status === "running" && await this.recordEnvironmentInventoryIfDue(events)) {
-      events = this.store.readRun(this.runId);
-      projection = rebuildSchedulerProjection(events);
+      ({ events, projection } = this.readSchedulerState());
     }
     // CW4: the crew's CLI free checks, so a CLI that cannot work is unhealthy before any task is assigned.
     if (projection.status === "running" && await this.recordCliWorkerChecksIfDue(events)) {
-      events = this.store.readRun(this.runId);
-      projection = rebuildSchedulerProjection(events);
+      ({ events, projection } = this.readSchedulerState());
     }
     // VF4: a malformed aiboard-validation.json or a mandatory check's missing tool stops the run
     // here, ahead of any guidance turn, planning or other work.
@@ -5260,11 +5290,10 @@ export class BuildRuntime {
   }
 
   private async afterArchitect(action: string): Promise<BuildStepResult> {
-    const events = this.store.readRun(this.runId);
+    const { events, projection } = this.readSchedulerState();
     if (events.length === 0) {
       throw new Error(`Architect returned from ${action} without a typed action.`);
     }
-    const projection = rebuildSchedulerProjection(events);
     if (projection.blockingArchitectQuestionId) return { status: "blocked", action: "architect_question_pending" };
     // C2a repair (B1): commit the kernel snapshot in the same step that
     // recorded `project.handoff_requested`, before returning `paused` --

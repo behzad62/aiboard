@@ -62,6 +62,7 @@ export interface ToolInvocationLedger {
   ): void;
   events(key: string): ToolLedgerEvent[];
   listRun(runId: string): ToolLedgerEvent[];
+  listSession?(runId: string, sessionId: string): ToolLedgerEvent[];
   close(): void;
 }
 

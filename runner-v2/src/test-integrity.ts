@@ -38,6 +38,13 @@ export interface TestIntegrityFinding {
   message: string;
 }
 
+export interface TestIntegrityProfileComparison {
+  startingRevision: string;
+  startingPinDigest: string;
+  inheritedFindings: readonly TestIntegrityFinding[];
+  submissionFindings: readonly TestIntegrityFinding[];
+}
+
 export function testIntegrityExceptionMatches(exception: TestIntegrityException | undefined, binding: TestIntegrityBinding): boolean {
   if (!exception || !exception.id.trim() || !exception.reason.trim() ||
     !Number.isSafeInteger(exception.authoritySequence) || exception.authoritySequence < 1 ||
@@ -59,6 +66,17 @@ export function testIntegrityProfileFindings(baseline: TestIntegrityPin, candida
   }
   if (baseline.configDigest !== candidate.configDigest) findings.push({ code: "test_config_changed", message: "Test configuration changed from the trusted integration baseline." });
   return findings;
+}
+
+/** The base and submission can both contribute drift. Compare both edges so a
+ * task that inherits a profile change is distinguishable from one that adds to it. */
+export function compareTestIntegrityProfiles(trusted: TestIntegrityPin, starting: TestIntegrityPin, candidate: TestIntegrityPin): TestIntegrityProfileComparison {
+  return {
+    startingRevision: starting.revision,
+    startingPinDigest: testIntegrityPinDigest(starting),
+    inheritedFindings: testIntegrityProfileFindings(trusted, starting),
+    submissionFindings: testIntegrityProfileFindings(starting, candidate),
+  };
 }
 
 /** Skipped/selected counts cannot substitute for actually executed cases. */

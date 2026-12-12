@@ -14,7 +14,7 @@ import {
   serializeBuildWorkers,
   type BuildCrew,
 } from "../lib/client/build-crew";
-import { getModelDisplayName } from "../lib/providers/catalog";
+import { formatModelChoiceLabel, getModelDisplayName } from "../lib/providers/catalog";
 
 // Runtimes: one per (model, effort); a model's second effort gets `model#effort`, the Reviewer is
 // reported separately, and verifierRuntimeIds contains ONLY the explicit primary Reviewer + any
@@ -193,5 +193,34 @@ assert.match(strict, /DeepSeek Flash is also the Architect\. It will still verif
 const compact = render({ ...crew, workers: [] }, "compact");
 assert.doesNotMatch(compact, /A Build has three roles/);
 assert.match(compact, /No workers: the Architect&#x27;s model \(DeepSeek Flash, high reasoning\) implements the tasks itself\./);
+
+// OpenAI API key vs ChatGPT Plus/Pro subscription models must always be visually unambiguous.
+assert.equal(formatModelChoiceLabel("openai:gpt-6.2-sol", "GPT-6.2 Sol"), "GPT-6.2 Sol · OpenAI API");
+assert.equal(formatModelChoiceLabel("chatgpt:gpt-6.2-sol", "GPT-6.2 Sol"), "GPT-6.2 Sol · ChatGPT subscription");
+assert.equal(
+  formatModelChoiceLabel("openai:gpt-6.2-sol#xhigh", "GPT-6.2 Sol"),
+  "GPT-6.2 Sol · OpenAI API · xhigh reasoning"
+);
+const openaiVsChatgpt = renderToStaticMarkup(
+  <BuildCrewPicker
+    models={[
+      { fullId: "openai:gpt-6.2-sol", name: "GPT-6.2 Sol" },
+      { fullId: "chatgpt:gpt-6.2-sol", name: "GPT-6.2 Sol" },
+    ]}
+    value={{
+      architect: { modelId: "openai:gpt-6.2-sol", reasoningEffort: "xhigh" },
+      reviewer: { modelId: "chatgpt:gpt-6.2-sol", reasoningEffort: "default" },
+      workers: [
+        { modelId: "openai:gpt-6.2-sol", reasoningEffort: "default" },
+        { modelId: "chatgpt:gpt-6.2-sol", reasoningEffort: "default" },
+      ],
+    }}
+    onChange={() => undefined}
+    guidance="compact"
+    planning={{ evidenceGatedPlanning: true, answerReview: false, alwaysRequireIndependentVerifier: false, runPolicy: "finish" }}
+  />
+);
+assert.match(openaiVsChatgpt, /OpenAI API/);
+assert.match(openaiVsChatgpt, /ChatGPT subscription/);
 
 console.log("build crew: PASS");

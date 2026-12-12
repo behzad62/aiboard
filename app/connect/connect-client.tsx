@@ -27,36 +27,47 @@ export default function ConnectClient() {
   const [manualBusy, setManualBusy] = useState(false);
 
   useEffect(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-    void (async () => {
-      const result = await consumeConnectFragment({
-        location: window.location,
-        history: window.history,
-      });
-      if (result.status === "manual") {
-        setStatus({ state: "manual" });
-        return;
-      }
-      if (result.status === "connected") {
-        if (result.failures.length > 0) {
-          setStatus({
-            state: "partial",
-            message: "Connected: " + result.sessions.map((session) => session.kind).join(", ") + ". Some Runners did not connect:",
-            failures: result.failures.map((failure) => ({ kind: failure.kind, port: failure.port, message: failure.message })),
-          });
+    const runFragment = () => {
+      void (async () => {
+        const result = await consumeConnectFragment({
+          location: window.location,
+          history: window.history,
+        });
+        if (result.status === "manual") {
+          setStatus((previous) => (previous.state === "working" ? { state: "manual" } : previous));
           return;
         }
-      setStatus({ state: "connected", message: "Connected. Opening your workspace…" });
-        router.replace("/");
-        return;
-      }
-      setStatus({
-        state: "error",
-        message: result.error.message,
-        blockedByBrowser: result.error.kind === "unreachable",
-      });
-    })();
+        if (result.status === "connected") {
+          if (result.failures.length > 0) {
+            setStatus({
+              state: "partial",
+              message: "Connected: " + result.sessions.map((session) => session.kind).join(", ") + ". Some Runners did not connect:",
+              failures: result.failures.map((failure) => ({ kind: failure.kind, port: failure.port, message: failure.message })),
+            });
+            return;
+          }
+          setStatus({ state: "connected", message: "Connected. Opening your workspace…" });
+          router.replace("/");
+          return;
+        }
+        setStatus({
+          state: "error",
+          message: result.error.message,
+          blockedByBrowser: result.error.kind === "unreachable",
+        });
+      })();
+    };
+    if (!startedRef.current) {
+      startedRef.current = true;
+      runFragment();
+    }
+    const onHashChange = () => {
+      if (!window.location.hash) return;
+      setStatus({ state: "working", message: "Checking this link…" });
+      runFragment();
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
   }, [router]);
 
   const submitManual = async (event: React.FormEvent) => {

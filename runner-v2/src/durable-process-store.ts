@@ -30,6 +30,7 @@ export type DurableSubprocessState =
   | "exited"
   | "verifying_empty"
   | "cleaned"
+  | "reboot_retired"
   | "launch_not_proven"
   | "orphaned"
   | "identity_mismatch"
@@ -120,6 +121,7 @@ export type DurableProcessMutationKind =
   | "prepared"
   | "renew_lease"
   | "takeover_lease"
+  | "retire_windows_observation_after_reboot"
   | "orphan_unbound_launch"
   | "mark_launching"
   | "mark_output_prepared"
@@ -153,6 +155,18 @@ export interface DurableProcessMutation {
   readonly fencingToken: number;
   readonly at: string;
   readonly data: Readonly<Record<string, unknown>>;
+}
+
+export interface WindowsFullRebootProof {
+  readonly originalBootStartedAt: string;
+  readonly originalBootRecordId: number;
+  readonly bootStartedAt: string;
+  readonly bootRecordId: number;
+  readonly bootTypeRecordId: number;
+  readonly supervisorLogHash: string;
+  readonly bindingFingerprint: string;
+  readonly interruptedEffectId: string;
+  readonly sameInstallationConfirmed: true;
 }
 
 export interface DurableSubprocessRecord {
@@ -258,6 +272,13 @@ export type DurableProcessCommand =
       readonly expectedRevision: number;
       readonly at: string;
       readonly leaseExpiresAt: string;
+    }
+  | {
+      readonly type: "retire_windows_observation_after_reboot";
+      readonly invocationId: string;
+      readonly expectedRevision: number;
+      readonly at: string;
+      readonly proof: WindowsFullRebootProof;
     }
   | {
       readonly type: "orphan_unbound_launch";
@@ -522,7 +543,7 @@ export interface DurableProcessStore {
  * re-validating every such row made a restart re-derive a finished run's whole process history: 19k
  * cleaned rows (906 MB) took 49s per pass and the runner took 2.5 minutes to listen (tunnel run).
  */
-export const SETTLED_SUBPROCESS_STATES: ReadonlySet<DurableSubprocessState> = new Set(["reused", "cleaned", "launch_not_proven"]);
+export const SETTLED_SUBPROCESS_STATES: ReadonlySet<DurableSubprocessState> = new Set(["reused", "cleaned", "launch_not_proven", "reboot_retired"]);
 
 interface SettledOutputSummary {
   readonly logicalProcessId: string;
@@ -617,6 +638,8 @@ function extractStrictSettled(record: {
     const outputSummary = extractSettledOutputSummary(record);
     return { settled: true, ...(outputSummary ? { outputSummary } : {}) };
   }
+  // This is process absence proven across a full reboot, never a host-release or output receipt.
+  if (record.state === "reboot_retired") return { settled: cleanup?.state === "verified_empty" };
   const isCleaned = record.state === "cleaned" && cleanup?.state === "verified_empty";
   if (!isCleaned || record.backendBinding === undefined) return { settled: false };
   try {
@@ -1596,6 +1619,7 @@ const STATES = new Set<DurableSubprocessState>([
   "exited",
   "verifying_empty",
   "cleaned",
+  "reboot_retired",
   "launch_not_proven",
   "orphaned",
   "identity_mismatch",
@@ -1707,6 +1731,7 @@ const LEGAL_HISTORY: Readonly<
   ],
   running: [
     "running",
+    "reboot_retired",
     "stopping",
     "exited",
     "identity_mismatch",
@@ -1744,6 +1769,7 @@ const LEGAL_HISTORY: Readonly<
   ],
   reused: [],
   cleaned: [],
+  reboot_retired: [],
   launch_not_proven: [],
   orphaned: [],
   identity_mismatch: [],
@@ -1792,6 +1818,7 @@ const OPTIONAL_BY_STATE: Record<DurableSubprocessState, readonly string[]> = {
     "emptyVerification",
   ],
   cleaned: ["backendBinding", "stopIntent", "observation", "output", "result"],
+  reboot_retired: ["backendBinding"],
   launch_not_proven: ["result"],
   orphaned: ["stopIntent"],
   identity_mismatch: ["backendBinding", "stopIntent"],
@@ -2007,6 +2034,7 @@ function parseMutation(value: unknown): DurableProcessMutation {
       "prepared",
       "renew_lease",
       "takeover_lease",
+      "retire_windows_observation_after_reboot",
       "orphan_unbound_launch",
       "mark_launching",
       "mark_output_prepared",
@@ -2056,6 +2084,7 @@ function parseMutation(value: unknown): DurableProcessMutation {
     },
     renew_lease: { required: ["leaseExpiresAt"] },
     takeover_lease: { required: ["leaseExpiresAt"] },
+    retire_windows_observation_after_reboot: { required: ["proof"] },
     orphan_unbound_launch: { required: ["detail"] },
     mark_launching: { required: [] },
     mark_output_prepared: { required: [] },
@@ -2173,6 +2202,9 @@ function deriveRecord(
         mutation.fencingToken !== record.fencingToken + 1
       )
         throw new Error("Durable process lease takeover is invalid.");
+    } else if (mutation.kind === "retire_windows_observation_after_reboot") {
+      if (mutation.fencingToken !== record.fencingToken + 1 || mutation.ownerId === record.ownerId)
+        throw new Error("Windows reboot retirement requires a new exact fence.");
     } else if (mutation.kind === "orphan_unbound_launch") {
       if (
         record.state !== "launching" ||
@@ -2297,6 +2329,18 @@ function reduceMutation(
         mutation.at,
         "lease_takeover",
       );
+    case "retire_windows_observation_after_reboot": {
+      const proof = parseWindowsFullRebootProof(data.proof);
+      assertInterruptedWindowsObservation(current, proof, mutation.at);
+      return moveDerived({
+        ...base,
+        ownerId: mutation.ownerId,
+        fencingToken: mutation.fencingToken,
+        leaseExpiresAt: mutation.at,
+        pendingEffects: [],
+        cleanup: { state: "verified_empty", verifiedAt: mutation.at },
+      }, "reboot_retired", mutation.at, "windows_full_reboot_interrupted_observation");
+    }
     case "orphan_unbound_launch":
       requireState(current, ["launching"]);
       if (
@@ -2722,6 +2766,43 @@ export function durableRecoveryIdentity(binding: DurableBackendBinding): string 
   })).digest("hex");
 }
 
+function parseWindowsFullRebootProof(value: unknown): WindowsFullRebootProof {
+  const proof = strictRecord(value, "Windows reboot proof");
+  assertExactKeys(proof, ["originalBootStartedAt", "originalBootRecordId", "bootStartedAt", "bootRecordId", "bootTypeRecordId",
+    "supervisorLogHash", "bindingFingerprint", "interruptedEffectId", "sameInstallationConfirmed"], [], "Windows reboot proof");
+  if (proof.sameInstallationConfirmed !== true) throw new Error("The original Windows installation must be confirmed.");
+  return {
+    originalBootStartedAt: dateText(proof.originalBootStartedAt, "original boot time"),
+    originalBootRecordId: requiredInteger(proof.originalBootRecordId, "original boot event", 1),
+    bootStartedAt: dateText(proof.bootStartedAt, "current boot time"),
+    bootRecordId: requiredInteger(proof.bootRecordId, "current boot event", 1),
+    bootTypeRecordId: requiredInteger(proof.bootTypeRecordId, "current boot type event", 1),
+    supervisorLogHash: digest(proof.supervisorLogHash, "supervisor log hash"),
+    bindingFingerprint: digest(proof.bindingFingerprint, "backend binding fingerprint"),
+    interruptedEffectId: safeId(proof.interruptedEffectId, "interrupted effect"),
+    sameInstallationConfirmed: true,
+  };
+}
+
+function assertInterruptedWindowsObservation(record: DurableSubprocessRecord, proof: WindowsFullRebootProof, at: string): void {
+  const binding = record.backendBinding;
+  if (record.state !== "running" || !binding || binding.backendId !== "runner-windows-job-v1" || !binding.rootPid ||
+      record.cleanup.state !== "pending" || record.escalation.length || record.pendingEffects.length !== 1) {
+    throw new Error("Windows reboot retirement requires one interrupted observation of a bound Job.");
+  }
+  const effect = requiredPendingEffect(record, proof.interruptedEffectId, "started");
+  if (effect.family !== "backend_observe" || effect.resolution !== "commit" || durableRecoveryIdentity(binding) !== proof.bindingFingerprint) {
+    throw new Error("Windows reboot proof does not match the interrupted observation and process identity.");
+  }
+  const boot = Date.parse(proof.bootStartedAt);
+  if (!(proof.originalBootRecordId < proof.bootRecordId && proof.bootRecordId < proof.bootTypeRecordId) ||
+      Date.parse(proof.originalBootStartedAt) >= Date.parse(binding.startedAt) ||
+      [binding.startedAt, binding.birthFingerprint.observedAt, effect.startedAt, record.leaseExpiresAt, record.history.at(-1)!.at]
+        .some((stamp) => Date.parse(stamp) >= boot) || boot > Date.parse(at)) {
+    throw new Error("The full reboot must follow the exact Job birth, observation and expired lease.");
+  }
+}
+
 function assertEffectMutationAllowed(
   record: DurableSubprocessRecord,
   kind: DurableProcessMutationKind,
@@ -2831,6 +2912,8 @@ function commandData(
     case "renew_lease":
     case "takeover_lease":
       return { leaseExpiresAt: command.leaseExpiresAt };
+    case "retire_windows_observation_after_reboot":
+      return { proof: command.proof };
     case "record_environment":
       return { environmentAudit: command.environmentAudit };
     case "record_reuse":
@@ -2918,6 +3001,9 @@ function applyCommand(
       throw new Error("Process lease is still live.");
     if (command.fencingToken !== current.fencingToken + 1)
       throw new Error("Process fencing token is invalid.");
+  } else if (command.type === "retire_windows_observation_after_reboot") {
+    if (command.fencingToken !== current.fencingToken + 1 || command.ownerId === current.ownerId)
+      throw new Error("Windows reboot retirement requires a new exact fence.");
   } else if (command.type === "orphan_unbound_launch") {
     if (
       current.state !== "launching" ||
@@ -3036,6 +3122,7 @@ function assertStateInvariants(record: DurableSubprocessRecord): void {
     "exited",
     "verifying_empty",
     "cleaned",
+    "reboot_retired",
   ].includes(record.state);
   if (needsBinding && !record.backendBinding)
     throw new Error(
@@ -3049,6 +3136,7 @@ function assertStateInvariants(record: DurableSubprocessRecord): void {
       "exited",
       "verifying_empty",
       "cleaned",
+      "reboot_retired",
       "identity_mismatch",
       "backend_unavailable",
       "outcome_unknown",
@@ -3152,12 +3240,16 @@ function assertStateInvariants(record: DurableSubprocessRecord): void {
       `Durable process record in ${record.state} cannot contain a result.`,
     );
   if (
-    !["reused", "cleaned", "cleanup_blocked", "launch_not_proven"].includes(
+    !["reused", "cleaned", "cleanup_blocked", "launch_not_proven", "reboot_retired"].includes(
       record.state,
     ) &&
     record.cleanup.state !== "pending"
   )
     throw new Error("Nonterminal durable process cleanup must be pending.");
+  if (record.state === "reboot_retired" && (record.pendingEffects.length !== 0 || record.cleanup.state !== "verified_empty" ||
+    record.mutations.at(-1)?.kind !== "retire_windows_observation_after_reboot")) {
+    throw new Error("A reboot-retired process requires its exact reboot retirement proof.");
+  }
   if (
     record.escalation.length > 0 &&
     ![

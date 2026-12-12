@@ -10,6 +10,7 @@ import type {
 import type {
   ArchitectQuestionAnswerControlInput,
   BuildControlPlane,
+  ProviderCredentialChange,
   UserGuidanceControlInput,
 } from "./build-runtime-registry.js";
 import {
@@ -173,7 +174,8 @@ export interface NativeBuildManagerOptions {
   /** Called whenever startup recovery quarantines a run due to unverified dead-supervisor processes. */
   onOwnerRecoveryQuarantined?(runId: string, reason: string): void;
   shouldAutoRun?(runId: string): boolean;
-  onPumpResult?(runId: string, result: BuildStepResult): void;
+  /** The admitted pump supplies its projection even if shutdown has closed the public read gate. */
+  onPumpResult?(runId: string, result: BuildStepResult, projection: SchedulerProjection): void;
   onBuildFailed?(runId: string, reason: string): void;
   onPumpError?(runId: string, error: unknown): void;
   runArtifactCompaction?(operation: () => Promise<void>): Promise<void>;
@@ -210,6 +212,16 @@ export class OwnerProcessRecoveryRequiredError extends Error {
         `Build ${runId} is paused because an earlier background process lost its supervisor and requires owner confirmation before resuming.`,
     );
     this.name = "OwnerProcessRecoveryRequiredError";
+  }
+}
+
+export class BuildCrewChangeConflictError extends Error {
+  readonly code = "build_crew_change_requires_pause";
+  readonly status = 409;
+
+  constructor() {
+    super("Pause the Build and let its current step stop before changing its models.");
+    this.name = "BuildCrewChangeConflictError";
   }
 }
 
@@ -404,11 +416,12 @@ export class NativeBuildManager implements BuildControlPlane {
     // Readiness is global: no recovered run may resume effects until every blocking startup owner has reconciled.
     if (failures.length === 0) {
       for (const runId of active) {
-        if (this.require(runId).runtime.projection().status === "completed") {
+        const projection = this.require(runId).runtime.projection();
+        if (projection.status === "completed") {
           this.options.onPumpResult?.(runId, {
             status: "completed",
             action: "recovered_settled_build",
-          });
+          }, projection);
         } else {
           this.activate(runId);
         }
@@ -807,27 +820,35 @@ export class NativeBuildManager implements BuildControlPlane {
    * changing models in the session settings silently did nothing for the running Build.
    */
   async changeCrew(runId: string, crew: NativeBuildCrew, idempotencyKey: string): Promise<SchedulerProjection> {
-    // Fast pre-check before taking the per-run exclusive gate so a running Build refuses
-    // immediately instead of waiting on its active pump.
     const initialHandle = this.requireMutable(runId);
     const initialSpec = this.options.specs.get(runId);
-    if (sameBuildCrew(buildSpecCrew(initialSpec), crew)) return initialHandle.runtime.projection();
-    if (!this.options.specs.replace) throw new Error("This runner cannot change a Build's models.");
-    if (this.pumps.has(runId) || initialHandle.runtime.projection().status !== "paused") {
-      throw new Error("Pause the Build and let its current step stop before changing its models.");
+    if (crewChangeIsNoOp(initialSpec, initialHandle.runtime.projection(), crew)) {
+      return initialHandle.runtime.projection();
     }
+    if (!this.options.specs.replace) throw new Error("This runner cannot change a Build's models.");
+    if (initialHandle.runtime.projection().status !== "paused") {
+      throw new BuildCrewChangeConflictError();
+    }
+    // Pause is visible before the admitted step finishes its cleanup and writes its checkpoint.
+    // Let the pump drain outside the exclusive gate, then check the run again before rebuilding.
+    await this.awaitIdle(runId);
     return await this.withExclusiveRunActivity(runId, () =>
       this.serialized(async () => {
         const handle = this.requireMutable(runId);
         const spec = this.options.specs.get(runId);
-        if (sameBuildCrew(buildSpecCrew(spec), crew)) return handle.runtime.projection();
+        const currentProjection = handle.runtime.projection();
+        if (crewChangeIsNoOp(spec, currentProjection, crew)) return currentProjection;
         if (!this.options.specs.replace) throw new Error("This runner cannot change a Build's models.");
         const next = withBuildCrew(spec, crew);
         await this.options.validateCrewSpec?.(next);
         if (this.pumps.has(runId) || handle.runtime.projection().status !== "paused") {
-          throw new Error("Pause the Build and let its current step stop before changing its models.");
+          throw new BuildCrewChangeConflictError();
         }
         handle.runtime.recordCrewChange(crew, idempotencyKey);
+        const cooledProviders = cooledCrewProviderIds(currentProjection, crew);
+        if (cooledProviders.length > 0) {
+          handle.runtime.clearProviderCooldowns(cooledProviders, `crew-change:${idempotencyKey}`);
+        }
         this.options.specs.replace(next);
         const rebuilt = await this.rebuildRuntime(runId, handle, next, "The new models are saved");
         return rebuilt.runtime.projection();
@@ -836,12 +857,11 @@ export class NativeBuildManager implements BuildControlPlane {
   }
 
   /**
-   * The owner saved new credentials for these runtimes' providers. Runtimes read provider configs
-   * once, at construction, so every paused Build that uses one is rebuilt on the new config, and a
-   * cooldown its provider earned under the old credential ends. A running Build keeps its session;
-   * a credential failure pauses it, and the owner's fix then lands here.
+   * A paused Build takes newly saved provider credentials. An account peer token rotation ends a
+   * stale transport-authentication cooldown on the existing runtime, which reads the live token.
+   * Other credential changes rebuild the paused runtime with the new config.
    */
-  async providerCredentialsChanged(changes: readonly { runtimeId: string; providerId: string }[]): Promise<string[]> {
+  async providerCredentialsChanged(changes: readonly ProviderCredentialChange[]): Promise<string[]> {
     if (changes.length === 0) return [];
     // Snapshot candidate paused runs before gating per-run so running Builds never block.
     const candidateRunIds: string[] = [];
@@ -862,13 +882,26 @@ export class NativeBuildManager implements BuildControlPlane {
         this.serialized(async () => {
           const handle = this.handles.get(runId);
           if (!handle || handle.historical || this.pumps.has(runId) || this.quarantinedRuns.has(runId)) return;
-          if (handle.runtime.projection().status !== "paused") return;
+          const projection = handle.runtime.projection();
+          if (projection.status !== "paused") return;
           const spec = this.options.specs.get(runId);
           const used = new Set([
             spec.architectRuntimeId, ...spec.workerRuntimeIds, ...spec.verifierRuntimeIds, ...(spec.retiredRuntimeIds ?? []),
           ]);
-          const providerIds = [...new Set(changes.filter((change) => used.has(change.runtimeId)).map((change) => change.providerId))];
-          if (providerIds.length === 0) return;
+          const relevant = changes.filter((change) => used.has(change.runtimeId));
+          const providerIds = [...new Set(relevant.filter((change) => !change.accountPeerTokenRotated).map((change) => change.providerId))];
+          const rotatedProviders = new Set(relevant.filter((change) => change.accountPeerTokenRotated).map((change) => change.providerId));
+          const source = `provider-credentials:${Date.now()}`;
+          let cleared = false;
+          for (const providerId of rotatedProviders) {
+            const health = projection.runtime.providerHealth[providerId];
+            if (health?.status !== "cooldown" || health.failureKind !== "authentication" || health.failureMessage !== "Unauthorized runner token") continue;
+            if (handle.endProviderCooldown?.(providerId, source)) cleared = true;
+          }
+          if (providerIds.length === 0) {
+            if (cleared) refreshed.push(runId);
+            return;
+          }
           // Validate BEFORE closing or deleting the existing handle so disabling/removing a provider in Settings
           // never evicts a paused Build from memory (it stays loaded so the owner can switch its crew or re-enable).
           try {
@@ -879,7 +912,7 @@ export class NativeBuildManager implements BuildControlPlane {
             );
             return;
           }
-          handle.runtime.clearProviderCooldowns(providerIds, `provider-credentials:${Date.now()}`);
+          handle.runtime.clearProviderCooldowns(providerIds, source);
           await this.rebuildRuntime(runId, handle, spec, "The new credentials are saved");
           refreshed.push(runId);
         })
@@ -1368,7 +1401,7 @@ export class NativeBuildManager implements BuildControlPlane {
       // behind -- the recording-abort failure resolves in the pump, not
       // in a step. Runs after finalization; never throws.
       await handle.runtime.commitStopSnapshotIfStopped?.();
-      this.options.onPumpResult?.(runId, result);
+      this.options.onPumpResult?.(runId, result, handle.runtime.projection());
     } catch (error) {
       const projection = handle.runtime.projection();
       if (projection.status === "running") {
@@ -1391,7 +1424,7 @@ export class NativeBuildManager implements BuildControlPlane {
       this.options.onPumpResult?.(runId, {
         status: "paused",
         action: "autonomous_pump_error",
-      });
+      }, handle.runtime.projection());
     } finally {
       releaseActivity();
       if (compaction) await compaction;
@@ -1845,6 +1878,43 @@ function isHistoricalTerminalState(value: unknown): value is HistoricalTerminalS
 
 function eventLoopYield(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function runtimeProviderId(runtimeId: string): string | undefined {
+  const separator = runtimeId.indexOf(":");
+  if (separator <= 0) return undefined;
+  return runtimeId.slice(0, separator);
+}
+
+function cooledCrewProviderIds(projection: SchedulerProjection, crew: NativeBuildCrew): string[] {
+  const providerIds = new Set<string>();
+  for (const runtimeId of [
+    crew.architectRuntimeId,
+    ...crew.workerRuntimeIds,
+    ...crew.verifierRuntimeIds,
+    ...(crew.reviewerRuntimeId ? [crew.reviewerRuntimeId] : []),
+  ]) {
+    const providerId = runtimeProviderId(runtimeId);
+    if (providerId && projection.runtime.providerHealth[providerId]?.status === "cooldown") {
+      providerIds.add(providerId);
+    }
+  }
+  return [...providerIds];
+}
+
+function crewChangeIsNoOp(
+  spec: NativeBuildSpec,
+  projection: SchedulerProjection,
+  crew: NativeBuildCrew,
+): boolean {
+  if (!sameBuildCrew(buildSpecCrew(spec), crew)) return false;
+  if (projection.runtime.architect.handoff !== undefined) return false;
+  if (projection.runtime.architect.runtimeId !== crew.architectRuntimeId) return false;
+  const architectProvider = runtimeProviderId(crew.architectRuntimeId);
+  if (architectProvider && projection.runtime.providerHealth[architectProvider]?.status === "cooldown") {
+    return false;
+  }
+  return true;
 }
 
 /** One line naming what failed, kept short enough to show in a pause banner. */

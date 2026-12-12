@@ -1,6 +1,10 @@
-import type { ToolInvocationLedger } from "./tool-ledger.js";
+import type { ToolCallBlock, ToolEffect } from "./agent-contracts.js";
+import type { ArtifactStore } from "./artifact-store.js";
+import { resolveEvidenceContent } from "./evidence-content.js";
+import type { ToolInvocationLedger, ToolLedgerEvent } from "./tool-ledger.js";
 import type { EvidenceStore } from "./evidence-store.js";
-import { evidenceFactArtifactHashes } from "./evidence-store.js";
+import { evidenceFactArtifactHashes, evidenceFactSummary } from "./evidence-store.js";
+import { redactSensitiveText } from "./sensitive-redaction.js";
 
 export type ReviewCitation = { path: string; line: number } | { evidenceId: string };
 export interface ReviewReadFact {
@@ -64,25 +68,186 @@ const reviewScopes = (taskId: string): string[] => taskId.startsWith("delivery:"
 const inReviewScope = (itemTaskId: unknown, taskId: string): boolean => typeof itemTaskId === "string" && reviewScopes(taskId).includes(itemTaskId);
 const positive = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
 
+function* completedReviewerTools(ledger: ToolInvocationLedger, binding: { runId: string; sessionId: string; reviewerRuntimeId: string }, effect: ToolEffect) {
+  const starts = new Map<string, ToolLedgerEvent>();
+  for (const event of ledger.listSession?.(binding.runId, binding.sessionId) ?? ledger.listRun(binding.runId)) {
+    if (event.runId !== binding.runId || event.sessionId !== binding.sessionId) continue;
+    if (event.type === "tool.started" || event.type === "tool.retry_started") {
+      starts.set(event.key, event);
+      continue;
+    }
+    const started = starts.get(event.key);
+    const result = event.result;
+    if (!started || !result || result.isError || started.sequence >= event.sequence || started.fingerprint !== event.fingerprint ||
+        started.toolName !== result.toolName || started.effect !== effect || started.extensionId || started.outsideWorkspace ||
+        started.actor?.role !== "verifier" || started.actor.id !== binding.reviewerRuntimeId) continue;
+    yield { completed: event, started, result };
+  }
+}
+
+interface ReviewCommandReference {
+  evidenceId: string;
+  summary: string;
+  requestedTestNamePattern?: string;
+}
+
+export const MAX_VERDICT_RECHECK_ITEM_BYTES = 16_000;
+
+export function extractRequestedTestNamePattern(
+  fact: { exitCode: number | null; timedOut: boolean; signal: string | null; args: readonly string[] },
+): string | undefined {
+  const nameFlag = "--test-name-pattern";
+  const index = fact.exitCode === 0 && !fact.timedOut && !fact.signal && fact.args.includes("--test")
+    ? fact.args.findIndex((arg) => arg === nameFlag || arg.startsWith(`${nameFlag}=`))
+    : -1;
+  const pattern = index < 0 ? undefined : fact.args[index] === nameFlag
+    ? fact.args[index + 1] : fact.args[index]!.slice(nameFlag.length + 1);
+  return pattern && pattern.length <= 256 && redactSensitiveText(pattern) === pattern ? pattern : undefined;
+}
+
+/** Inspection references from the same interrupted review. They never substitute for a fresh verdict read. */
+export function reviewCommandsForRetry(
+  ledger: ToolInvocationLedger,
+  binding: Pick<ReviewReadCapture, "runId" | "sessionId" | "reviewerRuntimeId" | "taskId">,
+  evidence: EvidenceStore,
+  artifacts: Pick<ArtifactStore, "verifySync">,
+  headTree: string,
+): ReviewCommandReference[] {
+  const commands: ReviewCommandReference[] = [];
+  const taskId = `delivery:${binding.taskId}`;
+  for (const { started, result } of [...completedReviewerTools(ledger, binding, "external")].reverse()) {
+    if (commands.length >= 12) break;
+    if (result.toolName !== "run_evidence_command" || !started.callId) continue;
+    const value = result.content.find((block) => block.type === "json")?.value;
+    if (!record(value) || typeof value.id !== "string" || value.runId !== binding.runId || value.taskId !== taskId) continue;
+    const row = evidence.getByIds({ runId: binding.runId, taskId, ids: [value.id] })[0];
+    if (!row || row.id !== value.id || row.runId !== binding.runId || row.taskId !== taskId ||
+        row.idempotencyKey !== `evidence:${binding.sessionId}:${started.callId}` ||
+        row.actor.role !== "verifier" || row.actor.id !== binding.reviewerRuntimeId) continue;
+    const fact = row.fact;
+    if (fact.kind !== "command" || fact.reused_from || fact.cancelled || fact.cleanup?.state !== "verified_empty" ||
+        fact.workingTreeIdentity?.status !== "known" || fact.workingTreeIdentity.treeId !== headTree) continue;
+    try {
+      resolveEvidenceContent(evidence, artifacts, binding.runId, [row.id]);
+    } catch {
+      continue;
+    }
+    const pattern = extractRequestedTestNamePattern(fact);
+    commands.push({
+      evidenceId: row.id,
+      summary: evidenceFactSummary(fact).slice(0, 280),
+      ...(pattern ? { requestedTestNamePattern: pattern } : {}),
+    });
+  }
+  return commands.reverse();
+}
+
+export const VERDICT_RECHECK_PREFIX = "runner-verdict-read-";
+const RECHECK_TOOLS = new Set(["inspect_evidence", "artifact.read", "fs.read"]);
+
+/**
+ * Select Pass 2's own settled run_evidence_command records so Pass 3 can recheck them
+ * via inspect_evidence through the fresh verdict broker without re-calling inspect_evidence
+ * turn by turn. Never grants citation authority on its own; only the rechecked verdict
+ * broker result included in visibleRechecks counts.
+ */
+export function reviewCommandEvidenceForVerdict(
+  ledger: ToolInvocationLedger,
+  binding: Pick<ReviewReadCapture, "runId" | "sessionId" | "reviewerRuntimeId" | "taskId">,
+  evidence: EvidenceStore,
+  artifacts: Pick<ArtifactStore, "verifySync">,
+  headTree?: string,
+): Array<{ evidenceId: string; taskId: string; call: ToolCallBlock }> {
+  const out: Array<{ evidenceId: string; taskId: string; call: ToolCallBlock }> = [];
+  const seen = new Set<string>();
+  const taskId = `delivery:${binding.taskId}`;
+  for (const { completed, started, result } of [...completedReviewerTools(ledger, binding, "external")].reverse()) {
+    if (result.toolName !== "run_evidence_command" || !started.callId) continue;
+    const value = result.content.find((block) => block.type === "json")?.value;
+    if (!record(value) || typeof value.id !== "string" || value.runId !== binding.runId || value.taskId !== taskId) continue;
+    if (seen.has(value.id)) continue;
+    const row = evidence.getByIds({ runId: binding.runId, taskId, ids: [value.id] })[0];
+    if (!row || row.id !== value.id || row.runId !== binding.runId || row.taskId !== taskId ||
+        row.idempotencyKey !== `evidence:${binding.sessionId}:${started.callId}` ||
+        row.actor.role !== "verifier" || row.actor.id !== binding.reviewerRuntimeId) continue;
+    const fact = row.fact;
+    if (fact.kind !== "command" || fact.reused_from || fact.cancelled || fact.cleanup?.state !== "verified_empty") continue;
+    if (headTree && (fact.workingTreeIdentity?.status !== "known" || fact.workingTreeIdentity.treeId !== headTree)) continue;
+    try {
+      resolveEvidenceContent(evidence, artifacts, binding.runId, [row.id]);
+    } catch {
+      continue;
+    }
+    seen.add(row.id);
+    out.push({
+      evidenceId: row.id,
+      taskId,
+      call: {
+        type: "tool_call",
+        callId: `${VERDICT_RECHECK_PREFIX}${completed.sequence}`,
+        name: "inspect_evidence",
+        arguments: { taskId, evidenceId: row.id },
+      },
+    });
+  }
+  return out;
+}
+
+/** Select bounded reads from a review session. Each result must match a new read
+ * through the current verdict broker before it is shown or grants citation authority. */
+export function reviewReadsForVerdict(ledger: ToolInvocationLedger, binding: Pick<ReviewReadCapture, "runId" | "sessionId" | "reviewerRuntimeId" | "taskId">,
+  allowedArtifactHashes: ReadonlySet<string>, changedFiles: ReadonlySet<string>) {
+  const selected = new Map<string, { fingerprint: string; sequence: number; call: ToolCallBlock; content: NonNullable<ToolLedgerEvent["result"]>["content"]; byteLength: number }>();
+  for (const { completed, started, result } of completedReviewerTools(ledger, binding, "none")) {
+    if (started.callId?.startsWith(VERDICT_RECHECK_PREFIX)) continue;
+    if (result.content.some((block) => block.type !== "json" && block.type !== "text")) continue;
+    if (!RECHECK_TOOLS.has(result.toolName)) continue;
+    let fingerprint: unknown;
+    try { fingerprint = JSON.parse(completed.fingerprint); } catch { continue; }
+    if (!Array.isArray(fingerprint) || fingerprint.length !== 2) continue;
+    const [name, args] = fingerprint;
+    if (name !== result.toolName || !record(args)) continue;
+    const value = result.content.find((block) => block.type === "json")?.value;
+    if (name === "inspect_evidence" && (typeof args.evidenceId !== "string" || !Array.isArray(value) || value.length !== 1 ||
+        !record(value[0]) || typeof value[0].id !== "string" || value[0].runId !== binding.runId || !inReviewScope(value[0].taskId, binding.taskId))) continue;
+    if (name === "artifact.read" && (typeof args.hash !== "string" || !allowedArtifactHashes.has(args.hash) || !record(value) ||
+        value.hash !== args.hash || value.truncated !== false || value.offset !== 0 || value.encoding !== "utf8")) continue;
+    if (name === "fs.read" && (!record(value) || typeof value.path !== "string" || !changedFiles.has(value.path))) continue;
+    const byteLength = Buffer.byteLength(JSON.stringify(result.content));
+    if (byteLength > MAX_VERDICT_RECHECK_ITEM_BYTES) continue;
+    if (!selected.has(completed.fingerprint)) {
+      selected.set(completed.fingerprint, {
+        fingerprint: completed.fingerprint,
+        sequence: completed.sequence,
+        call: { type: "tool_call", callId: `${VERDICT_RECHECK_PREFIX}${completed.sequence}`, name, arguments: args },
+        content: result.content,
+        byteLength,
+      });
+    }
+  }
+  const rank = (name: string) => name === "inspect_evidence" ? 0 : name === "artifact.read" ? 1 : 2;
+  return [...selected.values()]
+    .sort((a, b) => rank(a.call.name) - rank(b.call.name) || b.sequence - a.sequence)
+    .map(({ fingerprint, call, content, byteLength }) => ({ fingerprint, call, content, byteLength }));
+}
+
 /** Derive authority exclusively from successful completed native tool results.
  * The returned content, rather than requested ranges, bounds a location read.
  * Large/opaque outputs and partial artifacts conservatively grant no authority.
  */
-export function captureReviewReads(ledger: ToolInvocationLedger, binding: Omit<ReviewReadCapture, "reads">, evidence?: EvidenceStore): ReviewReadCapture {
-  const events = ledger.listRun(binding.runId);
+export function captureReviewReads(ledger: ToolInvocationLedger, binding: Omit<ReviewReadCapture, "reads">, evidence?: EvidenceStore, visibleRechecks?: ReadonlySet<string>): ReviewReadCapture {
   const reads: ReviewReadFact[] = [];
   const artifactReads = artifactReadTracker();
+  let scopeEvidence: ReturnType<EvidenceStore["list"]> | undefined;
   const pushArtifactRead = (hash: string, invocationKey: string, completedSequence: number) => {
-    for (const item of reviewScopes(binding.taskId).flatMap((taskId) => evidence?.list({ runId: binding.runId, taskId }) ?? [])) {
+    scopeEvidence ??= reviewScopes(binding.taskId).flatMap((taskId) =>
+      evidence?.list({ runId: binding.runId, taskId, newest: {}, limit: 1_000 }) ?? []);
+    for (const item of scopeEvidence) {
       if (evidenceFactArtifactHashes(item.fact).includes(hash)) reads.push({ invocationKey, completedSequence, toolName: "artifact.read", evidenceId: item.id, artifactHash: hash });
     }
   };
-  for (const completed of events) {
-    if (completed.type !== "tool.completed" || completed.runId !== binding.runId || completed.sessionId !== binding.sessionId || !completed.result || completed.result.isError) continue;
-    // A replay-safe retry is a new actual invocation; never borrow its earlier actor.
-    const started = events.filter((e) => e.key === completed.key && e.fingerprint === completed.fingerprint && e.sequence < completed.sequence && (e.type === "tool.started" || e.type === "tool.retry_started")).sort((a, b) => b.sequence - a.sequence)[0];
-    if (!started || started.runId !== binding.runId || started.sessionId !== binding.sessionId || started.toolName !== completed.result.toolName || started.effect !== "none" || started.extensionId || started.outsideWorkspace || started.actor?.role !== "verifier" || started.actor.id !== binding.reviewerRuntimeId) continue;
-    const result = completed.result;
+  for (const { completed, started, result } of completedReviewerTools(ledger, binding, "none")) {
+    if (visibleRechecks && started.callId?.startsWith(VERDICT_RECHECK_PREFIX) && !visibleRechecks.has(started.callId)) continue;
     const values = result.content.filter((b) => b.type === "json").map((b) => b.value);
     const text = result.content.filter((b) => b.type === "text").map((b) => b.text);
     const base = { invocationKey: completed.key, completedSequence: completed.sequence };
@@ -199,18 +364,37 @@ export function captureArchitectEvidenceReads(
   binding: ArchitectEvidenceReadBinding,
   evidence?: EvidenceStore,
 ): ArchitectReadProof[] {
-  const events = ledger.listRun(binding.runId);
+  const events = ledger.listSession?.(binding.runId, binding.sessionId) ?? ledger.listRun(binding.runId);
   const proofs: ArchitectReadProof[] = [];
   const artifactReads = artifactReadTracker();
+  let taskEvidence: ReturnType<EvidenceStore["list"]> | undefined;
   const pushArtifactProof = (hash: string, invocationKey: string, completedSequence: number) => {
-    const owners = (evidence?.list({ runId: binding.runId, taskId: binding.taskId }) ?? [])
-      .filter((item) => evidenceFactArtifactHashes(item.fact).includes(hash));
+    taskEvidence ??= evidence?.list({ runId: binding.runId, taskId: binding.taskId, newest: {}, limit: 1_000 }) ?? [];
+    const owners = taskEvidence.filter((item) => evidenceFactArtifactHashes(item.fact).includes(hash));
     if (owners.length === 0) proofs.push({ toolName: "artifact.read", invocationKey, completedSequence, artifactHash: hash });
     for (const item of owners) proofs.push({ toolName: "artifact.read", invocationKey, completedSequence, evidenceId: item.id, artifactHash: hash });
   };
+  const startsByKeyFp = new Map<string, ToolLedgerEvent[]>();
+  for (const event of events) {
+    if (event.runId !== binding.runId || event.sessionId !== binding.sessionId) continue;
+    if (event.type === "tool.started" || event.type === "tool.retry_started") {
+      const k = `${event.key}\0${event.fingerprint}`;
+      const list = startsByKeyFp.get(k);
+      if (list) list.push(event);
+      else startsByKeyFp.set(k, [event]);
+    }
+  }
   for (const completed of events) {
     if (completed.type !== "tool.completed" || completed.runId !== binding.runId || completed.sessionId !== binding.sessionId || !completed.result || completed.result.isError) continue;
-    const started = events.filter((e) => e.key === completed.key && e.fingerprint === completed.fingerprint && e.sequence < completed.sequence && (e.type === "tool.started" || e.type === "tool.retry_started")).sort((a, b) => b.sequence - a.sequence)[0];
+    const candidates = startsByKeyFp.get(`${completed.key}\0${completed.fingerprint}`);
+    let started: ToolLedgerEvent | undefined;
+    if (candidates) {
+      for (const candidate of candidates) {
+        if (candidate.sequence < completed.sequence && (!started || candidate.sequence > started.sequence)) {
+          started = candidate;
+        }
+      }
+    }
     if (!started || started.runId !== binding.runId || started.sessionId !== binding.sessionId || started.toolName !== completed.result.toolName || started.effect !== "none" || started.extensionId || started.outsideWorkspace || started.actor?.role !== "architect" || started.actor.id !== binding.actorId) continue;
     const result = completed.result;
     const values = result.content.filter((b) => b.type === "json").map((b) => b.value);

@@ -2981,9 +2981,15 @@ test("close waits for an in-flight automatic handoff before closing resources", 
   let handoffCalls = 0;
   let cleanupCalls = 0;
   let closedCalls = 0;
+  const reported: Array<{ result: string; projection: SchedulerProjection }> = [];
+  const errors: unknown[] = [];
   let projection: SchedulerProjection = fakeRuntime("run_1").projection();
   const manager = new NativeBuildManager({
     specs: new SqliteBuildSpecStore(join(root, "builds.sqlite")),
+    onPumpResult: (_runId, result, state) => {
+      reported.push({ result: result.status, projection: state });
+    },
+    onPumpError: (_runId, error) => errors.push(error),
     createRuntime: async () => ({
       ...handleProjections("run_1"),
       runtime: {
@@ -3024,6 +3030,7 @@ test("close waits for an in-flight automatic handoff before closing resources", 
     manager.activate("run_1");
     await pumpStarted;
     const closing = manager.close();
+    assert.throws(() => manager.projection("run_1"), /manager is closed/i);
     releasePump();
     await closing;
 
@@ -3031,6 +3038,8 @@ test("close waits for an in-flight automatic handoff before closing resources", 
     assert.equal(cleanupCalls, 1);
     assert.equal(closedCalls, 1);
     assert.equal(projection.status, "completed");
+    assert.deepEqual(reported, [{ result: "completed", projection }]);
+    assert.deepEqual(errors, []);
   } finally {
     releasePump();
     await manager.close();

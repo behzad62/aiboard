@@ -10,13 +10,14 @@ import { ProviderTransportError } from "../src/account-runner-model.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { CapabilityRegistry } from "../src/capability-registry.js";
 import { topDefectClasses } from "../src/defect-history.js";
-import { captureGitBaseline } from "./support/git-fixture.js";
-import { buildWorkerSystemPrompt, recoverableWorkerSuspension, workerContinuationMessages, shouldFailoverWorkerFailure, shouldAutoContinueWorker, workerModelAttribution, guidanceOutcomeFromProjection } from "../src/native-worker-driver.js";
+import { captureGitBaseline, fixtureGitContext } from "./support/git-fixture.js";
+import { buildWorkerSystemPrompt, recoverableWorkerSuspension, workerContinuationMessages, shouldFailoverWorkerFailure, shouldAutoContinueWorker, workerModelAttribution, guidanceOutcomeFromProjection, selectRelevantWorkerGuidance } from "../src/native-worker-driver.js";
 import { NativeWorkerDriver } from "./support/git-fixture.js";
 import { rankSkillsForTask } from "../src/skill-routing.js";
 import type { SkillMetadata } from "../src/skill-catalog.js";
 import { ProviderHealthRegistry } from "../src/provider-health.js";
 import { RuntimeRouter, type AgentRuntimeCandidate } from "../src/runtime-router.js";
+import type { GuidanceProjection, SchedulerEvent } from "../src/scheduler-store.js";
 import { SkillCatalog } from "../src/skill-catalog.js";
 import { SqliteAgentSessionStore } from "../src/sqlite-agent-session-store.js";
 import { SqliteContextManifestStore } from "../src/sqlite-context-manifest-store.js";
@@ -316,8 +317,8 @@ test("native worker proves its managed-process stop before an outcome counts, an
     const closes: unknown[] = [];
     let workerStopFailures = 2;
     const workerSession = resolveWorkerSessionId("run_1", "task_a", 1, "worker_task_a_1");
-    const subagentRecord = { processId: "proc_sub", runId: "run_1", status: "running", sessionId: `${workerSession}:subagent:call_9`, actor: { role: "subagent", id: "worker_task_a_1:call_9" } };
-    const otherAttemptRecord = { ...subagentRecord, processId: "proc_other", sessionId: "other-session:subagent:call_9", actor: { role: "subagent", id: "worker_task_b_1:call_9" } };
+    const subagentRecord = { processId: "proc_sub", runId: "run_1", status: "running", sessionId: `${workerSession}:subagent:call_9`, actor: { role: "subagent" as const, id: "worker_task_a_1:call_9" } };
+    const otherAttemptRecord = { ...subagentRecord, processId: "proc_other", sessionId: "other-session:subagent:call_9", actor: { ...subagentRecord.actor, id: "worker_task_b_1:call_9" } };
     const managedProcesses = {
       closeAgent: async (owner: { actor: { role: string } }) => {
         closes.push(owner);
@@ -325,7 +326,8 @@ test("native worker proves its managed-process stop before an outcome counts, an
           throw Object.assign(new Error("Shared managed cleanup did not prove release."), { code: "process_cleanup_unverified" });
         }
       },
-      listRun: async () => [subagentRecord, otherAttemptRecord],
+      listRun: async (runId: string, options: Parameters<ManagedProcessService["listRun"]>[1]) =>
+        [subagentRecord, otherAttemptRecord].filter(record => record.runId === runId && (options?.ownerFilter?.(record) ?? true)),
     } as unknown as ManagedProcessService;
     const driverOptions = {
       schedulerStore: scheduler,
@@ -496,7 +498,7 @@ test("worker requests resolve defect classes per turn from the live store", asyn
 });
 
 test("native worker fails over with the same session, context, tools, and evidence", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "aiboard-native-worker-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "aiboard-native-worker-")));
   const project = join(root, "project");
   const state = join(root, "state");
   mkdirSync(project);
@@ -600,6 +602,7 @@ test("native worker fails over with the same session, context, tools, and eviden
       },
     }]);
     const health = new ProviderHealthRegistry();
+    const execution = createTestOneShotCommandExecutor(t, { artifacts });
     const driver = new NativeWorkerDriver({
       schedulerStore: scheduler,
       router: new RuntimeRouter({ candidates, health }),
@@ -625,7 +628,11 @@ test("native worker fails over with the same session, context, tools, and eviden
       projectId: "project_1",
       projectRoot: project,
       capabilityRegistry,
-      execution: createTestOneShotCommandExecutor(t, { artifacts }),
+      execution,
+      git: {
+        ...fixtureGitContext("full", execution),
+        workingTreeForCall: (_context, cwd) => captureWorkingTreeIdentity(cwd, join(state, "tree-index"), runGit),
+      },
       providerRetryRuntime: {
         now: () => 0,
         random: () => 0.5,
@@ -905,6 +912,34 @@ test("every worker attempt records one context manifest bound to task, attempt, 
     memory = new SqliteProjectMemoryStore(join(state, "memory.sqlite"));
     contextManifests = new SqliteContextManifestStore(join(state, "context-manifests.sqlite"));
     seedRunningTask(scheduler);
+    const recordedEvidenceIds: string[] = [];
+    for (let index = 0; index <= 100; index++) {
+      const record = evidence.record({
+        runId: "run_1",
+        taskId: "task_a",
+        actor: { role: "worker", id: "worker_task_a_1" },
+        ...(index >= 99 ? { attempt: 1 } : {}),
+        createdAt: "2026-07-12T00:01:05.000Z",
+        idempotencyKey: `context-check:${index}`,
+        fact: {
+          kind: "command",
+          label: `Check ${index}`,
+          command: "node",
+          args: ["--test"],
+          cwd: workspace.path,
+          startedAt: "2026-07-12T00:00:00.000Z",
+          finishedAt: index === 99 ? "2026-07-12T00:01:01.000Z" : "2026-07-12T00:00:01.000Z",
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          cancelled: false,
+          outputTruncated: false,
+          stdoutArtifactHash: emptyArtifactHash(),
+          stderrArtifactHash: emptyArtifactHash(),
+        },
+      });
+      recordedEvidenceIds.push(record.id);
+    }
     const candidate: AgentRuntimeCandidate = {
       runtimeId: "primary:code",
       providerId: "primary",
@@ -957,6 +992,13 @@ test("every worker attempt records one context manifest bound to task, attempt, 
     assert.equal(manifest.attempt, 1);
     assert.equal(manifest.repositoryRevision, baseline.revision);
     assert.equal(manifest.packArtifactHash, undefined);
+    const evidenceSections = manifest.sections.filter((section) => section.kind === "evidence");
+    assert.deepEqual(evidenceSections.slice(0, 2).map((section) => section.id), [
+      `evidence:${recordedEvidenceIds[99]}`,
+      `evidence:${recordedEvidenceIds[100]}`,
+    ]);
+    assert.ok(evidenceSections.every((section) => section.id !== `evidence:${recordedEvidenceIds[0]}`));
+    assert.equal(evidence.getByIds({ runId: "run_1", taskId: "task_a", ids: [recordedEvidenceIds[0]!] }).length, 1);
   } finally {
     contextManifests?.close();
     sessions?.close();
@@ -1346,6 +1388,7 @@ test("buildWorkerPriorReviewFeedback surfaces Architect rejection findings, open
         requiredCapabilities: [],
         attempt: 2,
         workspaceBaselineRevision: baseline,
+        acceptanceCriteria: [{ id: "C2", text: "Use production Git context." }, { id: "C3", text: "Read output without process.run." }],
       },
     },
     reviews: {
@@ -1382,7 +1425,12 @@ test("buildWorkerPriorReviewFeedback surfaces Architect rejection findings, open
       reviews: {
         "T-SB1": {
           submissionAttempt: 1,
-          runnerScope: { taskRevision: priorCommit },
+          stage: "completed",
+          runnerScope: { taskRevision: priorCommit, findings: [] },
+          findings: [{ id: "git-owner", severity: "blocking", claim: "Check the fallback Git context.", location: "src/git.ts:42",
+            evidenceRefs: ["git-fixture-evidence"], repairProof: { criterionId: "C2", check: "Run the production Git context test.", expected: "Git runs through the production owner." } }],
+          claims: [{ id: "claim:C3", text: "Read output without process.run.", evidenceIds: ["output-evidence"] }],
+          claimVerdicts: [{ claimId: "claim:C3", claim: "Read output without process.run.", status: "unverified", rationale: "Confirm the fallback is absent." }],
         },
       },
       reviewHistory: {},
@@ -1444,6 +1492,11 @@ test("buildWorkerPriorReviewFeedback surfaces Architect rejection findings, open
   assert.match(pack.text, new RegExp(priorCommit));
   assert.match(pack.text, /Rejected for repair: C2 and C3 gaps remain/);
   assert.match(pack.text, /fixtureGitContext/);
+  assert.match(pack.text, /\[git-owner \| C2 \| src\/git\.ts:42\] Check: Run the production Git context test\./);
+  assert.match(pack.text, /Expected: Git runs through the production owner\./);
+  assert.match(pack.text, /Prior evidence to inspect: git-fixture-evidence/);
+  assert.match(pack.text, /\[claim:C3 \| C3\] Check: Confirm the fallback is absent\./);
+  assert.match(pack.text, /Expected: Read output without process\.run\./);
   assert.match(pack.text, /delivery-review:T-SB1:C2/);
   assert.match(pack.text, /Architect repair approach \(sb1-a6-restore-tree\): Restore tree 14d47344/);
   assert.doesNotMatch(pack.text, /delivery-review:T-SB2:C1/);
@@ -1614,4 +1667,52 @@ test("in-flight worker resumes on a retired runtime when configured, or hands of
     memory?.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
+});
+
+test("worker guidance keeps current answers and exemptions alongside recent guidance", () => {
+  const projection = emptyProjectionForTest("run_1");
+  const answer = (requestId: string, text: string): GuidanceProjection => ({
+    requestId, taskId: "T1", status: "answered", version: 1, blocking: true,
+    question: "How should the worker proceed?", evidenceSequence: 1, answer: text,
+  });
+  projection.guidance = {
+    "g-old-1": answer("g-old-1", "Keep old commit 1111"),
+    "g-exempt": answer("g-exempt", "Use the evidence exemption for this attempt"),
+    "g-reconciled": answer("g-reconciled", "plan_reconciled:12"),
+    "g-recent-prior": answer("g-recent-prior", "Recent prior guidance"),
+    "g-current": answer("g-current", "Current attempt guidance"),
+  };
+  projection.staleEvidenceExemptions = {
+    T1: [{
+      taskId: "T1", attempt: 4, criterionId: "C1", evidenceId: "evidence_1",
+      rationale: "Previously verified", guidanceRequestId: "g-exempt",
+      authorizedBy: "architect", authorizedAt: "2026-12-09T00:00:00.000Z",
+    }],
+  };
+  const makeEvent = (sequence: number, type: SchedulerEvent["type"], payload: SchedulerEvent["payload"]): SchedulerEvent => ({
+    eventId: `ev-${sequence}`,
+    runId: "run_1",
+    sequence,
+    type,
+    occurredAt: "2026-12-09T00:00:00.000Z",
+    actor: { role: "runner", id: "runner" },
+    idempotencyKey: `k-${sequence}`,
+    payload,
+  });
+  const events = [
+    makeEvent(10, "guidance.answered", { requestId: "g-old-1" }),
+    makeEvent(15, "guidance.answered", { requestId: "g-exempt" }),
+    makeEvent(20, "review.decided", { taskId: "T1", decision: "rejected" }),
+    makeEvent(25, "guidance.answered", { requestId: "g-reconciled" }),
+    makeEvent(30, "guidance.answered", { requestId: "g-recent-prior" }),
+    makeEvent(40, "review.decided", { taskId: "T1", decision: "rejected" }),
+    makeEvent(50, "task.transitioned", { taskId: "T1", status: "assigned", patch: { attempt: 4 } }),
+    makeEvent(55, "guidance.answered", { requestId: "g-current" }),
+  ];
+
+  const selected = selectRelevantWorkerGuidance(events, projection, "T1", 4);
+  assert.deepEqual(
+    selected.map((item) => item.requestId),
+    ["g-recent-prior", "g-exempt", "g-current"],
+  );
 });

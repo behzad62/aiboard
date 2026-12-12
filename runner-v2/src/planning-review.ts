@@ -2019,7 +2019,7 @@ export class NativeCoverageReviewRuntime {
         await this.options.sessions.checkpoint(sessionId, checkpoint, this.clock());
       },
     };
-    let result = await runAgentLoop(loopOptions);
+    const result = await runAgentLoop(loopOptions);
     if (result.status === "verifier_expectations_recorded") {
       const recorded = this.options.authority.recordedObligations(request.runId, request.reviewId);
       if (!recorded || result.reviewId !== request.reviewId) {

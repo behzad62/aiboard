@@ -156,6 +156,30 @@ describe("CW5 loop: the stop, cases 2 and 3", { concurrency: CLI_RUNTIME_TEST_CO
     assert.equal(h.owners.has(OWNER), false);
   });
 
+  test("a cancel during the output read that observes the CLI exit pauses the attempt", async (t) => {
+    const h = await harness(t, "cancel-output");
+    const controller = new AbortController();
+    let stops = 0;
+    const launcher: CliProcessLauncher = {
+      async start() {
+        return {
+          processId: "proc",
+          async write() {},
+          async read() {
+            controller.abort();
+            return { stdout: claudeWorking(h), stderr: "", gap: false, exited: true, exitCode: null };
+          },
+        };
+      },
+      async stopOwner() { stops += 1; },
+    };
+    const result = await runCliWorkerAttempt(h.deps(launcher), h.input({ signal: controller.signal }));
+    assert.deepEqual(result, { type: "settled", outcome: { type: "paused", reason: "worker_cancelled" } });
+    assert.equal(records(h)[0]?.stoppedBy, "cancelled");
+    assert.equal(stops, 1);
+    assert.equal(h.owners.has(OWNER), false);
+  });
+
   test("case 3: a browser session that does not start is recorded, and the CLI runs without a browser", async (t) => {
     const h = await harness(t, "case3");
     const record = join(h.root, "fake", "run3.json");

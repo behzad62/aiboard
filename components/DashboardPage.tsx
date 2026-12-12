@@ -46,6 +46,7 @@ import type {
   Verbosity,
 } from "@/lib/db/schema";
 import { parseModelId, type ModelInfo } from "@/lib/providers/base";
+import { formatModelChoiceLabel } from "@/lib/providers/catalog";
 import {
   estimateDiscussionCost,
   estimateDiscussionCostUsd,
@@ -599,14 +600,18 @@ export default function DashboardPage() {
     : isBuild
       ? crew?.architect.modelId ?? ""
       : judgeModelId || effectiveSelectedModels[0] || "";
-  const leadName =
-    data?.enabledModels.find((model) => model.fullId === leadModelId)?.name ??
-    "No model";
+  const leadModel = data?.enabledModels.find((model) => model.fullId === leadModelId);
+  const leadName = leadModel
+    ? formatModelChoiceLabel(leadModel.fullId, leadModel.name)
+    : "No model";
   const modelCountLabel = `${effectiveSelectedModels.length} model${
     effectiveSelectedModels.length === 1 ? "" : "s"
   }`;
+  const reviewerModel = buildReviewerId
+    ? data?.enabledModels.find((model) => model.fullId === buildReviewerId)
+    : undefined;
   const reviewerName = buildReviewerId
-    ? data?.enabledModels.find((model) => model.fullId === buildReviewerId)?.name ?? buildReviewerId
+    ? formatModelChoiceLabel(buildReviewerId, reviewerModel?.name)
     : null;
   const optionsSummary = isBuild
     ? `Architect ${leadName} · ${reviewerName ? `reviewer ${reviewerName} · ` : ""}${buildWorkerCount === 0 ? "Architect implements" : `${buildWorkerCount} worker${
@@ -766,7 +771,7 @@ export default function DashboardPage() {
                       <SelectContent>
                         {compatibleJudgeOptions.map((model) => (
                           <SelectItem key={model.fullId} value={model.fullId}>
-                            {model.name}
+                            {formatModelChoiceLabel(model.fullId, model.name)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -895,7 +900,7 @@ export default function DashboardPage() {
                   <SelectContent>
                     {compatibleJudgeOptions.map((model) => (
                       <SelectItem key={model.fullId} value={model.fullId}>
-                        {model.name}
+                        {formatModelChoiceLabel(model.fullId, model.name)}
                       </SelectItem>
                     ))}
                   </SelectContent>

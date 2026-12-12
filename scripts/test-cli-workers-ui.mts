@@ -582,6 +582,8 @@ const ENTRIES: Partial<Record<"codex-cli" | "claude-code" | "agy", HomeCliWorker
     "the Runner undid those commits", "unit tests", "lint", "exit 1", "docs/project/plan.md", "Your project folder changed", "1,200 in"]) {
     assert.ok(card.includes(expected), `the card shows ${expected}`);
   }
+  const noCommitsReplaced = renderToStaticMarkup(createElement(CliAttemptCard, { attempt: { ...done, replacedCliCommits: undefined } }));
+  assert.match(noCommitsReplaced, /Commits replaced<\/dt><dd[^>]*>none<\/dd>/);
   const pending = renderToStaticMarkup(createElement(CliAttemptCard, { attempt: views[0]! }));
   assert.match(pending, /Not collected yet/);
   assert.match(pending, /could not be proven stopped yet/);

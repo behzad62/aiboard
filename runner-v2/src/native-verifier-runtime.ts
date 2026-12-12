@@ -1042,6 +1042,7 @@ export function createVerifierExpectationsBroker(
 }
 
 export function createInspectionTools(input: InspectionToolsInput): ToolBroker {
+  const deliveryReview = input.capabilityBroker === "delivery" || input.capabilityBroker === "delivery_commands";
   const broker = new ToolBroker({
     git: input.git, executionGrants: input.executionGrants,
     permissionProfile: "guarded",
@@ -1066,6 +1067,7 @@ export function createInspectionTools(input: InspectionToolsInput): ToolBroker {
           artifacts: input.artifacts,
           taskId: input.evidenceTaskId ?? "verifier",
           clock: input.clock,
+          ...(deliveryReview ? { inspectionPageSize: 12 } : {}),
         })
       : []),
   ];

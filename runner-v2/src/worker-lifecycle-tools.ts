@@ -87,7 +87,7 @@ export function createSubmitTaskTool(
     definition: {
       name: "submit_task",
       description:
-        "Declare the task ready for Architect review, commit the workspace, and submit a typed change set (you do not need to call git.commit first). Do not use for a blocked state or while fresh evidence shows a known acceptance failure; use ask_architect instead.",
+        "Declare the task ready for independent non-author delivery review and Architect acceptance, commit the workspace, and submit a typed change set (you do not need to call git.commit first). Use this — never ask_architect — to get completed work reviewed. Do not use for a blocked state or while fresh evidence shows a known acceptance failure; use ask_architect instead.",
       inputSchema: {
         type: "object",
         properties: {
@@ -300,7 +300,8 @@ function askArchitectTool(
   return {
     definition: {
       name: "ask_architect",
-      description: "Ask the Architect for task guidance, citing the latest durable evidence sequence",
+      description:
+        "Ask the Architect for task guidance when genuinely blocked on a design/scope decision or unexpected mechanical failure, citing the latest durable evidence sequence. Suspends this attempt without submitting — never use ask_architect to request a code review, independent review, or pre-check of finished work (call submit_task for review).",
       inputSchema: {
         type: "object",
         properties: {

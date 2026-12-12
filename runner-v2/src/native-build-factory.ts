@@ -6,7 +6,7 @@ import { restoreWorkingTreeForRunner, workingTreeForRunner } from "./command-evi
 import { projectPlanningReadiness, buildPlanningExportDocument } from "./planning-controls.js";
 import { openProvenSnapshotLinks } from "./proven-snapshot-links.js";
 import { inspectTestIntegrityPin } from "./test-integrity-profile.js";
-import { testIntegrityPinDigest, testIntegrityProfileFindings } from "./test-integrity.js";
+import { compareTestIntegrityProfiles, testIntegrityPinDigest, testIntegrityProfileFindings, type TestIntegrityPin } from "./test-integrity.js";
 import { explicitStartBlocked } from "./scheduler-store.js";
 import { createExecutionHostLspTransportFactory, cleanupRecoveredLspTransports } from "./execution-host-lsp-transport.js";
 import { createWindowsJobProcessHost, windowsBirthHelperDirectory } from "./windows-job-process-host.js";
@@ -55,6 +55,7 @@ import { ArtifactReachabilityGuard } from "./artifact-reachability.js";
 import { CapabilityRegistry } from "./capability-registry.js";
 import {
   BuildRuntime,
+  withRuntimeSelectionSequences,
   type FinalVerificationCheckDriver,
   type FlakyIsolationDriver,
   type IndependentVerifierDriver,
@@ -1536,6 +1537,7 @@ export class NativeBuildFactory {
       projectRoot: this.options.projectRoot,
       canonicalProjectRoot: integrationManager.path,
       objective: spec.objective,
+      inspectReviewTestIntegrity,
       runPolicy: spec.runPolicy,
       capabilityRegistry: runCapabilities.registry,
       language: runCapabilities.language,
@@ -1926,10 +1928,48 @@ export class NativeBuildFactory {
       });
     };
     const deliveryGit = requireGitRunner(gitContext).lifecycle("verification").run;
+    const reviewedProfilePins = new Map<string, TestIntegrityPin>();
+    const reviewProfilePin = async (revision: string): Promise<TestIntegrityPin> => {
+      const cached = reviewedProfilePins.get(revision);
+      if (cached) return cached;
+      const workspace = await deliveryReviewWorkspace.create(revision);
+      let pin: TestIntegrityPin;
+      try {
+        const profile = await inspectFinalVerificationExecutionProfile({ repositoryRoot: workspace.path, targetRevision: revision, execute: deliveryGit });
+        pin = await inspectTestIntegrityPin({ git: deliveryGit, repositoryRoot: workspace.path, revision,
+          commands: projectCheckCommandsForCategory(profile, "tests") ?? profile.commands.tests ?? [] });
+      } finally {
+        await deliveryReviewWorkspace.cleanup();
+      }
+      if (reviewedProfilePins.size >= 6) reviewedProfilePins.delete(reviewedProfilePins.keys().next().value!);
+      reviewedProfilePins.set(revision, pin);
+      return pin;
+    };
+    async function inspectReviewTestIntegrity(input: { baselineRevision: string; taskRevision: string }, projection: SchedulerProjection) {
+      const baseline = projection.testIntegrity?.baseline;
+      if (!baseline) return undefined;
+      const candidatePin = await reviewProfilePin(input.taskRevision);
+      const findings = testIntegrityProfileFindings(baseline.pin, candidatePin);
+      let comparison: ReturnType<typeof compareTestIntegrityProfiles> | undefined;
+      if (findings.length && input.baselineRevision !== baseline.pin.revision) {
+        // An unavailable starting pin grants no attribution. The exact candidate
+        // comparison still reaches the reviewer and the integrated gate still runs.
+        try {
+          const starting = await reviewProfilePin(input.baselineRevision);
+          comparison = compareTestIntegrityProfiles(baseline.pin, starting, candidatePin);
+        } catch {
+          comparison = undefined;
+        }
+      }
+      return { baselinePinDigest: baseline.pinDigest, candidatePinDigest: testIntegrityPinDigest(candidatePin),
+        baselineKind: baseline.kind, ...(baseline.kind === "executed_report" ? { baselineExecuted: baseline.executed } : {}),
+        baselineRevision: baseline.pin.revision, findings, ...(comparison ? { comparison } : {}) };
+    }
     // VF2: checks look their tools up on the PATH of the same ambient source the
     // audited executor gives children; a tool it does not find is not run, never failed.
+    const deliveryEnvironment = () => this.options.executionHost?.filteredEnvironmentSource() ?? snapshotNativeBuildAmbientEnvironment();
     const checkToolLookup = createCheckToolLookup({
-      environment: () => this.options.executionHost?.filteredEnvironmentSource() ?? snapshotNativeBuildAmbientEnvironment(),
+      environment: deliveryEnvironment,
       // VF4b: the owner's PATH folders, exactly where the run binding gets them (bindRun above), so
       // the lookup searches what the launch searches: playwright-cli-session for a run that browses.
       ...(this.options.executionHost && this.options.playwrightCli
@@ -1939,7 +1979,7 @@ export class NativeBuildFactory {
     // The same ambient source the audited executor uses for children, so the
     // project's own NODE_OPTIONS is kept when the reporter flags are added.
     const deliveryNodeOptions = () => {
-      const source = this.options.executionHost?.filteredEnvironmentSource() ?? snapshotNativeBuildAmbientEnvironment();
+      const source = deliveryEnvironment();
       // Windows environment names are case-insensitive.
       const name = Object.keys(source).find((key) => key.toUpperCase() === "NODE_OPTIONS");
       return name ? source[name] : undefined;
@@ -1965,21 +2005,8 @@ export class NativeBuildFactory {
         const inputs = await peekDeliverableReviewInputs({ task, projection });
         const resolved = resolveReviewContract(projection, task);
         const fresh = rebuildSchedulerProjection(schedulerStore.readRun(spec.runId));
-        if (fresh.testIntegrity?.baseline) {
-          const baseline = fresh.testIntegrity.baseline;
-          const candidateWorkspace = await deliveryReviewWorkspace.create(inputs.taskRevision);
-          const candidatePin = await (async () => {
-            try {
-              const candidateProfile = await inspectFinalVerificationExecutionProfile({ repositoryRoot: candidateWorkspace.path, targetRevision: inputs.taskRevision, execute: deliveryGit });
-              return await inspectTestIntegrityPin({ git: deliveryGit, repositoryRoot: candidateWorkspace.path,
-                revision: inputs.taskRevision, commands: projectCheckCommandsForCategory(candidateProfile, "tests") ?? candidateProfile.commands.tests ?? [] });
-            } finally { await deliveryReviewWorkspace.cleanup(); }
-          })();
-          inputs.testIntegrityReference = { planRevisionId: resolved.ref.revisionId, planDigest: resolved.ref.digest,
-            baselinePinDigest: baseline.pinDigest, candidatePinDigest: testIntegrityPinDigest(candidatePin),
-            baselineKind: baseline.kind, ...(baseline.kind === "executed_report" ? { baselineExecuted: baseline.executed } : {}), baselineRevision: baseline.pin.revision,
-            findings: testIntegrityProfileFindings(baseline.pin, candidatePin) };
-        }
+        const integrity = await inspectReviewTestIntegrity(inputs, fresh);
+        if (integrity) inputs.testIntegrityReference = { ...integrity, planRevisionId: resolved.ref.revisionId, planDigest: resolved.ref.digest };
         return inputs;
       },
       peekInputs: async ({ task, projection }) => peekDeliverableReviewInputs({ task, projection }),
@@ -2058,6 +2085,7 @@ export class NativeBuildFactory {
         reviewWorkspace: deliveryReviewWorkspace,
         probeFileSystem: deliveryProbeFileSystem,
         ambientNodeOptions: deliveryNodeOptions,
+        checkpointEnvironment: deliveryEnvironment,
         toolLookup: checkToolLookup,
       }),
       budgetLedger,
@@ -2885,7 +2913,7 @@ export class NativeBuildFactory {
             })
           : undefined;
         const observedBudget = budgetLedger.readonlySnapshot(spec.runId);
-        const recentEvidence = evidenceStore.list({ runId: spec.runId, limit: 1_000 });
+        const recentEvidence = evidenceStore.list({ runId: spec.runId, newest: {}, limit: 1_000 });
         return {
           runId: spec.runId,
           taskDecomposition: projectTaskDecompositionObservability(
@@ -2900,7 +2928,7 @@ export class NativeBuildFactory {
             this.liveMemoryStore().events(spec.projectId)
           ).values()],
           skills: await skillCatalog.discover(),
-          processes: (await this.liveManagedProcesses().listRun(spec.runId)).slice(-100).map(
+          processes: (await this.liveManagedProcesses().listRun(spec.runId, { limit: 100 })).map(
             (process) => ({
               ...process,
               stdout: process.stdout.slice(-8 * 1024),
@@ -2970,12 +2998,12 @@ export class NativeBuildFactory {
         }),
       usage: computeUsage,
       projectionJson: () => {
-        const snap = schedulerStore.readRunSnapshot?.(spec.runId);
-        const projection = snap?.projection ?? runtime.projection();
+        const { events, projection } = schedulerStore.readRunSnapshot(spec.runId);
+        if (!projection) return Buffer.from(JSON.stringify(runtime.projection()), "utf8");
         if (cachedProjectionJson && cachedProjectionJson.projection === projection) {
           return cachedProjectionJson.body;
         }
-        const body = Buffer.from(JSON.stringify(projection), "utf8");
+        const body = Buffer.from(JSON.stringify(withRuntimeSelectionSequences(projection, events)), "utf8");
         cachedProjectionJson = { projection, body };
         return body;
       },
@@ -3545,7 +3573,7 @@ export class NativeBuildFactory {
           const observedBudget = historicalUsage();
           const recentEvidence = evidenceProvenance() === "unavailable"
             ? []
-            : evidenceStore!.list({ runId: spec.runId, limit: 1_000 });
+            : evidenceStore!.list({ runId: spec.runId, newest: {}, limit: 1_000 });
           return {
             runId: spec.runId,
             ...(schedulerStore ? {

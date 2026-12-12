@@ -13,9 +13,19 @@ const HASH_PATTERN = /[a-f0-9]{64}/g;
 const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "binary");
 const DEFAULT_MAX_FILES = 250_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
-// Project checkouts hold project files, not Runner records. The verification checkouts were scanned
-// too, and npm workspace links in their node_modules failed every startup cleanup (tunnel run).
-const EXCLUDED_ROOTS = new Set(["artifacts", "dep-cache", "integration", "workspaces", "verification-workspaces", "verifier-workspaces"]);
+// Project checkouts, Git stat-cache baselines, and raw child-process job logs hold no Runner
+// artifact references. The verification checkouts were scanned too, and npm workspace links in
+// their node_modules failed every startup cleanup (tunnel run).
+const EXCLUDED_ROOTS = new Set([
+  "artifacts",
+  "dep-cache",
+  "git-baselines",
+  "integration",
+  "managed-processes-job-host",
+  "workspaces",
+  "verification-workspaces",
+  "verifier-workspaces",
+]);
 const NON_LIVE_SESSION_TABLES = new Set([
   "agent_artifact_cleanup",
   "agent_compacted_checkpoint_idempotency",
@@ -92,8 +102,15 @@ export class ArtifactReachabilityGuard {
 
   private async scanReachableArtifacts(): Promise<Set<string>> {
     const roots = new Set<string>();
+    const existing = typeof this.artifacts.listPayloadHashes === "function"
+      ? await this.artifacts.listPayloadHashes()
+      : undefined;
     const files = await this.durableFiles();
     let totalBytes = 0;
+    const chargeBytes = (bytes: number): void => {
+      totalBytes += bytes;
+      if (totalBytes > this.maxBytes) throw new Error("Artifact scan byte limit exceeded.");
+    };
     for (const path of files) {
       let details;
       try {
@@ -103,16 +120,15 @@ export class ArtifactReachabilityGuard {
         if ((error as NodeJS.ErrnoException).code === "ENOENT" && isCompanionSqliteFile(path)) continue;
         throw error;
       }
-      totalBytes += details.size;
-      if (totalBytes > this.maxBytes) throw new Error("Artifact scan byte limit exceeded.");
       if (
         isCompanionSqliteFile(path) &&
         await pathExists(sqliteMainPath(path))
       ) continue;
       if (await isSqliteDatabase(path)) {
-        collectSqliteHashes(path, roots);
+        collectSqliteHashes(path, roots, existing, () => chargeBytes(details.size));
       } else {
-        await collectFileHashes(path, roots);
+        chargeBytes(details.size);
+        await collectFileHashes(path, roots, existing);
       }
     }
 
@@ -135,7 +151,7 @@ export class ArtifactReachabilityGuard {
         throw new Error("Artifact graph byte limit exceeded.");
       }
       for (const nested of hashesIn(bytes)) {
-        if (!reachable.has(nested)) queue.push(nested);
+        if (!reachable.has(nested) && (!existing || existing.has(nested))) queue.push(nested);
       }
     }
     return reachable;
@@ -218,37 +234,73 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-function collectSqliteHashes(path: string, hashes: Set<string>): void {
+function collectSqliteHashes(
+  path: string,
+  hashes: Set<string>,
+  existing: ReadonlySet<string> | undefined,
+  chargeBytes: () => void,
+): void {
   try {
-    collectOpenSqliteHashes(new DatabaseSync(sqliteDatabaseLocation(path), { readOnly: true }), hashes);
+    collectOpenSqliteHashes(
+      new DatabaseSync(sqliteDatabaseLocation(path), { readOnly: true }),
+      hashes,
+      existing,
+      chargeBytes,
+    );
   } catch (error) {
     // A database a killed process left mid-transaction has a hot journal, and only a writable
     // connection may roll it back; read-only it fails with "attempt to write a readonly database",
     // and a job-host fence lock nobody reopens failed every startup cleanup (tunnel run). The scan
     // runs quiescent, so recovering here is what the next normal open would do anyway.
     if (!/readonly database/i.test(error instanceof Error ? error.message : String(error))) throw error;
-    collectOpenSqliteHashes(new DatabaseSync(sqliteDatabaseLocation(path)), hashes);
+    collectOpenSqliteHashes(
+      new DatabaseSync(sqliteDatabaseLocation(path)),
+      hashes,
+      existing,
+      chargeBytes,
+    );
   }
 }
 
-function collectOpenSqliteHashes(database: DatabaseSync, hashes: Set<string>): void {
+function collectOpenSqliteHashes(
+  database: DatabaseSync,
+  hashes: Set<string>,
+  existing: ReadonlySet<string> | undefined,
+  chargeBytes: () => void,
+): void {
   try {
     const tables = database.prepare(
       `SELECT name FROM sqlite_schema
        WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
        ORDER BY name`
     ).all() as Array<{ name: string }>;
-    const runnerSessionStore = isRunnerSessionStore(database, tables.map(({ name }) => name));
-    for (const { name } of tables) {
+    const tableNames = tables.map(({ name }) => name);
+    // DurableSubprocessRecord stores process lifecycle/output tails and HMAC digests, never
+    // ArtifactStore hashes; skipping a schema-verified subprocess store avoids scanning multi-GB
+    // process history and blowing the scan byte cap on every startup.
+    if (isRunnerSubprocessStore(database, tableNames)) return;
+    chargeBytes();
+    const runnerSessionStore = isRunnerSessionStore(database, tableNames);
+    for (const name of tableNames) {
       if (runnerSessionStore && NON_LIVE_SESSION_TABLES.has(name)) continue;
       const statement = database.prepare(`SELECT * FROM ${quoteIdentifier(name)}`);
       for (const row of statement.iterate() as Iterable<Record<string, unknown>>) {
-        for (const value of Object.values(row)) collectValueHashes(value, hashes);
+        for (const value of Object.values(row)) collectValueHashes(value, hashes, existing);
       }
     }
   } finally {
     database.close();
   }
+}
+
+function isRunnerSubprocessStore(database: DatabaseSync, tables: readonly string[]): boolean {
+  if (tables.length !== 1 || tables[0] !== "durable_processes") return false;
+  const required = ["invocation_id", "revision", "record_json", "integrity"];
+  const columns = new Set(
+    (database.prepare(`PRAGMA table_info("durable_processes")`).all() as Array<{ name: string }>)
+      .map(({ name }) => name)
+  );
+  return columns.size === required.length && required.every((column) => columns.has(column));
 }
 
 function isRunnerSessionStore(database: DatabaseSync, tables: readonly string[]): boolean {
@@ -294,22 +346,36 @@ function isRunnerSessionStore(database: DatabaseSync, tables: readonly string[])
   return true;
 }
 
-function collectValueHashes(value: unknown, hashes: Set<string>): void {
+function collectValueHashes(
+  value: unknown,
+  hashes: Set<string>,
+  existing?: ReadonlySet<string>,
+): void {
   if (typeof value === "string") {
     if (value.length < 64) return;
-    for (const match of value.matchAll(HASH_PATTERN)) hashes.add(match[0]);
+    for (const match of value.matchAll(HASH_PATTERN)) {
+      if (!existing || existing.has(match[0])) hashes.add(match[0]);
+    }
   } else if (value instanceof Uint8Array) {
     if (value.byteLength < 64) return;
-    for (const hash of hashesIn(Buffer.from(value))) hashes.add(hash);
+    for (const hash of hashesIn(Buffer.from(value))) {
+      if (!existing || existing.has(hash)) hashes.add(hash);
+    }
   }
 }
 
-async function collectFileHashes(path: string, hashes: Set<string>): Promise<void> {
+async function collectFileHashes(
+  path: string,
+  hashes: Set<string>,
+  existing?: ReadonlySet<string>,
+): Promise<void> {
   const stream = createReadStream(path, { highWaterMark: 64 * 1024 });
   let carry = Buffer.alloc(0);
   for await (const chunk of stream) {
     const bytes = Buffer.concat([carry, Buffer.from(chunk)]);
-    for (const hash of hashesIn(bytes)) hashes.add(hash);
+    for (const hash of hashesIn(bytes)) {
+      if (!existing || existing.has(hash)) hashes.add(hash);
+    }
     carry = bytes.subarray(Math.max(0, bytes.length - 63));
   }
 }

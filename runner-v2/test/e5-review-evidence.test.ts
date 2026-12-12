@@ -52,11 +52,94 @@ import { SqliteEvidenceStore } from "../src/sqlite-evidence-store.js";
 import { createFilesystemTools } from "../src/filesystem-tools.js";
 import { createArtifactTools } from "../src/artifact-tools.js";
 import { createEvidenceTools } from "../src/evidence-tools.js";
+import type { CommandEvidenceFact } from "../src/evidence-store.js";
+import { createInspectionTools } from "../src/native-verifier-runtime.js";
 import { ToolBroker } from "../src/tool-broker.js";
-import { captureReviewReads, validateCitations, validateReadCapture, type ReviewReadCapture } from "../src/review-evidence.js";
+import { captureReviewReads, reviewCommandEvidenceForVerdict, reviewCommandsForRetry, reviewReadsForVerdict, validateCitations, validateReadCapture, type ReviewReadCapture } from "../src/review-evidence.js";
 import { openBlockingFindings } from "../src/delivery-acceptance.js";
 
 const binding = {runId: "e5-proof", taskId: "T1", reviewId: "review_T1", changeSetId: "changeset_T1", submissionAttempt: 1, reviewerRuntimeId: "rev:reviewer", reviewerModelIdentity: "reviewer", sessionId: "verdict-session"};
+
+test("only exact findings-session reads can be rechecked, and omitted rechecks grant no citations", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e5-recheck-"));
+  const ledger = new SqliteToolLedger(join(root, "tools.sqlite"));
+  const broker = new ToolBroker({ permissionProfile: "guarded", workspacePath: root, ledger });
+  for (const tool of createFilesystemTools()) broker.register(tool);
+  writeFileSync(join(root, "changed.txt"), "one\ntwo\n");
+  writeFileSync(join(root, "outside-scope.txt"), "other\n");
+  const findings = { ...binding, sessionId: "findings-session" };
+  const context = (sessionId: string, actorId = binding.reviewerRuntimeId) => ({ runId: binding.runId, sessionId, actor: { role: "verifier" as const, id: actorId } });
+  try {
+    const read = { type: "tool_call" as const, callId: "lines-1", name: "fs.read", arguments: { path: "changed.txt", startLine: 1, endLine: 1 } };
+    await broker.invoke(read, context(findings.sessionId));
+    await broker.invoke({ ...read, callId: "lines-1-again" }, context(findings.sessionId));
+    await broker.invoke({ ...read, callId: "wrong-runtime", arguments: { path: "changed.txt", startLine: 2, endLine: 2 } }, context(findings.sessionId, "foreign"));
+    await broker.invoke({ ...read, callId: "wrong-session", arguments: { path: "changed.txt", startLine: 2, endLine: 2 } }, context(`${findings.sessionId}-retry`));
+    await broker.invoke({ ...read, callId: "out-of-scope", arguments: { path: "outside-scope.txt" } }, context(findings.sessionId));
+    const selected = reviewReadsForVerdict(ledger, findings, new Set(), new Set(["changed.txt"]));
+    assert.equal(selected.length, 1);
+    assert.deepEqual(selected[0]!.call.arguments, read.arguments);
+    assert.deepEqual(captureReviewReads(ledger, binding).reads, [], "a findings receipt alone authorizes nothing");
+    const repeated = await broker.invoke(selected[0]!.call, context(binding.sessionId));
+    assert.deepEqual(repeated.content, selected[0]!.content);
+    assert.deepEqual(reviewReadsForVerdict(ledger, binding, new Set(), new Set(["changed.txt"])), [], "automatic rechecks do not seed later retries");
+    assert.deepEqual(captureReviewReads(ledger, binding, undefined, new Set()).reads, []);
+    const capture = captureReviewReads(ledger, binding, undefined, new Set([selected[0]!.call.callId]));
+    assert.deepEqual(validateCitations([{ path: "changed.txt", line: 1 }], capture), [{ path: "changed.txt", line: 1 }]);
+    assert.throws(() => validateCitations([{ path: "changed.txt", line: 2 }], capture), /not read/);
+  } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a findings retry can inspect settled commands from its own prior session and exact submitted tree", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e5-findings-commands-"));
+  const ledger = new SqliteToolLedger(join(root, "tools.sqlite"));
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  const evidence = new SqliteEvidenceStore(join(root, "evidence.sqlite"));
+  const findings = { ...binding, sessionId: "findings-session" };
+  const taskId = `delivery:${findings.taskId}`;
+  const headTree = "a".repeat(40);
+  const date = initial.occurredAt;
+  try {
+    const output = await artifacts.put(Buffer.from("command output\n"), "text/plain");
+    const fact: CommandEvidenceFact = {
+      kind: "command", label: "recovery tests", command: "node", args: ["--test", "--test-name-pattern=preserves a known edit", "recovery.test.ts"], cwd: root,
+      startedAt: date, finishedAt: date, exitCode: 0, signal: null, timedOut: false, cancelled: false,
+      outputTruncated: false, cleanup: { state: "verified_empty", verifiedAt: date },
+      workingTreeIdentity: { status: "known", treeId: headTree }, stdoutArtifactHash: output.hash, stderrArtifactHash: output.hash,
+    };
+    function recordCommand(callId: string, changes: Partial<CommandEvidenceFact> = {},
+      sessionId = findings.sessionId, reviewerRuntimeId = findings.reviewerRuntimeId) {
+      const actor = { role: "verifier" as const, id: reviewerRuntimeId };
+      const name = "run_evidence_command";
+      const key = `${findings.runId}\0${sessionId}\0${callId}`;
+      const fingerprint = toolInvocationFingerprint({ type: "tool_call", callId, name, arguments: { command: "node", args: changes.args ?? fact.args } });
+      ledger.begin({ key, fingerprint, callId, toolName: name, runId: findings.runId, sessionId,
+        replaySafe: false, effect: "external", access: { capability: "evidence.command" }, outsideWorkspace: false, actor, occurredAt: date });
+      const row = evidence.record({ runId: findings.runId, taskId, actor, fact: { ...fact, ...changes },
+        createdAt: date, idempotencyKey: `evidence:${sessionId}:${callId}` });
+      ledger.complete(key, fingerprint, { callId, toolName: name, isError: false, content: [{ type: "json", value: row }] }, date);
+      return row.id;
+    }
+    const passed = recordCommand("checked");
+    const interrupted = recordCommand("timed-out", { exitCode: null, timedOut: true });
+    recordCommand("wrong-tree", { workingTreeIdentity: { status: "known", treeId: "b".repeat(40) } });
+    recordCommand("unproven-cleanup", { cleanup: undefined });
+    recordCommand("missing-artifact", { stdoutArtifactHash: "c".repeat(64) });
+    recordCommand("wrong-session", {}, `${findings.sessionId}:retry1`);
+    recordCommand("wrong-reviewer", {}, findings.sessionId, "other-reviewer");
+    const commands = reviewCommandsForRetry(ledger, findings, evidence, artifacts, headTree);
+    assert.deepEqual(commands.map((command) => command.evidenceId), [passed, interrupted]);
+    assert.match(commands[0]!.summary, /exit 0/);
+    assert.equal(commands[0]!.requestedTestNamePattern, "preserves a known edit");
+    assert.match(commands[1]!.summary, /timed out/);
+    assert.equal(commands[1]!.requestedTestNamePattern, undefined);
+    assert.deepEqual(captureReviewReads(ledger, findings, evidence).reads, [], "command receipts alone do not grant read citations");
+  } finally {
+    ledger.close();
+    evidence.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("E5 real completed SQLite tool reads bound citations to returned ranges; failed, foreign, opaque and directory reads grant nothing", async () => {
   const root = mkdtempSync(join(tmpdir(), "e5-ledger-"));
@@ -262,4 +345,161 @@ test("E5 a review session scoped to delivery:<task> can inspect the worker's own
       { runId: binding.runId, sessionId: binding.sessionId, actor: { role: "verifier", id: binding.reviewerRuntimeId } });
     assert.equal(result.isError, false, JSON.stringify(result));
   } finally { evidence.close(); rmSync(root,{recursive:true,force:true}); }
+});
+
+test("a delivery review lists recent evidence and can page back through the same task and run", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e5-recent-evidence-"));
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  const evidence = new SqliteEvidenceStore(join(root, "evidence.sqlite"));
+  const ledger = new SqliteToolLedger(join(root, "tools.sqlite"));
+  const taskId = `delivery:${binding.taskId}`;
+  const actor = { role: "verifier" as const, id: binding.reviewerRuntimeId };
+  const broker = createInspectionTools({
+    workspacePath: root, artifacts, evidenceStore: evidence, evidenceTaskId: taskId,
+    runId: binding.runId, clock: () => initial.occurredAt, ledger,
+    capabilityRole: "verifier", capabilityBroker: "delivery",
+  });
+  let ordinal = 0;
+  const inspect = (args: Record<string, string>) => broker.invoke({
+    type: "tool_call", callId: `recent-${++ordinal}`, name: "inspect_evidence", arguments: args,
+  }, { runId: binding.runId, sessionId: binding.sessionId, actor });
+  try {
+    const out = await artifacts.put(Buffer.from("ok\n"), "text/plain");
+    const fact = {
+      kind: "command" as const, label: "check", command: "node", args: ["--test"], cwd: root,
+      startedAt: initial.occurredAt, finishedAt: initial.occurredAt, exitCode: 0, signal: null,
+      timedOut: false, cancelled: false, outputTruncated: false,
+      stdoutArtifactHash: out.hash, stderrArtifactHash: out.hash,
+    };
+    const record = (idempotencyKey: string, scope = taskId, runId = binding.runId) => evidence.record({
+      runId, taskId: scope, actor, fact, createdAt: initial.occurredAt, idempotencyKey,
+    });
+    const ids = Array.from({ length: 105 }, (_, i) => record(`check-${i}`).id);
+    const foreign = [record("other-task", "T2").id, record("other-run", taskId, "other").id];
+    const readIds = async (args: Record<string, string>): Promise<string[]> => {
+      const result = await inspect(args);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+      const rows = result.content.find((block) => block.type === "json")?.value;
+      assert.ok(Array.isArray(rows), "the evidence page stays inline");
+      return rows.map((row) => row.id);
+    };
+    const firstPage = await readIds({});
+    assert.deepEqual(firstPage, ids.slice(-12));
+    assert.deepEqual(await readIds({ beforeEvidenceId: firstPage[0]! }), ids.slice(-24, -12));
+    for (const beforeEvidenceId of foreign) {
+      assert.deepEqual(await readIds({ beforeEvidenceId }), []);
+    }
+    assert.equal((await inspect({ evidenceId: ids[0]!, beforeEvidenceId: firstPage[0]! })).isError, true);
+    assert.deepEqual(await readIds({ evidenceId: ids[0]! }), [ids[0]]);
+    const citations = [ids[0]!, ids.at(-1)!].map((evidenceId) => ({ evidenceId }));
+    assert.deepEqual(validateCitations(citations, captureReviewReads(ledger, binding, evidence)), citations);
+  } finally {
+    ledger.close();
+    evidence.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Fix 17: verdict rechecks keep real-sized reads up to 16 KB, carry Pass 2 command evidence, and artifact reads resolve past 100 evidence rows", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e5-fix17-review-"));
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  const evidence = new SqliteEvidenceStore(join(root, "evidence.sqlite"));
+  const ledger = new SqliteToolLedger(join(root, "tools.sqlite"));
+  const findings = { ...binding, sessionId: "findings-session-fix17" };
+  const taskId = `delivery:${findings.taskId}`;
+  const headTree = "f".repeat(40);
+  const date = initial.occurredAt;
+  const broker = new ToolBroker({ permissionProfile: "guarded", workspacePath: root, ledger, artifacts });
+  for (const tool of createFilesystemTools()) broker.register(tool);
+  for (const tool of createEvidenceTools({ store: evidence, artifacts, taskId })) broker.register(tool);
+  try {
+    // 1. A real-sized ~5 KB changed-file read (previously dropped by the 3,000 byte cap) is retained for Pass 3.
+    writeFileSync(join(root, "changed.ts"), Array.from({ length: 120 }, (_, i) => `export const line_${i} = "${"x".repeat(32)}";`).join("\n") + "\n");
+    const findingsCtx = { runId: findings.runId, sessionId: findings.sessionId, actor: { role: "verifier" as const, id: findings.reviewerRuntimeId } };
+    await broker.invoke({ type: "tool_call", callId: "read-5kb", name: "fs.read", arguments: { path: "changed.ts" } }, findingsCtx);
+    const reads = reviewReadsForVerdict(ledger, findings, new Set(), new Set(["changed.ts"]));
+    assert.equal(reads.length, 1);
+    assert.ok(reads[0]!.byteLength > 3_000 && reads[0]!.byteLength <= 16_000);
+
+    // 2. Pass 2's settled run_evidence_command records on exact headTree become inspect_evidence recheck candidates.
+    const out = await artifacts.put(Buffer.from("all tests passed\n"), "text/plain");
+    const fact: CommandEvidenceFact = {
+      kind: "command", label: "focused test", command: "node", args: ["--test", "focused.test.ts"], cwd: root,
+      startedAt: date, finishedAt: date, exitCode: 0, signal: null, timedOut: false, cancelled: false,
+      outputTruncated: false, cleanup: { state: "verified_empty", verifiedAt: date },
+      workingTreeIdentity: { status: "known", treeId: headTree }, stdoutArtifactHash: out.hash, stderrArtifactHash: out.hash,
+    };
+    const recordCmd = (callId: string, overrides: Partial<CommandEvidenceFact> = {}) => {
+      const actor = { role: "verifier" as const, id: findings.reviewerRuntimeId };
+      const key = `${findings.runId}\0${findings.sessionId}\0${callId}`;
+      const fp = toolInvocationFingerprint({ type: "tool_call", callId, name: "run_evidence_command", arguments: { command: "node", args: overrides.args ?? fact.args } });
+      ledger.begin({
+        key, fingerprint: fp, callId, toolName: "run_evidence_command", runId: findings.runId, sessionId: findings.sessionId,
+        replaySafe: false, effect: "external", access: { capability: "evidence.command" }, outsideWorkspace: false, actor, occurredAt: date,
+      });
+      const row = evidence.record({
+        runId: findings.runId, taskId, actor, fact: { ...fact, ...overrides },
+        createdAt: date, idempotencyKey: `evidence:${findings.sessionId}:${callId}`,
+      });
+      ledger.complete(key, fp, { callId, toolName: "run_evidence_command", isError: false, content: [{ type: "json", value: row }] }, date);
+      return row.id;
+    };
+    const goodId = recordCmd("cmd-good");
+    recordCmd("cmd-wrong-tree", { workingTreeIdentity: { status: "known", treeId: "0".repeat(40) } });
+    recordCmd("cmd-dirty-cleanup", { cleanup: { state: "pending" } });
+    const cmdRechecks = reviewCommandEvidenceForVerdict(ledger, findings, evidence, artifacts, headTree);
+    assert.deepEqual(cmdRechecks.map((item) => item.evidenceId), [goodId]);
+    assert.equal(cmdRechecks[0]!.call.name, "inspect_evidence");
+    assert.deepEqual(cmdRechecks[0]!.call.arguments, { taskId, evidenceId: goodId });
+
+    // 3. Past 100 evidence rows on a task, captureReviewReads and captureArchitectEvidenceReads still map artifact.read to evidenceId.
+    const fillerOut = await artifacts.put(Buffer.from("filler\n"), "text/plain");
+    for (let i = 0; i < 105; i += 1) {
+      evidence.record({
+        runId: binding.runId,
+        taskId: binding.taskId,
+        actor: { role: "worker", id: "worker-1" },
+        fact: { ...fact, stdoutArtifactHash: fillerOut.hash, stderrArtifactHash: fillerOut.hash },
+        createdAt: date,
+        idempotencyKey: `filler-${i}`,
+      });
+    }
+    const latestOut = await artifacts.put(Buffer.from("latest-106th-output\n"), "text/plain");
+    const latestRow = evidence.record({
+      runId: binding.runId,
+      taskId: binding.taskId,
+      actor: { role: "worker", id: "worker-1" },
+      fact: { ...fact, stdoutArtifactHash: latestOut.hash, stderrArtifactHash: fillerOut.hash },
+      createdAt: date,
+      idempotencyKey: "latest-106",
+    });
+    const verdictBroker = createInspectionTools({
+      workspacePath: root, artifacts, evidenceStore: evidence, evidenceTaskId: taskId,
+      runId: binding.runId, clock: () => date, ledger,
+      capabilityRole: "verifier", capabilityBroker: "delivery",
+    });
+    const artRead = await verdictBroker.invoke(
+      { type: "tool_call", callId: "read-106", name: "artifact.read", arguments: { hash: latestOut.hash } },
+      { runId: binding.runId, sessionId: binding.sessionId, actor: { role: "verifier", id: binding.reviewerRuntimeId } },
+    );
+    assert.equal(artRead.isError, false, JSON.stringify(artRead));
+    const capture = captureReviewReads(ledger, binding, evidence);
+    assert.ok(capture.reads.some((read) => read.toolName === "artifact.read" && read.evidenceId === latestRow.id));
+
+    const { captureArchitectEvidenceReads } = await import("../src/review-evidence.js");
+    const archKey = `${binding.runId}\0architect:${binding.runId}\0arch-read-106`;
+    const archFp = toolInvocationFingerprint({ type: "tool_call", callId: "arch-read-106", name: "artifact.read", arguments: { hash: latestOut.hash } });
+    ledger.begin({
+      key: archKey, fingerprint: archFp, callId: "arch-read-106", toolName: "artifact.read", runId: binding.runId, sessionId: `architect:${binding.runId}`,
+      replaySafe: true, effect: "none", access: { capability: "artifact.read" }, outsideWorkspace: false,
+      actor: { role: "architect", id: "architect_1" }, occurredAt: date,
+    });
+    ledger.complete(archKey, archFp, { callId: "arch-read-106", toolName: "artifact.read", isError: false, content: artRead.content }, date);
+    const archProofs = captureArchitectEvidenceReads(ledger, { runId: binding.runId, sessionId: `architect:${binding.runId}`, actorId: "architect_1", taskId: binding.taskId }, evidence);
+    assert.ok(archProofs.some((proof) => proof.toolName === "artifact.read" && proof.evidenceId === latestRow.id));
+  } finally {
+    ledger.close();
+    evidence.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

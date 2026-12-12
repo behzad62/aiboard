@@ -52,6 +52,17 @@ test("task-safe Git tools inspect and commit only the worker branch", async () =
     assert.equal((json(log) as { commits: Array<{ subject: string }> }).commits[0].subject, "Implement task change");
     const show = await invoke(broker, "show", "git.show", { revision: "HEAD" });
     assert.match(text(show), /changed/);
+    const showStat = await invoke(broker, "show_stat", "git.show", { revision: "HEAD", statOnly: true });
+    assert.equal(showStat.isError, false);
+    assert.match(text(showStat), /app\.txt/);
+    assert.doesNotMatch(text(showStat), /\+changed/);
+    const showScoped = await invoke(broker, "show_paths", "git.show", { revision: "HEAD", paths: ["app.txt"] });
+    assert.equal(showScoped.isError, false);
+    assert.match(text(showScoped), /\+changed/);
+    const showMissingPath = await invoke(broker, "show_other_path", "git.show", { revision: "HEAD", paths: ["other.txt"] });
+    assert.equal(showMissingPath.isError, false);
+    assert.doesNotMatch(text(showMissingPath), /\+changed/);
+    assert.equal((await invoke(broker, "show_conflict", "git.show", { revision: "HEAD", path: "app.txt", statOnly: true })).isError, true);
     // One file at a revision, as an Architect reads a submission its fs tools do not show.
     const committed = (json(commit) as { revision: string }).revision;
     assert.equal(text(await invoke(broker, "show_file", "git.show", { revision: committed, path: "app.txt" })), "changed\n");

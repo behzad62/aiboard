@@ -522,3 +522,53 @@ test("stdio App write requires explicit allowance, fresh grant and current polic
   assert.equal((await rows()).length,2);
   assert.deepEqual(env.host.activeRunIds(),[]);
 });
+
+// A failed discovery must never tear down another server's conversation-owned stdio process.
+test("remote gateway retries only the unavailable server and preserves healthy stdio sessions", { timeout: 180_000 }, async (t) => {
+  const env = await fixture(t);
+  const calls = join(env.project, "healthy-calls.jsonl");
+  const brokenScript = join(env.project, "recoverable-server.mjs");
+  await copyFile(FIXTURE, brokenScript);
+  const installNamed = async (serverName: string, args: string[]) => {
+    const view = await env.extensions.inspectSource({ type: "executable", command: process.execPath, args, serverName }, UI);
+    const plan = await env.extensions.planChange({ action: "install", inspectionId: view.inspectionId, scope: env.extensions.projectScope() }, UI);
+    const operation = await env.extensions.applyChange({ planId: plan.planId, planDigest: plan.planDigest, key: `ui-${plan.planId}` }, UI);
+    assert.equal(operation.outcome, "succeeded", operation.diagnostics.join("; "));
+    const id = operation.result!.extensionId!;
+    const policy = await env.extensions.extensionToolPolicy(id);
+    await env.extensions.setExtensionToolPolicy(id, { ...policy.policy, remoteExposure: true, reviewed: policy.discovered,
+      toolFilter: { default: "allow", allow: [], deny: [] } }, UI);
+  };
+  await installNamed("healthy", [FIXTURE, "app", calls]);
+  await installNamed("recoverable", [brokenScript, "ok"]);
+  await writeFile(brokenScript, "process.exit(3);\n");
+  const gateway = createRemotePluginToolProvider(env.runtime, {
+    generation: async () => (await env.extensions.generation()).generation,
+    artifacts: new ArtifactStore(join(env.project, "gateway-artifacts")), workspacePath: env.project,
+  });
+  const identity = { accountId: "account", clientId: "client", deviceId: "device" };
+  const lookup = (serverId: string, query: string) => gateway.invoke(identity, "mcp_tool_call", {
+    serverId, toolName: "lookup", arguments: { query },
+  });
+  try {
+    const before = json(await gateway.invoke(identity, "mcp_servers_list", {})).servers;
+    assert.equal(before.find((server: {serverId:string}) => server.serverId === "recoverable").status, "error");
+    assert.equal((await lookup("healthy", "first")).isError, false);
+    await new Promise(resolve => setTimeout(resolve, 5_100));
+    assert.equal((await lookup("healthy", "second")).isError, false);
+    await copyFile(FIXTURE, brokenScript);
+    await new Promise(resolve => setTimeout(resolve, 5_100));
+    const after = json(await gateway.invoke(identity, "mcp_servers_list", {})).servers;
+    assert.equal(after.find((server: {serverId:string}) => server.serverId === "recoverable").status, "ready");
+    assert.equal((await lookup("recoverable", "recovered")).isError, false);
+    assert.equal((await lookup("healthy", "third")).isError, false);
+    const rows = (await readFile(calls, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(rows.length, 3);
+    assert.equal(new Set(rows.map(row => row.pid)).size, 1, "healthy process must survive discovery retries");
+    await gateway.closeClient?.(identity.clientId);
+    assert.equal((await lookup("healthy", "fresh")).isError, false);
+    const reopened = (await readFile(calls, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.notEqual(reopened.at(-1).pid, rows[0].pid, "explicit client cleanup must still retire the process");
+  } finally { await gateway.close?.(); }
+  assert.deepEqual(env.host.activeRunIds(), []);
+});

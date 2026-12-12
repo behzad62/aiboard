@@ -52,6 +52,7 @@ import {
 import { SqliteAgentSessionStore } from "../src/sqlite-agent-session-store.js";
 import { SqliteEvidenceStore } from "../src/sqlite-evidence-store.js";
 import { SqliteSchedulerStore } from "../src/sqlite-scheduler-store.js";
+import { SqliteToolLedger } from "../src/sqlite-tool-ledger.js";
 import type { ExecutionTaskContract } from "../src/planning-contracts.js";
 import type { WorkerAssignment, WorkerOutcome, WorkerRuntimeDriver } from "../src/task-scheduler.js";
 import {
@@ -527,6 +528,8 @@ class W1Architect implements ArchitectRuntimeDriver {
 
 interface W1HarnessOptions {
   reviewer?: W1Reviewer;
+  runDepth?: DeliveryDepthRunner["run"];
+  reviewEvidence?: true;
   rejectAttempts?: number[];
   evidenceCase?: EvidenceCase;
   diffForAttempt?: (attempt: number) => string;
@@ -587,9 +590,13 @@ async function createW1Harness(options: W1HarnessOptions = {}): Promise<W1Harnes
   const artifacts = new ArtifactStore(join(root, "artifacts"));
   const scheduler = new SqliteSchedulerStore(join(root, "scheduler.sqlite"), { evidenceStore: evidence, artifacts });
   const sessions = new SqliteAgentSessionStore(join(root, "sessions.sqlite"), artifacts);
+  const ledger = options.reviewEvidence ? new SqliteToolLedger(join(root, "tools.sqlite")) : undefined;
   let tick = 0;
   const clock = () => new Date(Date.UTC(2026, 9, 1, 0, 0, 0, tick++ * 10)).toISOString();
   const scenario = w1Scenario();
+  if (ledger) {
+    scheduler.append(event("run.initialized", "w1-review-evidence", { role: "runner", id: "build-runtime" }, { reviewEvidencePolicyVersion: 1 }));
+  }
   for (const input of planningInputs(scenario)) scheduler.append(input);
   // T7b: the ready plan waits for its explicit owner start. The test
   // acts as owner through the genuine authorization event, covering
@@ -679,6 +686,7 @@ async function createW1Harness(options: W1HarnessOptions = {}): Promise<W1Harnes
     sessions: sessionStore,
     artifacts,
     evidenceStore: evidence,
+    ...(ledger ? { ledger } : {}),
     loadInputs: async ({ task, projection }): Promise<DeliverableReviewInputs> => {
       harness.fullCalls += 1;
       return buildInputs(task, projection, true);
@@ -698,14 +706,15 @@ async function createW1Harness(options: W1HarnessOptions = {}): Promise<W1Harnes
       create: async () => {
         harness.workspaceCreates += 1;
         mkdirSync(join(workspaceRoot, "src"), { recursive: true });
-        writeFileSync(join(workspaceRoot, "src", "feature.ts"), "export const b = 3;\n");
+        writeFileSync(join(workspaceRoot, "src", "feature.ts"), "export const b = 3;\n" + (ledger ? "export const c = 4;\n" : ""));
         return { path: workspaceRoot };
       },
       cleanup: async () => rmSync(workspaceRoot, { recursive: true, force: true }),
     },
     depth: {
-      run: async () => {
+      run: async (input) => {
         harness.depthCalls += 1;
+        if (options.runDepth) return options.runDepth(input);
         return {
           affectedTests: {
             executedScope: "full_test_script",
@@ -723,7 +732,7 @@ async function createW1Harness(options: W1HarnessOptions = {}): Promise<W1Harnes
           probe: { rung: "w1", mutantsGenerated: 0, mutantsExecuted: 0, mutantsCaught: 0, survivors: [], partial: true, evidenceIds: [], notes: ["w1"] },
         };
       },
-    } as unknown as DeliveryDepthRunner,
+    },
     clock,
   });
     const defaultEvidence: EvidenceCase = () => ({ args: ["--test"], output: "w1 test output\n" });
@@ -775,6 +784,7 @@ async function createW1Harness(options: W1HarnessOptions = {}): Promise<W1Harnes
       scheduler.close();
       evidence.close();
       harness.sessions.close();
+      ledger?.close();
       rmSync(root, { recursive: true, force: true });
     },
   });
@@ -1041,6 +1051,63 @@ test("W1 resume: SQLite close/reopen keeps the first missing stage for the same 
     assert.equal(second.generation, first.generation, "no new generation on same-runtime resume");
     assert.equal(harness.reviewEvents("delivery.review_started"), 1, "no duplicate start across reopen");
     assert.ok(harness.fullCalls >= 1, "the resumed missing stage receives full validated inputs");
+  } finally {
+    harness.close();
+  }
+});
+
+test("W1 resume passes completed automatic checks into the fresh findings session", async () => {
+  const checkpointDigest = "d".repeat(64);
+  let originalSessionId: string | undefined;
+  const harness: W1Harness = await createW1Harness({
+    reviewer: new W1Reviewer({ inspect: true, failOnce: "findings", findings: () => [] }),
+    pathsForAttempt: () => ["src/feature.ts"],
+    diffForAttempt: () => [
+      "diff --git a/src/feature.ts b/src/feature.ts",
+      "--- a/src/feature.ts",
+      "+++ b/src/feature.ts",
+      "@@ -1 +1,802 @@",
+      " export const a = 1;",
+      ...w1Pad("depth", 801),
+    ].join("\n"),
+    runDepth: async ({ sessionId, checkpoint, submittedTree }) => {
+      assert.equal(submittedTree, "c".repeat(40));
+      if (checkpoint) {
+        assert.equal(checkpoint.sessionId, originalSessionId);
+        assert.notEqual(sessionId, originalSessionId);
+        assert.equal(checkpoint.inputDigest, checkpointDigest);
+        return { affectedTests: checkpoint.affectedTests, probe: checkpoint.probe };
+      }
+      assert.equal(originalSessionId, undefined, "the checks only execute in the original session");
+      originalSessionId = sessionId;
+      const [commandEvidence] = harness.evidence.list({ runId: RUN_ID, taskId: TASK_ID });
+      assert.ok(commandEvidence);
+      return {
+        checkpointDigest,
+        affectedTests: {
+          executedScope: "full_test_script", selectionRung: "w1", changedFiles: ["src/feature.ts"],
+          selectedTests: ["test/feature.test.ts"], fullSuiteCount: 1, command: "w1", args: [],
+          evidenceIds: [commandEvidence.id], exitCode: 0, outcome: "unknown", report: { status: "unknown", runner: "w1" },
+        },
+        probe: {
+          rung: "builtin_mutator", mutantsGenerated: 1, mutantsExecuted: 1, mutantsCaught: 1,
+          survivors: [], partial: false, evidenceIds: [commandEvidence.id], notes: [],
+        },
+      };
+    },
+  });
+  try {
+    await harness.until((current) => current.status === "paused");
+    const interrupted = harness.projection().delivery!.reviews[TASK_ID]!;
+    assert.equal(interrupted.stage, "diff_delivered");
+    assert.equal(interrupted.depthCheckpoint?.inputDigest, checkpointDigest);
+    harness.reopenSessions();
+    harness.scheduler.append(event("run.resumed", "resume-depth", { role: "user", id: "owner" }, {}));
+    await harness.until((current) => current.delivery!.reviews[TASK_ID]?.stage === "completed");
+    const completed = harness.projection().delivery!.reviews[TASK_ID]!;
+    assert.equal(completed.reviewId, interrupted.reviewId);
+    assert.equal(harness.reviewEvents("delivery.depth_recorded"), 1);
+    assert.deepEqual(completed.depth?.probe, interrupted.depthCheckpoint?.probe);
   } finally {
     harness.close();
   }
@@ -1346,6 +1413,65 @@ test("W1 resume: partial findings after real reads keep completed obligations an
     assert.equal(harness.reviewEvents("delivery.review_started"), 1, "no new generation opens");
     assert.ok(after.sessionIds.some((sessionId) => sessionId !== partialId && sessionId.startsWith(`${partialId}:retry`)), "findings retry in a new genuinely fresh session");
     assert.ok(!after.sessionIds.includes(partialId), "the contaminated findings session is never borrowed");
+  } finally {
+    harness.close();
+  }
+});
+
+class InterruptedVerdictReviewer extends W1Reviewer {
+  readonly verdictRequests: AgentModelRequest[] = [];
+
+  override async complete(request: AgentModelRequest): Promise<ModelTurn> {
+    const pass = request.messages[0]?.id;
+    const read = (line: number): ModelTurn => ({
+      blocks: [{ type: "tool_call", callId: `review-line-${line}`, name: "fs.read", arguments: { path: "src/feature.ts", startLine: line, endLine: line } }],
+      stopReason: "tool_calls",
+    });
+    if (pass === "delivery-findings-system" && !request.messages.some((message) => message.role === "tool")) return read(1);
+    if (pass !== "delivery-verdict-system") return super.complete(request);
+
+    this.verdictRequests.push(request);
+    const count = this.verdictRequests.length;
+    if (count === 1) return read(2);
+    if (count <= 3) throw Object.assign(new Error("Interrupted verdict fixture"), { status: 400 });
+
+    assert.equal(request.messages.length, 2, "the retry starts with a fresh prompt");
+    const text = request.messages[1]!.content as string;
+    assert.match(text, /VERDICT EVIDENCE:[^\n]*\n[^\n]*\n[^\n]*export const c = 4/);
+    const claimIds = [...new Set([...text.matchAll(/"id"\s*:\s*"(claim:[^"]+)"/g)].map((match) => match[1]!))];
+    return {
+      blocks: [{ type: "tool_call", callId: "completed-verdict", name: "submit_deliverable_verdict", arguments: {
+        summary: "Verified at the submitted revision.", satisfied: true,
+        claimVerdicts: claimIds.map((claimId) => ({ claimId, status: "verified", rationale: "Confirmed by the rechecked read.", citations: [{ path: "src/feature.ts", line: 2 }] })),
+      } }],
+      stopReason: "tool_calls",
+    };
+  }
+}
+
+test("W1 resume: the fresh verdict rechecks earlier reads after an empty retry", async () => {
+  const reviewer = new InterruptedVerdictReviewer();
+  const harness = await createW1Harness({ reviewer, reviewEvidence: true });
+  try {
+    for (let retry = 1; retry <= 2; retry += 1) {
+      await harness.until((projection) => projection.status === "paused");
+      const paused = harness.projection();
+      assert.equal(paused.pauseReason?.detail, "Interrupted verdict fixture");
+      assert.equal(paused.delivery?.reviews.T1?.stage, "report_delivered");
+      harness.reopenSessions();
+      harness.scheduler.append(event("run.resumed", `verdict-retry-${retry}`, { role: "user", id: "owner" }, {}));
+    }
+    await harness.until((projection) => projection.delivery?.reviews.T1?.stage === "completed");
+    const review = harness.projection().delivery!.reviews.T1!;
+    assert.equal(review.generation, 1);
+    assert.equal(harness.reviewEvents("delivery.findings_recorded"), 1);
+    assert.equal(reviewer.verdictRequests.length, 4, "resumed with no model request for the earlier read");
+    const sessionId = reviewer.verdictRequests.at(-1)!.sessionId;
+    assert.match(sessionId, /:retry2$/);
+    assert.equal(review.readCapture?.sessionId, sessionId);
+    const read = review.readCapture?.reads.find((entry) => entry.path === "src/feature.ts" && entry.startLine === 2);
+    assert.ok(read?.invocationKey.startsWith(`${RUN_ID}\0${sessionId}\0runner-verdict-read-`));
+    assert.equal(review.satisfied, true);
   } finally {
     harness.close();
   }

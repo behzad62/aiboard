@@ -655,6 +655,114 @@ test("condenseSettledTaskGraph omits settled task guidance and condenses validat
     Buffer.byteLength(body) < Buffer.byteLength(full) / 10,
     `expected >90% reduction on task-graph (condensed=${Buffer.byteLength(body)} vs full=${Buffer.byteLength(full)})`,
   );
+
+  const guidanceProjection: SchedulerProjection = {
+    ...projection,
+    guidance: {
+      ...projection.guidance,
+      "req-sb4-1": { ...projection.guidance["req-sb4-1"]!, answer: heavyGuidance },
+      "req-dx2-open": {
+        requestId: "req-dx2-open", taskId: "T-DX2", blocking: true,
+        question: "How should this exact failure be resolved?", evidenceSequence: 3, version: 1, status: "open",
+      },
+      "req-dx2-answered": {
+        requestId: "req-dx2-answered", taskId: "T-DX2", blocking: false,
+        question: "What approach is already ruled out?", answer: "Preserve the previous rejection.",
+        evidenceSequence: 4, version: 1, status: "answered",
+      },
+      "req-sb4-open": {
+        requestId: "req-sb4-open", taskId: "T-SB4a", blocking: false,
+        question: "Another task also has an open question.", evidenceSequence: 5, version: 1, status: "open",
+      },
+    },
+    reviews: {
+      "T-SB1": { taskId: "T-SB1", attempt: 1, status: "approved", summary: heavyGuidance, evidenceArtifactHashes: [] },
+    },
+  };
+  const focusedPack = buildArchitectContext({
+    limits: { maxBytes: 1024 * 1024, maxEstimatedTokens: 256 * 1024 },
+    objective: "Build it.",
+    reason: { type: "guidance_required", taskId: "T-DX2", requestId: "req-dx2-open" },
+    projection: guidanceProjection,
+    taskGraphArtifactHash: hash,
+    instructions: [], skills: [], memories: [], evidence: [], recentHistory: [],
+  });
+  const focusedSection = focusedPack.text.split("\n\n").find((part) => part.startsWith("## TASK-GRAPH: task-graph"))!;
+  const focused = JSON.parse(focusedSection.slice(focusedSection.indexOf("\n") + 1));
+  assert.deepEqual(focused.guidance["req-dx2-open"], guidanceProjection.guidance["req-dx2-open"]);
+  assert.deepEqual(focused.guidance["req-dx2-answered"], guidanceProjection.guidance["req-dx2-answered"]);
+  assert.deepEqual(focused.guidance["req-sb4-open"], guidanceProjection.guidance["req-sb4-open"]);
+  assert.equal(focused.guidance["req-sb4-1"].evidenceSequence, 2);
+  assert.equal(focused.guidance["req-sb4-1"].answer, undefined);
+  assert.equal(focused.reviews["T-SB1"].status, "approved");
+  assert.equal(focused.reviews["T-SB1"].summary, undefined);
+  assert.ok(focused.condensed.includes(`artifact.read ${hash}`));
+  assert.equal(JSON.parse(architectFullTaskGraphJson(guidanceProjection, "Build it.")).guidance["req-sb4-1"].answer, heavyGuidance);
+});
+
+test("task review and repair prompts retain focused proof and index unrelated history", () => {
+  const longHistory = "Completed work details. ".repeat(2_000);
+  const guidance = (taskId: string, status: "open" | "answered", answer?: string) => ({
+    requestId: `${taskId}-${status}`,
+    taskId,
+    status,
+    blocking: status === "open",
+    question: `${taskId} question`,
+    answer,
+    evidenceSequence: 1,
+    version: 1,
+  });
+  const settledCriterion = { id: "old-c1", text: longHistory };
+  const focusedReview = { taskId: "focus", attempt: 4, status: "rejected", summary: "Missing Windows proof", criterionVerdicts: [{ criterionId: "focus-c1", evidenceIds: ["failed-check"] }] };
+  const projection = {
+    projectDocsPolicyVersion: 2,
+    tasks: {
+      focus: { id: "focus", status: "failed", dependencies: ["prerequisite"], acceptanceCriteria: [{ id: "focus-c1", text: "Keep the exact proof" }] },
+      prerequisite: { id: "prerequisite", status: "integrated", dependencies: [], acceptanceCriteria: [{ id: "required-c1", text: "Preserve the accepted contract" }] },
+      settled: { id: "settled", status: "integrated", dependencies: [], acceptanceCriteria: [settledCriterion] },
+      another: { id: "another", status: "running", dependencies: [] },
+    },
+    guidance: {
+      focus: guidance("focus", "answered", "Inspect the current submission"),
+      another: guidance("another", "answered", longHistory),
+      waiting: guidance("another", "open"),
+    },
+    reviews: {
+      focus: focusedReview,
+      prerequisite: { taskId: "prerequisite", attempt: 1, status: "approved", summary: "Prerequisite proved" },
+      settled: { taskId: "settled", attempt: 1, status: "approved", summary: longHistory },
+    },
+  } as unknown as SchedulerProjection;
+  const hash = "e".repeat(64);
+  const reasons = [
+    { type: "review_required", taskId: "focus", attempt: 4, changeSetId: "change-4" },
+    { type: "task_failure_resolution_required", taskId: "focus", attempt: 4, failureReason: "rejected" },
+  ] as const;
+  for (const reason of reasons) {
+    const pack = buildArchitectContext({
+      limits: { maxBytes: 1024 * 1024, maxEstimatedTokens: 256 * 1024 },
+      objective: "Finish the build.", reason, projection, taskGraphArtifactHash: hash,
+      instructions: [], skills: [], memories: [], evidence: [], recentHistory: [],
+    });
+    const section = pack.text.split("\n\n").find((part) => part.startsWith("## TASK-GRAPH: task-graph"))!;
+    const graph = JSON.parse(section.slice(section.indexOf("\n") + 1));
+    assert.deepEqual(graph.tasks.focus.acceptanceCriteria, projection.tasks.focus!.acceptanceCriteria);
+    assert.deepEqual(graph.tasks.prerequisite.acceptanceCriteria, projection.tasks.prerequisite!.acceptanceCriteria);
+    assert.deepEqual(graph.reviews.focus, focusedReview);
+    assert.equal(graph.reviews.prerequisite.summary, "Prerequisite proved");
+    assert.equal(graph.guidance.focus.answer, "Inspect the current submission");
+    assert.equal(graph.guidance.waiting.question, "another question");
+    assert.equal(graph.guidance.another.answer, undefined);
+    assert.equal(graph.guidance.another.evidenceSequence, 1);
+    assert.deepEqual(graph.tasks.settled.acceptanceCriterionIds, [settledCriterion.id]);
+    assert.equal(graph.reviews.settled.status, "approved");
+    assert.ok(graph.condensed.includes(`artifact.read ${hash}`));
+    assert.ok(!section.includes(longHistory));
+  }
+  const full = JSON.parse(architectFullTaskGraphJson(projection, "Finish the build."));
+  assert.deepEqual(full.tasks.settled.acceptanceCriteria, [settledCriterion]);
+  assert.equal(full.reviews.settled.summary, longHistory);
+  assert.equal(full.guidance.another.answer, longHistory);
 });
 
 test("review_task inputSchema exposes planRevisionId and planDigest on findingDispositions items", async () => {

@@ -71,6 +71,7 @@ const USAGE_LIMIT: readonly RegExp[] = [
   /\b(?:exhausted|exceeded|used up) (?:your |the |all )?(?:\w+ ){0,3}quota\b/i,
   /\b(?:exhausted|exceeded|used up) (?:your |the )?(?:weekly |monthly |daily |usage |plan |session )+(?:limit|cap)\b/i,
   /\bout of (?:usage|credits|quota)\b/i,
+  /\bcredits? balance is too low\b/i,
 ];
 
 const RATE_LIMIT: readonly RegExp[] = [new RegExp(String.raw`${HTTP_STATUS}429\b`, "i"), /\btoo many requests\b/i, /\brate[ _-]?limit/i];

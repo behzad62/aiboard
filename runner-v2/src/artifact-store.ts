@@ -6,6 +6,7 @@ import {
 import {
   access,
   mkdir,
+  readdir,
   readFile,
   rename,
   unlink,
@@ -167,6 +168,37 @@ export class ArtifactStore {
       unlinkIfPresent(paths.payload),
       unlinkIfPresent(paths.metadata),
     ]);
+  }
+
+  /**
+   * Lists every 64-hex payload hash currently stored on disk. Read-only; ignores
+   * metadata JSON and in-flight temporary files.
+   */
+  async listPayloadHashes(): Promise<Set<string>> {
+    const hashes = new Set<string>();
+    let buckets;
+    try {
+      buckets = await readdir(this.root, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return hashes;
+      throw error;
+    }
+    for (const bucket of buckets) {
+      if (!bucket.isDirectory() || !/^[a-f0-9]{2}$/.test(bucket.name)) continue;
+      let entries;
+      try {
+        entries = await readdir(join(this.root, bucket.name), { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (entry.isFile() && /^[a-f0-9]{64}$/.test(entry.name)) {
+          hashes.add(entry.name);
+        }
+      }
+    }
+    return hashes;
   }
 
   private paths(hash: string): {

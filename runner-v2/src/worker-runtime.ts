@@ -40,6 +40,7 @@ import {
   summarizeValidationBudget,
 } from "./validation-budget.js";
 import { evidenceFactArtifactHashes, type EvidenceStore } from "./evidence-store.js";
+import { openBlockingFindings, unverifiedClaims } from "./delivery-acceptance.js";
 import { createFilesystemTools } from "./filesystem-tools.js";
 import { createOpenRouterApplyPatchTool } from "./openrouter-apply-patch-tool.js";
 import { createGitTools } from "./git-tools.js";
@@ -882,7 +883,7 @@ export function buildWorkerPriorReviewFeedback(
     ...(projection.delivery?.reviewHistory?.[taskId] ?? []),
     ...(projection.delivery?.reviews?.[taskId] ? [projection.delivery.reviews[taskId]!] : []),
   ].filter((record) => record.submissionAttempt === previousAttempt);
-  const matchingDelivery = deliveryRecords[deliveryRecords.length - 1];
+  const matchingDelivery = deliveryRecords.findLast((record) => record.stage === "completed");
   const previousCommitHash =
     matchingDelivery?.runnerScope?.taskRevision ??
     matchingDelivery?.runnerEncoding?.taskRevision ??
@@ -894,6 +895,40 @@ export function buildWorkerPriorReviewFeedback(
     .map((verdict) => ({
       criterionId: verdict.criterionId,
       rationale: verdict.rationale,
+    }));
+  const criterionIds = new Set(task?.acceptanceCriteria?.map((criterion) => criterion.id));
+  const proofChecks: NonNullable<WorkerPriorReviewFeedback["proofChecks"]> = [
+    ...openBlockingFindings(matchingDelivery).map((finding) => {
+      const criterionId = finding.repairProof?.criterionId ?? finding.requirementId;
+      return {
+        id: finding.id,
+        ...(criterionId && criterionIds.has(criterionId) ? { criterionId } : {}),
+        location: finding.location,
+        check: finding.repairProof?.check ?? finding.claim,
+        expected: finding.repairProof?.expected,
+        evidenceRefs: finding.evidenceRefs,
+      };
+    }),
+    ...unverifiedClaims(matchingDelivery).map((claim) => {
+      const criterionId = claim.claimId.replace(/^claim:/, "");
+      return {
+        id: claim.claimId,
+        ...(criterionIds.has(criterionId) ? { criterionId } : {}),
+        check: claim.rationale,
+        expected: claim.claim,
+        evidenceRefs: matchingDelivery?.claims?.find((item) => item.id === claim.claimId)?.evidenceIds ?? [],
+      };
+    }),
+  ];
+  const proofCriteria = new Set(proofChecks.map((item) => item.criterionId));
+  const criterionChecks = (priorReview.criterionVerdicts ?? [])
+    .filter((verdict) => verdict.verdict === "unsatisfied" && !proofCriteria.has(verdict.criterionId))
+    .map((verdict) => ({
+      id: verdict.criterionId,
+      criterionId: verdict.criterionId,
+      check: verdict.rationale,
+      expected: task?.acceptanceCriteria?.find((criterion) => criterion.id === verdict.criterionId)?.text,
+      evidenceRefs: verdict.evidenceIds,
     }));
   const taskToken = `:${taskId}:`;
   const taskSuffix = `:${taskId}`;
@@ -935,6 +970,7 @@ export function buildWorkerPriorReviewFeedback(
     ...(previousCommitHash ? { previousCommitHash } : {}),
     ...(startingBaselineRevision ? { startingBaselineRevision } : {}),
     unsatisfiedCriteria,
+    ...(proofChecks.length || criterionChecks.length ? { proofChecks: [...proofChecks, ...criterionChecks] } : {}),
     openRepairs,
   };
 }

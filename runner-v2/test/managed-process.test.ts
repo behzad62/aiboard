@@ -94,16 +94,65 @@ test("historical observations read current-schema records beside legacy ones (tu
   }
 });
 
+test("run observations apply the owner filter and display window before reading processes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aiboard-managed-process-window-"));
+  const observed: string[] = [];
+  const runtime: ManagedProcessRunRuntime = {
+    runId: "run",
+    async start() { throw new Error("unexpected start"); },
+    async stop() { throw new Error("unexpected stop"); },
+    async observe(target) {
+      observed.push(target.processId);
+      return { ...target, stdout: `observed ${target.processId}` };
+    },
+  };
+  try {
+    for (const [processId, runId, workerId] of [
+      ["p1", "run", "worker_1"], ["p2", "run", "worker_2"], ["p3", "run", "worker_1"], ["p4", "other", "worker_1"],
+    ]) {
+      writeFileSync(join(root, `${processId}.json`), JSON.stringify({
+        processId, runId, pid: 42, sessionId: `worker:${runId}:${workerId}`, actor: { role: "worker", id: workerId },
+        recordKind: "runner.managed-process", schemaVersion: 2, command: "node", args: [], cwd: root,
+        environmentKeys: [], configurationDigest: "f".repeat(64), streamingSessionId: `managed-stream-${processId}`,
+        launchId: `managed-launch-${processId}`, status: "stopped", exitCode: 0, signal: null,
+        startedAt: "2026-10-19T19:25:06.415Z", updatedAt: "2026-10-19T19:35:32.515Z", stdout: "", stderr: "",
+      }));
+    }
+    const service = new ManagedProcessService({ stateDirectory: root, runtime });
+    const all = await service.listRun("run");
+    assert.deepEqual(observed.splice(0).sort(), ["p1", "p2", "p3"]);
+    const window = all.slice(-2);
+    assert.deepEqual(await service.listRun("run", { limit: 2 }), window);
+    assert.deepEqual(observed.splice(0), window.map((record) => record.processId));
+    assert.deepEqual(await service.listRun("run", { limit: 0 }), []);
+    assert.deepEqual(observed, []);
+    const ownerFilter = (owner: { actor: { id: string } }) => owner.actor.id === "worker_1";
+    const owned = all.filter(ownerFilter);
+    assert.deepEqual(await service.listRun("run", { ownerFilter }), owned);
+    assert.deepEqual(observed.splice(0), owned.map(record => record.processId));
+    assert.deepEqual(await service.listRun("run", { limit: 1, ownerFilter }), owned.slice(-1));
+    assert.deepEqual(observed, owned.slice(-1).map(record => record.processId));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // CW5a: a launch refused before any spawn is never started. In-memory runtimes only; the real Windows refusal
 // through the ExecutionHost is in managed-refused-launch-windows.test.ts.
 type FakeStart = (request: ManagedProcessLaunchRequest, live: Set<string>) => Promise<ManagedProcessSnapshot>;
-function refusedLaunchFixture(start: FakeStart, options: { proveStop?: () => boolean } = {}) {
+function refusedLaunchFixture(start: FakeStart, options: { proveStop?: () => boolean; bumpUpdatedAt?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "aiboard-managed-refused-launch-"));
   const live = new Set<string>(); const stops: string[] = [];
   const runtime: ManagedProcessRunRuntime = {
     runId: "run",
     start: async (request) => await start(request, live),
-    async observe(target) { return { ...target, status: live.has(target.processId) ? "running" : "stopped" }; },
+    async observe(target) {
+      return {
+        ...target,
+        status: live.has(target.processId) ? "running" : "stopped",
+        ...(options.bumpUpdatedAt ? { updatedAt: new Date().toISOString() } : {}),
+      };
+    },
     async stop(target) {
       stops.push(target.processId);
       if (options.proveStop?.() ?? true) live.delete(target.processId);
@@ -172,4 +221,23 @@ test("CW5a: the managed runtime's early batch check is the backends' own rule, b
   }
   for (const executable of [String.raw`C:\tools\a.exe`, String.raw`C:\tools\a.cmd.exe`, String.raw`C:\tools\cmd`, "node"])
     assert.doesNotThrow(() => assertWindowsBatchLaunchAvailable(executable, "unavailable"));
+});
+
+test("stopRun skips redundant disk rewrites when observing an already-stopped unchanged record (even with a fresh updatedAt)", async () => {
+  const f = refusedLaunchFixture(async (request) => running(request), { bumpUpdatedAt: true });
+  try {
+    const started = await f.service.start({ command: "tool" }, f.context, f.root);
+    assert.equal(started.status, "running");
+    await f.service.stopRun(f.context.runId);
+    assert.equal(f.record().status, "stopped");
+    const recordPath = join(f.root, "state", `${started.processId}.json`);
+    const before = statSync(recordPath);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await f.service.stopRun(f.context.runId);
+    const after = statSync(recordPath);
+    assert.equal(after.mtimeMs, before.mtimeMs, "unchanged stopped record should not be rewritten on repeated stopRun even with fresh updatedAt");
+  } finally {
+    await f.service.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
 });
