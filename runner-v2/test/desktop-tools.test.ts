@@ -31,6 +31,21 @@ test("all eight named desktop tools use strict operation-specific arguments", ()
   assert.equal(desktopRequestSchema.safeParse({ operation: "inspect", target }).success, true);
 });
 
+test("element clicks and accessibility view are strict, approved, and preserve legacy coordinate calls", () => {
+  const elementId = "raw:" + "a".repeat(64);
+  assert.deepEqual(parseDesktopToolInput("click", { target, elementId }), {
+    ok: true, value: { target, elementId, button: "left", count: 1, operation: "click" },
+  });
+  for (const input of [{ target }, { target, x: 1 }, { target, y: 1 }, { target, elementId, x: 1, y: 2 },
+    { target, elementId: "raw:not-an-identity" }]) {
+    assert.equal(parseDesktopToolInput("click", input).ok, false);
+  }
+  assert.match(desktopApprovalDescription("desktop.click", { target, elementId }), /element raw:/);
+  assert.equal(parseDesktopToolInput("inspect", { target, view: "raw" }).ok, true);
+  assert.equal(parseDesktopToolInput("inspect", { target, view: "unbounded" }).ok, false);
+  assert.match(desktopApprovalDescription("desktop.inspect", { target, view: "raw" }), /view=raw/);
+});
+
 test("authorization is required before dispatch, including for inspection", async () => {
   let dispatched = 0;
   const backend: DesktopBackend = { execute: async () => { dispatched++; return { operation: "windows_list", windows: [] }; } };

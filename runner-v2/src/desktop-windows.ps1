@@ -14,6 +14,7 @@ public static class AIBoardDesktop {
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr param);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -134,6 +135,47 @@ public static class AIBoardDesktop {
     [DllImport("user32.dll",EntryPoint="GetWindowLongW")] private static extern int GetWindowLong(IntPtr hwnd,int index);
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     private static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,UIntPtr wParam,StringBuilder lParam,uint flags,uint timeout,out UIntPtr result);
+    public static string WindowClass(IntPtr hwnd) {
+        if(hwnd==IntPtr.Zero || !IsWindow(hwnd))return null;
+        var name=new StringBuilder(256);
+        return GetClassName(hwnd,name,name.Capacity)>0 ? name.ToString() : null;
+    }
+    public static string NativeRole(IntPtr hwnd) {
+        string cls=WindowClass(hwnd);
+        if(cls==null)return null;
+        if(cls.StartsWith("WindowsForms10.",StringComparison.OrdinalIgnoreCase)) {
+            string[] parts=cls.Split('.');
+            if(parts.Length<3)return null;
+            cls=parts[1];
+        }
+        switch(cls.ToLowerInvariant()) {
+            case "edit": return "edit";
+            case "button":
+                switch(GetWindowLong(hwnd,-16)&0xf) {
+                    case 2: case 3: case 5: case 6: return "checkbox";
+                    case 4: case 9: return "radio";
+                    case 7: return "group";
+                    default: return "button";
+                }
+            case "static": return "label";
+            case "combobox": case "comboboxex32": return "combobox";
+            case "listbox": case "syslistview32": return "list";
+            case "systreeview32": return "tree";
+            case "systabcontrol32": return "tab";
+            case "scrollbar": return "scrollbar";
+            default: return null;
+        }
+    }
+    public static string NativeEditKind(IntPtr hwnd) {
+        string cls=WindowClass(hwnd);
+        if(cls==null || (!String.Equals(cls,"Edit",StringComparison.OrdinalIgnoreCase) &&
+           !cls.StartsWith("WindowsForms10.EDIT.",StringComparison.OrdinalIgnoreCase)))return null;
+        int style=GetWindowLong(hwnd,-16);
+        if((style & 0x20)!=0)return "password";
+        if((style & 0x08000000)!=0 || !IsWindowEnabled(hwnd))return "disabled";
+        if((style & 0x800)!=0)return "readonly";
+        return "editable";
+    }
     // Narrow native fallback only for standard, enabled, non-password, writable edit controls.
     public static string ReadNativeEdit(IntPtr hwnd) {
         if(hwnd==IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd))return null;
@@ -540,10 +582,179 @@ public static class AIBoardDesktop {
             Fail 'Point is outside the visible target window or covered by another window.'
         }
     }
-    function Move-Point($target, [int]$x, [int]$y) {
+    function Get-UiaWalker([string]$view) {
+        if($view -ceq 'raw'){return [Windows.Automation.TreeWalker]::RawViewWalker}
+        if($view -ceq 'control'){return [Windows.Automation.TreeWalker]::ControlViewWalker}
+        Fail 'Unknown accessibility view.'
+    }
+    function Get-UiaRuntimeId($node) {
+        if($null -eq $node){return $null}
+        try { $id=$node.GetRuntimeId(); if($null -eq $id -or $id.Length -eq 0){return $null}; return ($id -join ',') } catch {return $null}
+    }
+    function Is-PasswordNode($node) {
+        if($node.Current.IsPassword){return $true}
+        $hwnd=[IntPtr]([long]$node.Current.NativeWindowHandle)
+        return ([AIBoardDesktop]::NativeEditKind($hwnd) -eq 'password')
+    }
+    function Is-PrivateAncestry($node,[string]$rootId) {
+        # ControlView may omit raw ancestors. Treat unprovable ancestry as private too.
+        if(-not $rootId){return $true}
+        $walker=[Windows.Automation.TreeWalker]::RawViewWalker
+        try {
+            for($depth=0;$depth -le 32 -and $null -ne $node;$depth++){
+                if(Is-PasswordNode $node){return $true}
+                if((Get-UiaRuntimeId $node) -ceq $rootId){return $false}
+                $node=$walker.GetParent($node)
+            }
+        } catch {return $true}
+        return $true
+    }
+    function Assert-ElementFresh {
+        if($Governed -and ($null -eq $request.elementExpiresAt -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$request.elementExpiresAt)){
+            Fail 'Accessibility observation expired; inspect again.'
+        }
+    }
+    function Get-ElementSnapshot($node,[IntPtr]$root,[string]$rootId) {
+        # Read identity and displayed metadata once. The fingerprint below uses only this capture,
+        # never a later provider read that might refer to a relabelled or rebuilt control.
+        $current=$node.Current
+        $runtimeId=Get-UiaRuntimeId $node
+        $nativeHandle=[IntPtr]([long]$current.NativeWindowHandle)
+        $native=Get-NativeMetadata $root $nativeHandle
+        $private=Is-PrivateAncestry $node $rootId
+        $controlType=[string]$current.ControlType.ProgrammaticName
+        $enabled=[bool]$current.IsEnabled
+        $offscreen=[bool]$current.IsOffscreen
+        $rect=$current.BoundingRectangle
+        $bounds=$null
+        if(-not $rect.IsEmpty -and -not [double]::IsInfinity($rect.X) -and -not [double]::IsInfinity($rect.Y) -and -not [double]::IsInfinity($rect.Width) -and -not [double]::IsInfinity($rect.Height)){
+            $bounds=@{x=[int][Math]::Round($rect.X);y=[int][Math]::Round($rect.Y);width=[int][Math]::Round($rect.Width);height=[int][Math]::Round($rect.Height)}
+        }
+        $name=if($private){'[password field]'}elseif($native.role -eq 'edit' -or $controlType -eq 'ControlType.Edit'){'[edit control]'}else{[string]$current.Name}
+        $automationId=if($private){''}else{[string]$current.AutomationId}
+        $className=[string]$current.ClassName
+        $processId=[int]$current.ProcessId
+        $focused=[bool]$current.HasKeyboardFocus
+        if(Is-PrivateAncestry $node $rootId){$private=$true;$name='[password field]';$automationId=''}
+        return @{runtimeId=$runtimeId;nativeHandle=$nativeHandle;native=$native;private=$private;
+            controlType=$controlType;enabled=$enabled;offscreen=$offscreen;bounds=$bounds;rectKey=[string]$rect;
+            name=$name;automationId=$automationId;className=$className;processId=$processId;focused=$focused}
+    }
+    function Get-ElementId($snapshot,[string]$view) {
+        if($snapshot.private -or -not $snapshot.runtimeId -or $snapshot.name.Length -gt 512 -or $snapshot.automationId.Length -gt 512){return $null}
+        $identity=ConvertTo-Json @($snapshot.runtimeId,$snapshot.processId,$snapshot.nativeHandle.ToInt64(),
+            $snapshot.controlType,$snapshot.automationId,$snapshot.name,$snapshot.className,$snapshot.enabled,
+            $snapshot.offscreen,$snapshot.rectKey,$snapshot.native.editKind,$snapshot.native.className,$snapshot.native.role) -Compress
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try {$hash=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}
+        return ($view+':'+$hash)
+    }
+    function Get-NativeMetadata([IntPtr]$root,[IntPtr]$hwnd) {
+        if($hwnd -eq [IntPtr]::Zero -or -not [AIBoardDesktop]::IsWindow($hwnd) -or [AIBoardDesktop]::GetAncestor($hwnd,2) -ne $root){return $null}
+        $class=[AIBoardDesktop]::WindowClass($hwnd)
+        if(-not $class){return $null}
+        $rect=New-Object AIBoardDesktop+Rect
+        $bounds=$null
+        if([AIBoardDesktop]::GetWindowRect($hwnd,[ref]$rect)){
+            $bounds=@{x=$rect.Left;y=$rect.Top;width=[Math]::Max(0,$rect.Right-$rect.Left);height=[Math]::Max(0,$rect.Bottom-$rect.Top)}
+        }
+        return @{windowId=$hwnd.ToInt64().ToString();className=$class;role=[AIBoardDesktop]::NativeRole($hwnd);editKind=[AIBoardDesktop]::NativeEditKind($hwnd);bounds=$bounds}
+    }
+    function Get-ElementCapabilities($node,$current,$native,[bool]$nativeFocused) {
+        $caps=@{editable=$false;focusable=([bool]$current.IsKeyboardFocusable -or $nativeFocused);clickable=$false;invoke=$false;select=$false;scroll=$false;scrollIntoView=$false;toggle=$false;expandCollapse=$false}
+        # A provider-reported clickable point is only a hint, never permission or hit-test proof.
+        try {
+            $clickPoint=New-Object Windows.Point
+            $caps.clickable=($current.IsEnabled -and -not $current.IsOffscreen -and $node.TryGetClickablePoint([ref]$clickPoint))
+        } catch {$caps.clickable=$false}
+        $patternIds=@($node.GetSupportedPatterns() | ForEach-Object {$_.Id})
+        $caps.invoke=$patternIds -contains [Windows.Automation.InvokePattern]::Pattern.Id
+        $caps.select=$patternIds -contains [Windows.Automation.SelectionItemPattern]::Pattern.Id
+        $caps.scroll=$patternIds -contains [Windows.Automation.ScrollPattern]::Pattern.Id
+        $caps.scrollIntoView=$patternIds -contains [Windows.Automation.ScrollItemPattern]::Pattern.Id
+        $caps.toggle=$patternIds -contains [Windows.Automation.TogglePattern]::Pattern.Id
+        $caps.expandCollapse=$patternIds -contains [Windows.Automation.ExpandCollapsePattern]::Pattern.Id
+        if($current.IsEnabled -and -not $current.IsPassword -and ($null -eq $native -or $native.editKind -ne 'password')){
+            if($null -ne $native -and $native.editKind){$caps.editable=$native.editKind -eq 'editable'}
+            else {
+                try {
+                    $pattern=$null
+                    if($node.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){$caps.editable=-not $pattern.Current.IsReadOnly}
+                    else {
+                        $pattern=$null
+                        if($node.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$pattern)){
+                            $readOnly=$pattern.DocumentRange.GetAttributeValue([Windows.Automation.TextPattern]::IsReadOnlyAttribute)
+                            $caps.editable=($readOnly -is [bool] -and -not $readOnly)
+                        }
+                    }
+                } catch {$caps.editable=$false}
+            }
+        }
+        return $caps
+    }
+    function Assert-ElementPoint($target,[string]$elementId,[int]$x,[int]$y) {
+        Assert-Point $target $x $y
+        $view=$elementId.Split(':')[0]
+        $walker=Get-UiaWalker $view
+        $hit=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x,$y))
+        if($null -eq $hit){Fail 'No accessibility element at the selected point.'}
+        $h=Get-Target $target
+        $rootId=Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FromHandle($h))
+        if(Is-PrivateAncestry $hit $rootId){Fail 'Accessibility hit is inside a private or unconfirmed subtree.'}
+        if($view -ceq 'control'){$hit=$walker.Normalize($hit)}
+        if($null -eq $hit){Fail 'No exact accessibility hit.'}
+        $snapshot=Get-ElementSnapshot $hit $h $rootId
+        if($snapshot.private -or (Get-ElementId $snapshot $view) -cne $elementId -or -not $snapshot.enabled -or $snapshot.offscreen){
+            Fail 'Accessibility target changed, is covered, disabled, or is not an exact hit.'
+        }
+        Assert-Point $target $x $y
+        Assert-ElementFresh
+    }
+    function Resolve-ElementPoint($target,[string]$elementId) {
+        if($elementId -cnotmatch '^(control|raw):[a-f0-9]{64}$'){Fail 'Invalid accessibility element identity.'}
+        Assert-Foreground $target
+        $h=Get-Target $target
+        $view=$elementId.Split(':')[0]
+        $walker=Get-UiaWalker $view
+        Assert-ElementFresh
+        $root=[Windows.Automation.AutomationElement]::FromHandle($h)
+        $rootId=Get-UiaRuntimeId $root
+        $queue=New-Object 'Collections.Generic.Queue[object]'
+        $queue.Enqueue(@{node=$root;depth=0})
+        $visited=0;$match=$null
+        while($queue.Count -gt 0 -and $visited -lt 300){
+            Assert-Foreground $target
+            $item=$queue.Dequeue();$visited++;$node=$item.node
+            $snapshot=Get-ElementSnapshot $node $h $rootId
+            if($snapshot.private){continue}
+            if((Get-ElementId $snapshot $view) -ceq $elementId){
+                if($null -ne $match){Fail 'Accessibility identity is ambiguous.'}
+                $match=$node
+            }
+            if($item.depth -ge 8){continue}
+            $child=$walker.GetFirstChild($node)
+            while($null -ne $child -and ($visited+$queue.Count) -lt 300){
+                $queue.Enqueue(@{node=$child;depth=$item.depth+1})
+                $child=$walker.GetNextSibling($child)
+            }
+        }
+        if($null -eq $match -or -not $match.Current.IsEnabled -or $match.Current.IsOffscreen){Fail 'Accessibility identity is no longer visible and enabled; inspect again.'}
+        $point=New-Object Windows.Point
+        if(-not $match.TryGetClickablePoint([ref]$point)){
+            $r=$match.Current.BoundingRectangle
+            if($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0){Fail 'Accessibility element has no clickable point.'}
+            $point=[Windows.Point]::new($r.X+$r.Width/2,$r.Y+$r.Height/2)
+        }
+        if([double]::IsNaN($point.X) -or [double]::IsNaN($point.Y) -or [Math]::Abs($point.X) -gt 100000 -or [Math]::Abs($point.Y) -gt 100000){Fail 'Accessibility point is outside supported coordinates.'}
+        $x=[int][Math]::Round($point.X);$y=[int][Math]::Round($point.Y)
+        Assert-ElementPoint $target $elementId $x $y
+        return @{x=$x;y=$y}
+    }
+    function Move-Point($target, [int]$x, [int]$y, [string]$elementId="") {
         Assert-Point $target $x $y
         Request-Permit
         Assert-Point $target $x $y
+        if ($elementId) { Assert-ElementPoint $target $elementId $x $y }
         if (-not [AIBoardDesktop]::SetCursorPos($x,$y)) { Fail 'Windows refused cursor movement.' }
         $actual=New-Object AIBoardDesktop+Point
         if (-not [AIBoardDesktop]::GetCursorPos([ref]$actual) -or $actual.X -ne $x -or $actual.Y -ne $y) {
@@ -608,8 +819,14 @@ public static class AIBoardDesktop {
                 $result = @{operation='window_focus'; focused=$true}
             }
             'click' {
-                $x=[int]$request.x; $y=[int]$request.y
-                Move-Point $request.target $x $y
+                $elementId=[string]$request.elementId
+                if($elementId){
+                    if($null -ne $request.x -or $null -ne $request.y){Fail 'Element and coordinate targets are mutually exclusive.'}
+                    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+                    $point=Resolve-ElementPoint $request.target $elementId
+                    $x=$point.x;$y=$point.y
+                } else {if($null -eq $request.x -or $null -eq $request.y){Fail "Both click coordinates are required."}; $x=[int]$request.x; $y=[int]$request.y}
+                Move-Point $request.target $x $y $elementId
                 switch ($request.button) {
                     'left' { $down=2; $up=4 }
                     'right' { $down=8; $up=16 }
@@ -619,6 +836,7 @@ public static class AIBoardDesktop {
                 for ($i=0; $i -lt [int]$request.count; $i++) {
                     Request-Permit
                     Assert-Point $request.target $x $y
+                    if($elementId){Assert-ElementPoint $request.target $elementId $x $y}
                     $actual=New-Object AIBoardDesktop+Point
                     if (-not [AIBoardDesktop]::GetCursorPos([ref]$actual) -or $actual.X -ne $x -or $actual.Y -ne $y) { Fail 'Cursor moved before click.' }
                     if (-not [AIBoardDesktop]::Click($down,$up)) { Fail 'Windows did not accept the complete click.' }
@@ -680,7 +898,12 @@ public static class AIBoardDesktop {
                 if ([AIBoardDesktop]::GetForegroundWindow() -ne $h) { Fail 'Target must be foreground for inspection.' }
                 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
                 $root=[Windows.Automation.AutomationElement]::FromHandle($h)
-                $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
+                $view=if($request.view){[string]$request.view}else{'control'}
+                $walker=Get-UiaWalker $view
+                $nativeFocusHandle=[AIBoardDesktop]::FocusedControl($h)
+                $nativeFocus=Get-NativeMetadata $h $nativeFocusHandle
+                $focusedId=Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)
+                $rootId=Get-UiaRuntimeId $root
                 $elements=New-Object 'Collections.Generic.List[object]'
                 $queue=New-Object 'Collections.Generic.Queue[object]'
                 $queue.Enqueue(@{node=$root;parent=$null;depth=0})
@@ -689,19 +912,27 @@ public static class AIBoardDesktop {
                     if([AIBoardDesktop]::GetForegroundWindow() -ne $h){Fail 'Foreground changed during inspection.'}
                     $item=$queue.Dequeue()
                     $node=$item.node
-                    $current=$node.Current
-                    $bounds=$null
-                    $rect=$current.BoundingRectangle
-                    if(-not $rect.IsEmpty -and -not [double]::IsInfinity($rect.X) -and -not [double]::IsInfinity($rect.Y) -and -not [double]::IsInfinity($rect.Width) -and -not [double]::IsInfinity($rect.Height)){
-                        $bounds=@{x=[int][Math]::Round($rect.X);y=[int][Math]::Round($rect.Y);width=[int][Math]::Round($rect.Width);height=[int][Math]::Round($rect.Height)}
+                    $snapshot=Get-ElementSnapshot $node $h $rootId
+                    $native=$snapshot.native
+                    $nativeFocused=($null -ne $native -and $snapshot.nativeHandle -eq $nativeFocusHandle)
+                    $private=$snapshot.private
+                    $caps=if($private){@{editable=$false;focusable=$false;clickable=$false;invoke=$false;select=$false;scroll=$false;scrollIntoView=$false;toggle=$false;expandCollapse=$false}}else{Get-ElementCapabilities $node $node.Current $native $nativeFocused}
+                    # A privacy transition during capability queries invalidates the whole captured label.
+                    if(Is-PrivateAncestry $node $rootId){
+                        $private=$true;$snapshot.private=$true;$snapshot.name='[password field]'
+                        $caps=@{editable=$false;focusable=$false;clickable=$false;invoke=$false;select=$false;scroll=$false;scrollIntoView=$false;toggle=$false;expandCollapse=$false}
                     }
-                    # Do not query ValuePattern, TextPattern or password values.
-                    $name=if($current.IsPassword){'[password field]'}else{[string]$current.Name}
+                    $name=$snapshot.name
                     if($name.Length -gt 512){$name=$name.Substring(0,512);$truncated=$true}
                     $index=$elements.Count
                     $elements.Add(@{index=$index;parent=$item.parent;depth=$item.depth;name=$name;
-                        controlType=[string]$current.ControlType.ProgrammaticName;enabled=[bool]$current.IsEnabled;
-                        focused=[bool]$current.HasKeyboardFocus;offscreen=[bool]$current.IsOffscreen;bounds=$bounds})
+                        controlType=$snapshot.controlType;enabled=$snapshot.enabled;
+                        focused=$snapshot.focused;offscreen=$snapshot.offscreen;bounds=$snapshot.bounds;
+                        elementId=(Get-ElementId $snapshot $view);nativeClass=if($native){$native.className}else{$null};
+                        nativeRole=if($native){$native.role}else{$null};nativeEditKind=if($native){$native.editKind}else{$null};
+                        nativeFocused=$nativeFocused;exactFocus=([bool]$focusedId -and $snapshot.runtimeId -ceq $focusedId);
+                        capabilities=$caps})
+                    if($private){$truncated=$true;continue}
                     $child=$walker.GetFirstChild($node)
                     if($item.depth -ge [int]$request.maxDepth){
                         if($null -ne $child){$truncated=$true}
@@ -715,7 +946,8 @@ public static class AIBoardDesktop {
                 }
                 if($queue.Count -gt 0){$truncated=$true}
                 if([AIBoardDesktop]::GetForegroundWindow() -ne $h){Fail 'Foreground changed during inspection.'}
-                $result=@{operation='inspect';truncated=$truncated;elements=@($elements.ToArray())}
+                if([AIBoardDesktop]::FocusedControl($h) -ne $nativeFocusHandle -or (Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)) -cne $focusedId){Fail 'Focus changed during inspection; inspect again.'}
+                $result=@{operation='inspect';view=$view;nativeFocus=$nativeFocus;truncated=$truncated;elements=@($elements.ToArray())}
             }
             'paste_text' {
                 Assert-Foreground $request.target

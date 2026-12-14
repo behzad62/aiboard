@@ -39,6 +39,21 @@ test("result reports input dispatch, not a fabricated successful content readbac
     windows: [{ ...target, title: "Test", foreground: true }] }).success, true);
 });
 
+test("extended inspection carries bounded provider identity and native focus without text or values", () => {
+  const bounds = { x: 1, y: 2, width: 100, height: 30 };
+  const element = { index: 0, parent: null, depth: 0, name: "", controlType: "ControlType.Pane",
+    enabled: true, focused: true, offscreen: false, bounds, elementId: "control:" + "b".repeat(64),
+    nativeClass: "Edit", nativeEditKind: "editable", nativeFocused: true, exactFocus: true,
+    capabilities: { editable: true, focusable: true, invoke: false, select: false, scroll: false,
+      scrollIntoView: false, toggle: false, expandCollapse: false } };
+  const snapshot = { operation: "inspect", view: "control", truncated: false, elements: [element],
+    nativeFocus: { windowId: "123", className: "Edit", editKind: "editable", bounds } };
+  assert.equal(desktopResultSchema.safeParse(snapshot).success, true);
+  assert.equal(desktopResultSchema.safeParse({ ...snapshot, elements: [{ ...element, value: "secret" }] }).success, false);
+  assert.equal(desktopResultSchema.safeParse({ ...snapshot, elements: [{ ...element, elementId: "invalid" }] }).success, false);
+  assert.equal(desktopResultSchema.safeParse({ ...snapshot, elements: Array(301).fill(element) }).success, false);
+});
+
 test("Windows backend fails closed without authorization and on unsupported platforms", async () => {
   const host = new Proxy({}, { get() { throw new Error("Unexpected host access"); } }) as ExecutionHost;
   const backend = createWindowsDesktopBackend(host);

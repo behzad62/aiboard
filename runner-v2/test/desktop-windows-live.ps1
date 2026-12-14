@@ -40,6 +40,7 @@ $script:priorText=$null
 $script:priorHadText=$false
 $script:scrollBefore=0
 $script:otherForm=$null
+$script:elementId=$null;$script:passwordBox=$null;$script:passwordCanary="AIBoard-private-fixture-only"
 function Assert-FixtureForeground {
  if([DesktopFixture]::GetForegroundWindow() -ne $script:form.Handle){throw 'Fixture is not foreground; no further input sent'}
 }
@@ -110,12 +111,35 @@ $timer.Add_Tick({
       if([DesktopFixture]::GetForegroundWindow() -ne $script:otherForm.Handle){throw 'Second fixture did not become foreground'}
       $request=@{operation='window_focus';target=$target}
     }
+    7 {$request=@{operation='inspect';target=$target;view='control';maxDepth=4;maxElements=50}}
+    8 {$request=@{operation='inspect';target=$target;view='raw';maxDepth=4;maxElements=1}}
+    9 {$request=@{operation='inspect';target=$target;view='raw';maxDepth=4;maxElements=50}}
+    10 {$script:editor.SelectAll();$request=@{operation='click';target=$target;elementId=$script:elementId;button='left';count=1}}
+    11 {$script:editor.SelectAll();$request=@{operation='click';target=$target;elementId=('raw:'+'0'*64);button='left';count=1}}
+    12 {$script:editor.Enabled=$false;$request=@{operation='click';target=$target;elementId=$script:elementId;button='left';count=1}}
+    13 {
+      $script:editor.Enabled=$true
+      $script:passwordBox=New-Object Windows.Forms.TextBox
+      $script:passwordBox.UseSystemPasswordChar=$true
+      $script:passwordBox.Text=$script:passwordCanary
+      $script:passwordBox.Dock='Top'
+      $script:form.Controls.Add($script:passwordBox)
+      $script:passwordBox.BringToFront();$script:passwordBox.Focus()
+      $request=@{operation='inspect';target=$target;view='raw';maxDepth=4;maxElements=50}
+    }
    }
    Start-Helper $request
    return
   }
   if(-not $script:proc.HasExited){return}
   $stdout=$script:proc.StandardOutput.ReadToEnd();$stderr=$script:proc.StandardError.ReadToEnd()
+  if($script:phase -in @(11,12)){
+    Assert-FixtureForeground
+    if($script:proc.ExitCode -eq 0){throw 'Stale or disabled element click did not fail closed'}
+    if($script:phase -eq 11 -and $script:editor.SelectionLength -ne $script:editor.TextLength){throw 'Unknown identity changed selection'}
+    $script:outcomes.Add("unknown/disabled element identity rejected: phase=$($script:phase)")
+    $script:proc.Dispose();$script:proc=$null;$script:phase++;return
+  }
   if($script:proc.ExitCode -ne 0){throw ('Helper failed: '+$stderr)}
   $result=$stdout | ConvertFrom-Json
   Assert-FixtureForeground
@@ -145,9 +169,25 @@ $timer.Add_Tick({
    $script:outcomes.Add("focus activated from second fixture=$($result.focused)")
    if($null -ne $script:otherForm){$script:otherForm.Close();$script:otherForm.Dispose();$script:otherForm=$null}
    if(-not $result.focused){throw 'Focus assertion failed'}
+  } elseif($script:phase -in @(7,9)){
+   $ed=@($result.elements | Where-Object {$_.nativeEditKind -eq 'editable' -and $_.nativeFocused -and $_.exactFocus -and $_.capabilities.editable -and $_.elementId})
+   if($result.nativeFocus.editKind -ne 'editable' -or $ed.Count -ne 1){throw 'Native fallback or exact focus assertion failed'}
+   if($ed[0].name -ne "[edit control]"){throw "Edit content must not be returned as Name"};if($script:phase -eq 9){$script:elementId=$ed[0].elementId}
+   $script:outcomes.Add("inspect view=$($result.view); editable=true; exactFocus=true")
+  } elseif($script:phase -eq 8){
+   if($result.view -ne 'raw' -or -not $result.truncated -or $result.elements.Count -ne 1){throw 'Bounded raw view assertion failed'}
+   $script:outcomes.Add('raw tree maxElements=1 correctly reports truncation')
+  } elseif($script:phase -eq 10){
+   if(-not $result.dispatched -or $script:editor.SelectionLength -ne 0){throw 'Element click assertion failed'}
+   $script:outcomes.Add('element click resolved the observed raw identity and cleared selection')
+  } elseif($script:phase -eq 13){
+   if($result.nativeFocus.editKind -ne 'password' -or $stdout.Contains($script:passwordCanary)){throw 'Password classification or redaction failed'}
+   $password=@($result.elements | Where-Object {$_.nativeEditKind -eq 'password' -and $_.nativeFocused -and $_.name -eq '[password field]' -and -not $_.capabilities.editable})
+   if($password.Count -ne 1){throw 'Password element metadata was not redacted'}
+   $script:outcomes.Add('password metadata redacted; no password contents returned')
   }
   $script:proc.Dispose();$script:proc=$null;$script:phase++
-  if($script:phase -eq 7){$script:timer.Stop();$script:form.Close()}
+  if($script:phase -eq 14){$script:timer.Stop();$script:form.Close()}
  } catch {
   $script:outcomes.Add($_.Exception.Message);$script:failed=$true
   $script:timer.Stop();$script:form.Close()
@@ -161,7 +201,7 @@ $form.Add_Shown({
 })
 [void]$form.ShowDialog()
 $timer.Dispose();if($null -ne $script:otherForm){$script:otherForm.Close();$script:otherForm.Dispose()};$form.Dispose()
-if($script:phase -lt 7){$script:failed=$true}
+if($script:phase -lt 14){$script:failed=$true}
 $script:outcomes | Write-Output
 if($script:failed){exit 1}
 if($script:pasteSkipped){exit 2} # Incomplete, not a passing acceptance run.

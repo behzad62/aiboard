@@ -1,5 +1,5 @@
 import { existsSync, readdirSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,7 +47,13 @@ export async function recoverWindowsDesktopClipboardOnStartup(host: ExecutionHos
   await recoverClipboard(host);
 }
 
-export function createWindowsDesktopBackend(host: ExecutionHost): DesktopBackend {
+/** One bounded observation generation per backend (a remote principal's bound broker).
+ * Tickets are random, one-use, in memory only, and expire even while waiting for owner approval.
+ * The helper receives a provider fingerprint, not the externally supplied observation ticket.
+ */
+export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now): DesktopBackend {
+  const observations = new Map<string, { fingerprint: string; windowId: string; processId: number; expiresAt: number }>();
+  const observationLifetimeMs = 120_000;
   return {
     async execute(request: DesktopRequest, control: DesktopExecutionControl, signal?: AbortSignal) {
       if (!windowsDesktopAvailable()) throw new Error("Windows desktop backend is unavailable on this platform.");
@@ -55,7 +61,22 @@ export function createWindowsDesktopBackend(host: ExecutionHost): DesktopBackend
       if ("target" in input && !isWindowsWindowId(input.target.windowId)) throw new Error("Invalid Windows window identity.");
       signal?.throwIfAborted();
       if (!control.authorize()) throw new Error("Desktop operation was not authorized.");
-      const payload = Buffer.from(JSON.stringify(input), "utf8").toString("base64");
+      const observedAt = now();
+      let observation: { fingerprint: string; windowId: string; processId: number; expiresAt: number } | undefined;
+      if (input.operation === "click" && input.elementId !== undefined) {
+        observation = observations.get(input.elementId);
+        if (!observation || observation.expiresAt <= now() || observation.windowId !== input.target.windowId ||
+          observation.processId !== input.target.processId) {
+          control.stopped?.("no_effect");
+          throw new Error("Accessibility observation is missing, expired, or belongs to another target; inspect again.");
+        }
+        // No reuse, including failed or cancelled attempts.
+        observations.delete(input.elementId);
+      }
+      if (input.operation === "inspect") observations.clear();
+      const fresh = () => observation === undefined || observation.expiresAt > now();
+      const wireInput = observation ? { ...input, elementId: observation.fingerprint, elementExpiresAt: observation.expiresAt } : input;
+      const payload = Buffer.from(JSON.stringify(wireInput), "utf8").toString("base64");
       const mutating = input.operation !== "windows_list" && input.operation !== "inspect";
       let owned: RunnerInternalOwnedProcess | undefined;
       let effectPermitted = false, verified = false, inputClosed = false, ready = false;
@@ -105,13 +126,13 @@ export function createWindowsDesktopBackend(host: ExecutionHost): DesktopBackend
         });
         const deadline = Date.now() + 30_000;
         while (Date.now() < deadline) {
-          if (signal?.aborted || protocolError || !control.authorize()) {
+          if (signal?.aborted || protocolError || !fresh() || !control.authorize()) {
             await closeInput();
             break;
           }
           const next = requests.shift();
           if (next) {
-            if (signal?.aborted || !control.authorize()) { await closeInput(); break; }
+            if (signal?.aborted || !fresh() || !control.authorize()) { await closeInput(); break; }
             if (next === "ready") {
               ready = true;
               await owned.write(Buffer.from(payload + "\n"), 1_000);
@@ -140,6 +161,23 @@ export function createWindowsDesktopBackend(host: ExecutionHost): DesktopBackend
           throw new Error("Paste was dispatched but clipboard restoration could not be confirmed.");
         }
         if (parsed.operation === "paste_text") clipboardConfirmed = true;
+        if (parsed.operation === "inspect" && input.operation === "inspect") {
+          observations.clear();
+          const expiresAt = observedAt + observationLifetimeMs;
+          // Duplicate provider fingerprints are ambiguous, never publish a usable ticket.
+          const counts = new Map<string, number>();
+          for (const element of parsed.elements) if (element.elementId) {
+            counts.set(element.elementId, (counts.get(element.elementId) ?? 0) + 1);
+          }
+          const elements = parsed.elements.map((element) => {
+            const fingerprint = element.elementId;
+            if (!fingerprint || counts.get(fingerprint) !== 1 || expiresAt <= now()) return { ...element, elementId: null };
+            const ticket = fingerprint.split(":")[0] + ":" + randomBytes(32).toString("hex");
+            observations.set(ticket, { fingerprint, windowId: input.target.windowId, processId: input.target.processId, expiresAt });
+            return { ...element, elementId: ticket };
+          });
+          return { ...parsed, elements };
+        }
         return parsed;
       } finally {
         if (owned && !verified) {
