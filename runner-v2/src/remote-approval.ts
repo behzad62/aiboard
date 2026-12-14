@@ -2,11 +2,14 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { screenshotSchema } from "./screenshot-capture.js";
+import { desktopApprovalDescription, desktopOperationForTool } from "./desktop-tools.js";
+import { desktopOperations } from "./desktop-contracts.js";
 import { gatewayCallSchema } from "./mcp-gateway-tools.js";
 import { SHELL_NAMES } from "./shell-inventory.js";
 
 export const APPROVAL_TOOLS: ReadonlySet<string> = new Set([
   "process.start", "process.run", "process.write_stdin", "process.interact", "process.signal", "mcp_tool_call", "image.capture_screenshot",
+  ...desktopOperations.map((operation) => "desktop." + operation),
 ]);
 
 export interface CommandApprovalSummary {
@@ -54,6 +57,10 @@ type TtyInput = Readable & {
 export function commandApprovalSummary(jobId: string, code: string, toolName: string, payload: unknown,
   workspace: string, forceWorkspace = false): CommandApprovalSummary {
   if (!APPROVAL_TOOLS.has(toolName) || !isRecord(payload)) throw new Error("Invalid approval payload.");
+  if (desktopOperationForTool(toolName)) {
+    return Object.freeze({ jobId, code, toolName, executable: "Native desktop",
+      argumentCount: Object.keys(payload).length, commandLine: escapeControls(desktopApprovalDescription(toolName, payload), 200), cwdCategory: "not applicable" });
+  }
   if (toolName === "image.capture_screenshot") {
     const input = screenshotSchema.parse(payload);
     const target = input.target === "window" ? input.windowTitle : input.target === "monitor" ? String(input.monitor ?? "primary") :

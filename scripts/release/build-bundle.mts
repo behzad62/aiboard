@@ -72,6 +72,14 @@ function runnerFiles(version: string, channelConfig: unknown): ArchiveFile[] {
       files.push({ path: destination, data: repoFile(path), mode: 0o644 });
     }
   }
+  for (const required of [
+    "app/runner-v2/src/desktop-contracts.js",
+    "app/runner-v2/src/desktop-tools.js",
+    "app/runner-v2/src/desktop-windows.js",
+    "app/runner-v2/src/desktop-windows.ps1",
+  ]) {
+    if (!files.some((file) => file.path === required)) throw new Error("Runner bundle missing desktop runtime file: " + required);
+  }
   const runnerPackage = JSON.parse(repoFile("runner-v2/package.json").toString("utf8")) as { engines?: unknown };
   files.push({
     path: "app/runner-v2/package.json",

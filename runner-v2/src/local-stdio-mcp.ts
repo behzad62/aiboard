@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteDatabaseLocation } from "./windows-path-limits.mjs";
@@ -60,7 +59,8 @@ export class LocalMcpSessions {
     gateway?: RemotePluginToolProvider;
   } & LocalMcpPolicyOptions) {
     if (options.statePath !== ":memory:" && !isAbsolute(options.statePath)) throw new Error("Local MCP state path must be absolute.");
-    const devicePolicyPath = options.deviceDirectory && existsSync(join(options.deviceDirectory, "remote-device.json"))
+    // Attach the authoritative device policy before pairing; the identity can appear later.
+    const devicePolicyPath = options.deviceDirectory
       ? join(options.deviceDirectory, "remote-device-policy.sqlite") : undefined;
     this.principals = options.stateDirectory ? new RemotePrincipalStore(join(options.stateDirectory, "remote-principals.sqlite"), undefined, devicePolicyPath) : undefined;
     const device = options.deviceDirectory ? new RemoteDeviceStore(options.deviceDirectory) : undefined;
@@ -173,7 +173,7 @@ export class LocalMcpSessions {
           }
           result = await originalImageOutput(this.options.host.artifacts, await this.readOriginalImage(hash), "Image artifact", IMAGE_LIMITS.maxDeliveredBytes);
         } else {
-          result = await entry.session.invoke(name, input, name === "capture_screenshot" ? signal : undefined);
+          result = await entry.session.invoke(name, input, (name === "capture_screenshot" || name.startsWith("desktop_")) ? signal : undefined);
         }
         if (this.closing || this.sessions.get(token) !== entry) throw new Error("Local MCP session is unavailable.");
         if (result.isError || !["image_inspect", "capture_screenshot", "show_image", "mcp_tool_call"].includes(name)) return result;

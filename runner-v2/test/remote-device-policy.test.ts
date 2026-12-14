@@ -84,6 +84,28 @@ test("device controls confine remote and local MCP tools and audit refusals", { 
   const local = new LocalMcpToolSession({ host, workspacePath: project, permissionProfile: "full",
     capabilitiesConfig: emptyRunnerCapabilitiesConfig(), pathGuard: guard, policy: () => principals.policy(identity),
     policyIdentity: () => identity, auditStore: principals.auditStore }, createLocalMcpOwner(0));
+  for (const name of ["desktop.windows_list", "desktop.inspect", "desktop.paste_text"]) {
+    assert.equal(remote.requiresCommandApproval(identity, name), true);
+  }
+  principals.updatePolicy(identity, { onlyHere: true }, "local");
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), "permission_denied");
+  assert.equal((await local.invoke("desktop_windows_list", {})).error?.code, "permission_denied");
+  principals.updatePolicy(identity, { onlyHere: false, readOnly: true }, "local");
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), "permission_denied");
+  principals.updatePolicy(identity, { readOnly: false, shell: false }, "local");
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), "permission_denied");
+  principals.updatePolicy(identity, { shell: true, approvals: false }, "local");
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), process.platform === "win32" ? undefined : "permission_denied");
+  assert.equal((await local.list()).some((tool) => tool.name.startsWith("desktop_")), false);
+  assert.equal((await local.invoke("desktop_windows_list", {})).error?.code, "permission_denied");
+  assert.equal((await local.invoke("desktop_paste_text", { target: { windowId: "42", processId: 7 }, text: "not sent", idempotencyKey: "never-dispatch" })).error?.code, "permission_denied");
+  if (process.platform === "win32") {
+    assert.equal(remote.authorizeJob(identity, "desktop.window_focus", { target: { windowId: "invalid", processId: 7 } }), "invalid_arguments");
+    assert.equal(remote.authorizeJob(identity, "desktop.window_focus", { target: { windowId: "9223372036854775808", processId: 7 } }), "invalid_arguments");
+  }
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", { injected: true }), "invalid_arguments");
+  assert.equal((await remote.invoke(identity, "desktop.windows_list", {})).error?.code,
+    process.platform === "win32" ? "approval_required" : "permission_denied");
   let sequence = 0;
   const call = async (role: "remote" | "local_mcp", name: string, args: Record<string, unknown>) => role === "remote"
     ? await remote.invoke(identity, name, args)

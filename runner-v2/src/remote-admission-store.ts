@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { sqliteDatabaseLocation } from "./windows-path-limits.mjs";
 
 import type { ToolResult } from "./agent-contracts.js";
+import { desktopOperations } from "./desktop-contracts.js";
 import { initializeRemoteAdmissionSchema } from "./remote-admission-schema.js";
 import type { VerifiedRemoteIdentity } from "./remote-principal.js";
 import type { McpProgress } from "./mcp-gateway-tools.js";
@@ -1038,6 +1039,8 @@ const REMOTE_EFFECT_NAMES: Readonly<Record<string, string>> = Object.freeze({
   files_write: "fs.write", files_patch: "fs.patch", files_move: "fs.move", files_delete: "fs.delete",
   files_search: "fs.search", process_start: "process.start", process_run: "process.run",
   process_write_stdin: "process.write_stdin", process_interact: "process.interact", process_signal: "process.signal",
+  ...Object.fromEntries(desktopOperations.filter((op) => op !== "windows_list" && op !== "inspect")
+    .map((op) => ["desktop_" + op, "desktop." + op])),
 });
 
 /** Adapter for RemoteToolRuntime; installation is deliberately left to trusted R1d composition. */
@@ -1058,7 +1061,7 @@ export function createRemoteAdmissionAdapter(store: RemoteAdmissionStore): NonNu
     let decision: AdmissionDecision;
     try {
       parsed = parseRemoteRequest(effect.rawRequest);
-      if (REMOTE_EFFECT_NAMES[parsed.toolId] !== effect.toolName || canonicalJson(parsed.payload) !== canonicalJson(effect.arguments)) {
+      if (parsed.operationClass !== "write" || REMOTE_EFFECT_NAMES[parsed.toolId] !== effect.toolName || canonicalJson(parsed.payload) !== canonicalJson(effect.arguments)) {
         throw new RemoteAdmissionError("invalid_request", "Request does not match the broker invocation.");
       }
       if (effect.admittedJobId !== undefined) {

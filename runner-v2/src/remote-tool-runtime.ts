@@ -1,4 +1,6 @@
 import { captureDesktopScreenshot, screenshotSchema } from "./screenshot-capture.js";
+import { createDesktopTools, desktopOperationForTool, parseDesktopToolInput } from "./desktop-tools.js";
+import { createWindowsDesktopBackend, isWindowsWindowId, windowsDesktopAvailable } from "./desktop-windows.js";
 import { gatewayCallSchema } from "./mcp-gateway-tools.js";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -90,6 +92,7 @@ const SHELL_TOOLS = new Set(["process.start", "process.run", "process.write_stdi
 const MUTATING_TOOLS = new Set([
   "fs.write", "fs.patch", "fs.move", "fs.delete", "process.start", "process.run",
   "process.write_stdin", "process.interact", "process.signal",
+  "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize",
 ]);
 const AUTHORITY_ARGUMENTS = new Set([
   "actor", "role", "runId", "sessionId", "workspace", "workspacePath", "scope", "scopeRef",
@@ -129,6 +132,8 @@ export class RemoteToolRuntime {
     return { result, brokerInvoked, ...(stopEvidence ? { stopEvidence } : {}) };
   }
 
+  supportsDesktopControl(): boolean { return windowsDesktopAvailable(); }
+
   /** Local principal and device policy are rechecked independently of relay claims. */
   authorizeJob(identity: VerifiedRemoteIdentity, name?: string, args?: unknown): string | undefined {
     const principal = this.options.principals.getOrCreate(identity);
@@ -140,6 +145,14 @@ export class RemoteToolRuntime {
       if (args !== undefined && !gatewayCallSchema.safeParse(args).success) return "invalid_arguments";
     }
     if (name === "image.capture_screenshot" && args !== undefined && !screenshotSchema.safeParse(args).success) return "invalid_arguments";
+    const desktop = name ? desktopOperationForTool(name) : undefined;
+    if (desktop) {
+      if (!windowsDesktopAvailable()) return "permission_denied";
+      if (args !== undefined) {
+        const parsed = parseDesktopToolInput(desktop, args);
+        if (!parsed.ok || ("target" in parsed.value && !isWindowsWindowId(parsed.value.target.windowId))) return "invalid_arguments";
+      }
+    }
     if (name) return policyRefusal(policy, name, args, true)?.code;
     return undefined;
   }
@@ -149,7 +162,7 @@ export class RemoteToolRuntime {
   }
 
   requiresCommandApproval(identity: VerifiedRemoteIdentity, name: string): boolean {
-    return name === "image.capture_screenshot" || (this.options.principals.policy(identity).approvals && APPROVAL_TOOLS.has(name));
+    return name === "image.capture_screenshot" || !!desktopOperationForTool(name) || (this.options.principals.policy(identity).approvals && APPROVAL_TOOLS.has(name));
   }
 
   summarizeCommandApproval(identity: VerifiedRemoteIdentity, jobId: string, code: string, name: string, args: unknown): CommandApprovalSummary {
@@ -266,6 +279,7 @@ export class RemoteToolRuntime {
         actor: { role: "remote", id: principal.principalId }, workspacePath: this.workspacePath,
         ...(signal ? { signal } : {}), ...(name === "image.inspect" ? { imageInput: true } : {}),
         ...(name === "image.capture_screenshot" ? { screenshot: { authorize: () => !authorize(), stopped: screenshotStopped } } : {}),
+        ...(desktopOperationForTool(name) ? { desktop: { authorize: () => !authorize(), stopped: screenshotStopped } } : {}),
       });
       if (!result.isError && (name === "fs.write" || name === "fs.move") && args && typeof args === "object" && !Array.isArray(args)) {
         const dest = (args as Record<string, unknown>)[name === "fs.write" ? "path" : "destination"];
@@ -402,6 +416,7 @@ async function createGovernedBinding(
       ...(localMcpDepth !== undefined ? { approve: async (request) => !request.outsideWorkspace } : {}) });
     const tools = [
       ...createFilesystemTools({ artifacts: options.host.artifacts, pathGuard }), ...createGitTools(binding.git),
+      ...createDesktopTools(createWindowsDesktopBackend(options.host)),
       // The same process tools Build's workers get (worker-runtime.ts); a client only sees them by its own names.
       ...createProcessTools({ execution: binding.commandExecution, names: "mcp",
         support: processRunSupport(binding.managedProcesses, options.host.artifacts) }),
@@ -432,6 +447,7 @@ const LOCAL_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   process_write_stdin: "process.write_stdin", process_interact: "process.interact", process_signal: "process.signal", process_list: "process.list",
   git_status: "git.status", git_diff: "git.diff", git_log: "git.log", image_inspect: "image.inspect",
   capture_screenshot: "image.capture_screenshot", show_image: "image.show",
+  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect",
 });
 const LOCAL_ALLOWED = new Set(roleAllowList("local_mcp", "local_mcp"));
 /**
@@ -503,7 +519,7 @@ export class LocalMcpToolSession {
     const bound = await this.binding();
     if (this.closed) throw new Error("Local MCP session is revoked.");
     const definitions = new Map(bound.broker.definitions().map((definition) => [definition.name, definition]));
-    const tools: LocalMcpToolDefinition[] = Object.entries(LOCAL_TOOLS).map(([name, internal]) => {
+    const tools: LocalMcpToolDefinition[] = Object.entries(LOCAL_TOOLS).filter(([, internal]) => !desktopOperationForTool(internal)).map(([name, internal]) => {
       const definition = definitions.get(internal);
       if (!definition) throw new Error(`Local MCP tool ${name} is unavailable.`);
       const schema = structuredClone(definition.inputSchema) as { type: "object"; properties?: Record<string, unknown>; required?: string[]; [key: string]: unknown };
@@ -518,11 +534,17 @@ export class LocalMcpToolSession {
         schema.properties = { ...schema.properties, idempotencyKey: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" } };
         schema.required = [...(schema.required ?? []), "idempotencyKey"];
       }
+      if (desktopOperationForTool(internal) && Array.isArray(schema.oneOf)) {
+        for (const variant of schema.oneOf as Array<{ properties?: Record<string, unknown>; required?: string[] }>) {
+          variant.properties = { ...variant.properties, idempotencyKey: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" } };
+          variant.required = [...(variant.required ?? []), "idempotencyKey"];
+        }
+      }
       const mutating = MUTATING_TOOLS.has(internal);
       const readOnly = definition.readOnly && internal !== "fs.search";
       const description = name === "image_inspect" ? "Inspect an image file in the project and return its bounded visual content." : definition.description;
       return { name, description: description + (mutating ? " The local call completes inline; job APIs are unavailable." : "") + " Artifact retrieval is not available.", inputSchema: schema,
-        annotations: { readOnlyHint: readOnly, destructiveHint: mutating, idempotentHint: readOnly, openWorldHint: internal.startsWith("process.") && mutating } };
+        annotations: { readOnlyHint: readOnly, destructiveHint: mutating, idempotentHint: readOnly, openWorldHint: (internal.startsWith("process.") || !!desktopOperationForTool(internal)) && mutating } };
     });
     // A batch entry is files_patch's own arguments, less the key: the batch has one, and each file gets it plus "-<n>".
     const patch = tools.find((tool) => tool.name === "files_patch")!;
@@ -610,6 +632,7 @@ export class LocalMcpToolSession {
     const internal = Object.hasOwn(LOCAL_TOOLS, name) ? LOCAL_TOOLS[name] : undefined;
     if (this.closed) return failure(callId, name, "principal_revoked", "Local MCP session is revoked.");
     if (!internal) return failure(callId, name, "tool_unavailable", "Tool is unavailable to local MCP.");
+    if (desktopOperationForTool(internal)) return failure(callId, name, "permission_denied", "Desktop access currently requires remote MCP owner approval and durable admission.");
     if (!input || typeof input !== "object" || Array.isArray(input)) return failure(callId, name, "invalid_arguments", "Tool arguments must be an object.");
     let args: Record<string, unknown>;
     try { args = withoutNulls(structuredClone(input)) as Record<string, unknown>; } catch { return failure(callId, name, "invalid_arguments", "Tool arguments cannot be copied safely."); }
@@ -643,7 +666,7 @@ export class LocalMcpToolSession {
       if (this.closed || this.controller.signal.aborted) return failure(callId, name, "principal_revoked", "Local MCP session is revoked.");
       const definition = bound.broker.definitions().find((item) => item.name === target);
       const properties = definition?.inputSchema.properties;
-      if (target !== "image.capture_screenshot" && (!properties || typeof properties !== "object" || Object.keys(args).some((key) => !Object.hasOwn(properties, key)))) {
+      if (target !== "image.capture_screenshot" && !desktopOperationForTool(target) && (!properties || typeof properties !== "object" || Object.keys(args).some((key) => !Object.hasOwn(properties, key)))) {
         return failure(callId, name, "invalid_arguments", "Unknown tool argument.");
       }
       return await bound.broker.invoke({ type: "tool_call", callId, name: target, arguments: args }, {
@@ -651,6 +674,9 @@ export class LocalMcpToolSession {
         workspacePath: resolve(this.options.workspacePath),
         signal: requestSignal ? AbortSignal.any([requestSignal, this.controller.signal]) : this.controller.signal,
         ...(target === "image.inspect" ? { imageInput: true } : {}),
+        ...(desktopOperationForTool(target) ? { desktop: { authorize: () =>
+          this.owner.depth === 0 && !this.closed && !this.controller.signal.aborted && !requestSignal?.aborted &&
+          !policyRefusal(this.currentPolicy(), internal, args, false, true) } } : {}),
         ...(target === "image.capture_screenshot" ? { screenshot: { authorize: () =>
           !this.closed && !policyRefusal(this.currentPolicy(), internal, args, false, true) } } : {}),
       });
@@ -693,6 +719,13 @@ export class LocalMcpToolSession {
 }
 
 function policyRefusal(policy: Readonly<RemoteDevicePolicy>, name: string, args: unknown, approvalGranted = false, local = false): { code: string; message: string } | undefined {
+  const desktop = desktopOperationForTool(name);
+  if (desktop && (local || policy.onlyHere || policy.readOnly || !policy.shell || !windowsDesktopAvailable())) {
+    return { code: "permission_denied", message: "Desktop control requires Windows and full device access outside the project." };
+  }
+  if (desktop && !approvalGranted && (!local || policy.approvals)) {
+    return { code: "approval_required", message: "A local desktop approval is required." };
+  }
   if (name === "image.capture_screenshot" && (policy.onlyHere || policy.readOnly || !policy.shell || process.platform !== "win32")) {
     return { code: "permission_denied", message: "Desktop capture requires Windows and device access outside the project." };
   }

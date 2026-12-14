@@ -465,12 +465,14 @@ const DERIVED: readonly {
   { role: "remote", broker: "remote", required: [], full: [
     "browser.click", "browser.close", "browser.drag", "browser.events", "browser.fill",
     "browser.navigate", "browser.open", "browser.screenshot", "browser.snapshot", "browser.wheel",
+    "desktop.click", "desktop.inspect", "desktop.keypress", "desktop.paste_text", "desktop.scroll", "desktop.window_focus", "desktop.window_resize", "desktop.windows_list",
     "fs.delete", "fs.list", "fs.move", "fs.patch", "fs.read", "fs.search", "fs.write",
     "git.diff", "git.log", "git.status", "image.capture_screenshot", "image.inspect", "image.show",
     "process.interact", "process.list", "process.poll", "process.read_output", "process.run", "process.signal",
     "process.start", "process.write_stdin",
   ] },
   { role: "local_mcp", broker: "local_mcp", required: [], full: [
+    "desktop.click", "desktop.inspect", "desktop.keypress", "desktop.paste_text", "desktop.scroll", "desktop.window_focus", "desktop.window_resize", "desktop.windows_list",
     "fs.delete", "fs.list", "fs.move", "fs.patch", "fs.read", "fs.search", "fs.write",
     "git.diff", "git.log", "git.status", "image.capture_screenshot", "image.inspect", "image.show",
     "process.interact", "process.list", "process.poll", "process.read_output", "process.run", "process.signal",

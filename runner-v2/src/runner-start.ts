@@ -1,6 +1,7 @@
 import { configureMcpServers, mcpConfigurationDigest } from "./mcp-configuration.js";
 import { installPlaywrightCliShims, PlaywrightCliSessions, resolvePlaywrightCliInstall } from "./playwright-cli.js";
 import { BrowserInstallService } from "./browser-install.js";
+import { recoverWindowsDesktopClipboardOnStartup } from "./desktop-windows.js";
 import { createCheckToolLookup } from "./check-tool-lookup.js";
 import { CliWorkerDetection } from "./cli-worker-detection.js";
 import { createRunnerCapabilityContract } from "./runner-capability-contract.js";
@@ -295,6 +296,8 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
       windowsJobSpare: { keepWarm: true, idleTimeoutMs: 60_000, maxSpares: 4 },
     });
     resources.executionHost = executionHost;
+    try { await recoverWindowsDesktopClipboardOnStartup(executionHost); }
+    catch { process.stderr.write("AIBoard: previous desktop clipboard recovery remains unresolved; paste may be refused.\n"); }
     const internalExecutionContext = createRunnerInternalExecutionContext({
       projectDirectory: options.projectPath,
       stateDirectory: options.stateDirectory,

@@ -274,18 +274,19 @@ export class WorkspaceStorageStore {
 
   private async withProcessLock<T>(op: () => Promise<T>): Promise<T> {
     const realRoot = await ensureSafeRootDirectory(this.rootDirectory, true);
-    const lockPath = join(realRoot!, ".workspace-store.lock");
+    // An exclusive-create sentinel (wx), not a POSIX owned-fence record lock.
+    const workspaceStoreSentinelPath = join(realRoot!, ".workspace-store.lock");
     const deadline = Date.now() + LOCK_ACQUIRE_DEADLINE_MS;
     for (;;) {
       try {
-        await writeFile(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: "wx", mode: 0o600 });
+        await writeFile(workspaceStoreSentinelPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: "wx", mode: 0o600 });
         break;
       } catch (error) {
         if (errnoCode(error) !== "EEXIST") throw error;
         try {
-          const info = await stat(lockPath);
+          const info = await stat(workspaceStoreSentinelPath);
           if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
-            await unlink(lockPath).catch(() => undefined);
+            await unlink(workspaceStoreSentinelPath).catch(() => undefined);
             continue;
           }
         } catch (statError) {
@@ -300,7 +301,7 @@ export class WorkspaceStorageStore {
     try {
       return await op();
     } finally {
-      await unlink(lockPath).catch(() => undefined);
+      await unlink(workspaceStoreSentinelPath).catch(() => undefined);
     }
   }
 

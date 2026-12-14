@@ -96,6 +96,7 @@ const SURFACES: Readonly<Record<string, RoleToolSurface>> = {
   "local_mcp:local_mcp": surface("local_mcp", "local_mcp", "none", [], [
     "fs.delete", "fs.list", "fs.move", "fs.patch", "fs.read", "fs.search", "fs.write",
     "git.diff", "git.log", "git.status", "image.inspect", "image.capture_screenshot", "image.show",
+    "desktop.windows_list", "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize", "desktop.inspect",
     "process.list", "process.poll", "process.read_output", "process.run", "process.signal",
     "process.start", "process.write_stdin", "process.interact",
   ]),
@@ -105,6 +106,7 @@ const SURFACES: Readonly<Record<string, RoleToolSurface>> = {
     "browser.navigate", "browser.open", "browser.screenshot", "browser.snapshot", "browser.wheel",
     "fs.delete", "fs.list", "fs.move", "fs.patch", "fs.read", "fs.search", "fs.write",
     "git.diff", "git.log", "git.status", "image.inspect", "image.capture_screenshot", "image.show",
+    "desktop.windows_list", "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize", "desktop.inspect",
     "process.list", "process.poll", "process.read_output", "process.run", "process.signal",
     "process.start", "process.write_stdin", "process.interact",
   ]),

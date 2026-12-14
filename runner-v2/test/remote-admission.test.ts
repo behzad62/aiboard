@@ -459,3 +459,23 @@ test("valid pairing fixtures carry signatures from the documented synthetic keys
   const relayRoot = createPublicKey({ key: Buffer.from(fixtureRoot, "base64url"), type: "spki", format: "der" });
   assert.equal(verify(null, Buffer.from(canonicalJson(unsignedSession)), relayRoot, Buffer.from(envelopeSignature as string, "base64url")), true);
 });
+
+test("production durable admission maps all six desktop mutations and deduplicates approved dispatch", async () => temporary(async (root) => {
+  const store = openStore(join(root, "desktop.sqlite"));
+  store.registerAuthenticatedEpoch(identity, "5");
+  const adapter = createRemoteAdmissionAdapter(store);
+  let count = 0;
+  try {
+    for (const op of ["window_focus", "paste_text", "click", "keypress", "scroll", "window_resize"]) {
+      const request = { ...await fixture("remote-request.valid.write.json"),
+        toolId: "desktop_" + op, idempotencyKey: "desktop-" + op, payload: { target: { windowId: "1", processId: 1 } } };
+      request.payloadDigest = remotePayloadDigest(request);
+      const invocation = { ...effect(request), toolName: "desktop." + op };
+      const result = await adapter(invocation, async () => { count++; return { ...success(), toolName: invocation.toolName }; });
+      assert.equal(result.isError, false, JSON.stringify(result));
+      const retry = await adapter(invocation, async () => { count++; return success(); });
+      assert.equal(retry.isError, false, JSON.stringify(retry));
+    }
+    assert.equal(count, 6);
+  } finally { store.close(); }
+}));

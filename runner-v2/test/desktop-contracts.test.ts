@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ExecutionHost } from "../src/execution-host.js";
+import { desktopRequestSchema, desktopResultSchema } from "../src/desktop-contracts.js";
+import { createWindowsDesktopBackend } from "../src/desktop-windows.js";
+
+const target = { windowId: "593968", processId: 41644 };
+
+test("paste preserves a multiline Unicode prompt and defaults to no submission", () => {
+  const text = "First line\n\t{ second line }\r\nسلام 🌍";
+  assert.deepEqual(desktopRequestSchema.parse({ operation: "paste_text", target, text }),
+    { operation: "paste_text", target, text, submit: false });
+  assert.equal(desktopRequestSchema.parse({ operation: "paste_text", target, text, submit: true }).operation, "paste_text");
+});
+
+test("rejects fuzzy targets, malformed identities, invalid text and additional arguments", () => {
+  for (const input of [
+    { operation: "window_focus", target: { windowTitle: "Antigravity" } },
+    { operation: "window_focus", target: { windowId: " ", processId: 1 } },
+    { operation: "window_focus", target: { windowId: "12", processId: 0 } },
+    { operation: "window_focus", target: { windowId: "12", processId: 1.5 } },
+    { operation: "paste_text", target, text: "" },
+    { operation: "paste_text", target, text: "a\0b" },
+    { operation: "paste_text", target, text: "a".repeat(262145) },
+    { operation: "paste_text", target, text: "a", submit: "true" },
+    { operation: "paste_text", target, text: "a", authorize: true },
+    { operation: "windows_list", target },
+    { operation: "shell", command: "anything" },
+  ]) assert.equal(desktopRequestSchema.safeParse(input).success, false);
+});
+
+test("result reports input dispatch, not a fabricated successful content readback", () => {
+  assert.deepEqual(desktopResultSchema.parse({ operation: "paste_text", dispatched: true,
+    submitted: false, clipboard: "changed_externally" }), { operation: "paste_text",
+    dispatched: true, submitted: false, clipboard: "changed_externally" });
+  assert.equal(desktopResultSchema.safeParse({ operation: "paste_text", dispatched: true, submitted: true,
+    clipboard: "restored", inserted: true }).success, false);
+  assert.equal(desktopResultSchema.safeParse({ operation: "windows_list",
+    windows: [{ ...target, title: "Test", foreground: true }] }).success, true);
+});
+
+test("Windows backend fails closed without authorization and on unsupported platforms", async () => {
+  const host = new Proxy({}, { get() { throw new Error("Unexpected host access"); } }) as ExecutionHost;
+  const backend = createWindowsDesktopBackend(host);
+  await assert.rejects(() => backend.execute({ operation: "paste_text", target, text: "never send" },
+    { authorize: () => false }), process.platform === "win32" ? /not authorized/ : /unavailable/);
+});
+
+test("Windows backend rejects a cancelled request before starting a helper", async () => {
+  const host = new Proxy({}, { get() { throw new Error("Unexpected host access"); } }) as ExecutionHost;
+  const backend = createWindowsDesktopBackend(host);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(() => backend.execute({ operation: "windows_list" }, { authorize: () => true },
+    controller.signal), process.platform === "win32" ? { name: "AbortError" } : /unavailable/);
+});

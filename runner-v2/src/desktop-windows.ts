@@ -1,0 +1,164 @@
+import { existsSync, readdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import type { ExecutionHost } from "./execution-host.js";
+import { createBoundedGitCommandExecutor } from "./git-preflight.js";
+import type { RunnerInternalOwnedProcess } from "./runner-internal-process-kernel.js";
+import { desktopRequestSchema, desktopResultSchema, type DesktopBackend, type DesktopExecutionControl, type DesktopRequest } from "./desktop-contracts.js";
+
+const script = fileURLToPath(new URL("./desktop-windows.ps1", import.meta.url));
+function powershellPath() {
+  return join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+export function windowsDesktopAvailable(): boolean {
+  return process.platform === "win32" && existsSync(script) && existsSync(powershellPath());
+}
+export function isWindowsWindowId(value: string): boolean {
+  return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 0x7fffffffffffffffn;
+}
+
+/** Owned two-way protocol: permits are issued after the helper takes its desktop mutex.
+ * Closing stdin denies further effects and allows clipboard cleanup before forced termination.
+ */
+async function recoverClipboard(host: ExecutionHost): Promise<"restored" | "no_journal" | "changed_externally"> {
+  // A new, independently owned process; no caller payload or cancellation token.
+  // The helper restores only an encrypted journal matching its unique clipboard marker.
+  const run = createBoundedGitCommandExecutor({
+    executionDeadlineMs: 15_000, terminationDeadlineMs: 15_000,
+    environment: host.filteredEnvironmentSource(), processKernel: host.internalProcesses, maxOutputBytes: 4096,
+  });
+  const result = await run(powershellPath(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+    "-ExecutionPolicy", "Bypass", "-File", script, "-RecoverClipboard"]);
+  const outcome = result.stdout.trim();
+  if (result.exitCode !== 0 || (outcome !== "restored" && outcome !== "no_journal" && outcome !== "changed_externally"))
+    throw new Error("Clipboard recovery is unresolved; its protected recovery record has been retained when available.");
+  return outcome;
+}
+
+/** On restart, reconcile a prior encrypted lease if one exists; never replay input. */
+export async function recoverWindowsDesktopClipboardOnStartup(host: ExecutionHost): Promise<void> {
+  if (!windowsDesktopAvailable()) return;
+  const local = process.env.LOCALAPPDATA;
+  if (!local) return;
+  const directory = join(local, "AIBoard", "DesktopRecovery");
+  if (!existsSync(directory) || !readdirSync(directory).some((name) => /^session-\d+\.bin$/.test(name))) return;
+  await recoverClipboard(host);
+}
+
+export function createWindowsDesktopBackend(host: ExecutionHost): DesktopBackend {
+  return {
+    async execute(request: DesktopRequest, control: DesktopExecutionControl, signal?: AbortSignal) {
+      if (!windowsDesktopAvailable()) throw new Error("Windows desktop backend is unavailable on this platform.");
+      const input = desktopRequestSchema.parse(request);
+      if ("target" in input && !isWindowsWindowId(input.target.windowId)) throw new Error("Invalid Windows window identity.");
+      signal?.throwIfAborted();
+      if (!control.authorize()) throw new Error("Desktop operation was not authorized.");
+      const payload = Buffer.from(JSON.stringify(input), "utf8").toString("base64");
+      const mutating = input.operation !== "windows_list" && input.operation !== "inspect";
+      let owned: RunnerInternalOwnedProcess | undefined;
+      let effectPermitted = false, verified = false, inputClosed = false, ready = false;
+      let pasteRecoveryAttempted = false, clipboardConfirmed = false;
+      const recoverPaste = async () => {
+        if (input.operation !== "paste_text" || !effectPermitted || pasteRecoveryAttempted) return undefined;
+        pasteRecoveryAttempted = true;
+        const recovery = await recoverClipboard(host);
+        clipboardConfirmed = true;
+        return recovery;
+      };
+      let outputBytes = 0, pending = Buffer.alloc(0), stderr = Buffer.alloc(0);
+      let protocolError = false, resultLine: string | undefined;
+      const requests: ("ready" | "effect")[] = [];
+      const closeInput = async () => {
+        if (!inputClosed && owned) {
+          // A successful helper may already have exited before the close request.
+          // The kernel's closeVerified independently proves terminal disposition.
+          try { await owned.closeInput(); } catch { /* closeVerified will retry/fence */ }
+          inputClosed = true;
+        }
+      };
+      try {
+        owned = await host.internalProcesses.launch({
+          principalId: "desktop-" + randomUUID(), callId: "desktop-" + randomUUID(), runId: "runner-desktop",
+          kind: "command", executable: powershellPath(),
+          arguments: ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", script, "-Governed"],
+          workingDirectory: process.cwd(), environment: Object.fromEntries(
+            Object.entries(host.filteredEnvironmentSource()).filter((item): item is [string, string] => item[1] !== undefined)),
+          access: [],
+        });
+        owned.setOutputSink((metadata, chunk) => {
+          outputBytes += chunk.byteLength;
+          if (outputBytes > 1024 * 1024) { protocolError = true; return; }
+          if (metadata.stream === "stderr") { stderr = Buffer.concat([stderr, chunk]); return; }
+          pending = Buffer.concat([pending, chunk]);
+          for (;;) {
+            const end = pending.indexOf(10);
+            if (end < 0) break;
+            const line = pending.subarray(0, end).toString("utf8").replace(/\r$/, "");
+            pending = pending.subarray(end + 1);
+            if (line === "AIBOARD_READY" && !ready && requests.length === 0) requests.push("ready");
+            else if (line === "AIBOARD_EFFECT" && ready && !resultLine && requests.length === 0) requests.push("effect");
+            else if (line.startsWith("{") && ready && !resultLine && requests.length === 0) resultLine = line;
+            else protocolError = true;
+          }
+        });
+        const deadline = Date.now() + 30_000;
+        while (Date.now() < deadline) {
+          if (signal?.aborted || protocolError || !control.authorize()) {
+            await closeInput();
+            break;
+          }
+          const next = requests.shift();
+          if (next) {
+            if (signal?.aborted || !control.authorize()) { await closeInput(); break; }
+            if (next === "ready") {
+              ready = true;
+              await owned.write(Buffer.from(payload + "\n"), 1_000);
+            } else {
+              effectPermitted ||= mutating;
+              await owned.write(Buffer.from("ALLOW\n"), 1_000);
+            }
+          }
+          if ((await owned.reconcile()).state === "exited") break;
+          await delay(20);
+        }
+        await closeInput();
+        const disposition = await owned.closeVerified({ shutdownTimeoutMs: 5_000, terminationTimeoutMs: 15_000 });
+        verified = true;
+        if (signal?.aborted || protocolError || disposition.exitCode !== 0 || !resultLine) await recoverPaste();
+        signal?.throwIfAborted();
+        if (protocolError || disposition.exitCode !== 0 || !resultLine) {
+          const reason = stderr.toString("utf8").match(/^AIBOARD_DESKTOP: ([^\r\n]{1,256})$/m)?.[1];
+          throw new Error(reason ?? "Windows desktop operation failed; dispatched effects or clipboard recovery may be unknown.");
+        }
+        const parsed = desktopResultSchema.parse(JSON.parse(resultLine));
+        if (parsed.operation !== input.operation) throw new Error("Unexpected desktop operation result.");
+        if (parsed.operation === "paste_text" && parsed.clipboard === "restore_failed") {
+          const recovered = await recoverPaste();
+          if (recovered === "restored") return { ...parsed, clipboard: "restored" };
+          throw new Error("Paste was dispatched but clipboard restoration could not be confirmed.");
+        }
+        if (parsed.operation === "paste_text") clipboardConfirmed = true;
+        return parsed;
+      } finally {
+        if (owned && !verified) {
+          try {
+            await closeInput();
+            await owned.closeVerified({ shutdownTimeoutMs: 5_000, terminationTimeoutMs: 15_000 });
+            verified = true;
+          } catch { /* No verified stop evidence on failed cleanup. */ }
+        }
+        if (verified) {
+          if (input.operation === "paste_text" && effectPermitted && !clipboardConfirmed && !pasteRecoveryAttempted) {
+            await recoverPaste();
+          }
+          // A failed or unresolved recovery must not become verified cancellation evidence.
+          if (input.operation !== "paste_text" || !effectPermitted || clipboardConfirmed) {
+            control.stopped?.(effectPermitted ? "effect_outcome_unknown" : "no_effect");
+          }
+        }
+      }
+    },
+  };
+}
