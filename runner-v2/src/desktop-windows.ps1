@@ -153,10 +153,18 @@ public static class AIBoardDesktop {
     private static bool IsSafeTextFormat(uint id) { return id==1 || id==7 || id==13 || id==16; }
     private const int ClipboardByteLimit=8*1024*1024;
     private static readonly uint LeaseFormat=RegisterClipboardFormat("AIBoard.Desktop.ClipboardLease.v1");
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentProcessId();
+    [DllImport("kernel32.dll",SetLastError=true)] private static extern bool ProcessIdToSessionId(uint processId,out uint sessionId);
+    public static uint CurrentSessionId() {
+        uint sessionId;
+        if(!ProcessIdToSessionId(GetCurrentProcessId(),out sessionId))
+            throw new InvalidOperationException("Cannot determine the current Windows session.");
+        return sessionId;
+    }
     private static string JournalPath() {
         string root=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if(String.IsNullOrEmpty(root)) throw new InvalidOperationException("Local clipboard recovery storage unavailable.");
-        return System.IO.Path.Combine(root,"AIBoard","DesktopRecovery","session-"+System.Diagnostics.Process.GetCurrentProcess().SessionId+".bin");
+        return System.IO.Path.Combine(root,"AIBoard","DesktopRecovery","session-"+CurrentSessionId()+".bin");
     }
     // Only ordinary HGLOBAL text formats can be safely restored by this helper.
     public sealed class ClipboardLease : IDisposable {
@@ -497,7 +505,7 @@ public static class AIBoardDesktop {
     }
     function Normalize-EditText([string]$text) { return $text.Replace([string][char]13+[char]10,[string][char]10).Replace([string][char]13,[string][char]10) }
     function Assert-Desktop {
-        if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+        if (-not [Environment]::UserInteractive -or [AIBoardDesktop]::CurrentSessionId() -eq 0) {
             Fail 'Desktop control requires an interactive Windows session.'
         }
         $desktop = [AIBoardDesktop]::OpenInputDesktop(0, $false, 1)
