@@ -423,14 +423,15 @@ export class VerificationWorkspaceManager {
     readonly lockfile: string;
   }): Promise<string | undefined> {
     const lockfileName = provisioning.lockfile.trim();
-    if (!lockfileName || lockfileName.includes("/") || lockfileName.includes("\\") || lockfileName.includes("..")) {
+    if (!["npm-shrinkwrap.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"].includes(lockfileName)) {
       return undefined;
     }
     const pkgPath = resolve(this.workspacePath, "package.json");
-    const lockPath = resolve(this.workspacePath, lockfileName);
+    // This is a package-manager dependency input, not an owned fence-lock path.
+    const dependencyManifestPath = resolve(this.workspacePath, lockfileName);
     const [pkgStat, lockStat] = await Promise.all([
       lstat(pkgPath).catch(() => undefined),
-      lstat(lockPath).catch(() => undefined),
+      lstat(dependencyManifestPath).catch(() => undefined),
     ]);
     if (
       !pkgStat || !pkgStat.isFile() || pkgStat.isSymbolicLink() ||
@@ -440,7 +441,7 @@ export class VerificationWorkspaceManager {
     }
     const [pkgBytes, lockBytes] = await Promise.all([
       readFile(pkgPath).catch(() => undefined),
-      readFile(lockPath).catch(() => undefined),
+      readFile(dependencyManifestPath).catch(() => undefined),
     ]);
     if (!pkgBytes || !lockBytes) return undefined;
     try {

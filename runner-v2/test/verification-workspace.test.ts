@@ -350,6 +350,14 @@ test("lockfile-keyed dependency cache links node_modules across disposable works
     });
     try {
       const ws1 = await first.create();
+      // A non-package filename must never be read as a dependency cache input.
+      writeFileSync(join(ws1.path, ".fence.lock"), "not a package lockfile");
+      try {
+        const invalid = await first.tryLinkCachedDependencies({ manager: "npm", lockfile: ".fence.lock" });
+        assert.deepEqual(invalid, { linked: false });
+      } finally {
+        rmSync(join(ws1.path, ".fence.lock"), { force: true });
+      }
       const miss = await first.tryLinkCachedDependencies({ manager: "npm", lockfile: "package-lock.json" });
       assert.equal(miss.linked, false);
       assert.ok(miss.key && /^[a-f0-9]{64}$/.test(miss.key));

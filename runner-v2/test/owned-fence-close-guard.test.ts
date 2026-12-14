@@ -60,6 +60,20 @@ test("the close guard catches a planted open of a lock path, in every spelling t
   for (const text of allowed) assert.deepEqual(lockFileOpens([{ name: "allowed.ts", text }]), [], text);
 });
 
+test("dependency manifests and exclusive-create storage sentinels are not owned fence locks", () => {
+  const separatePaths = [
+    'import { readFile } from "node:fs/promises"; export async function f(root: string) { const dependencyManifestPath = join(root, "package-lock.json"); return readFile(dependencyManifestPath); }',
+    'import { writeFile } from "node:fs/promises"; export async function f(root: string) { const workspaceStoreSentinelPath = join(root, ".workspace-store.lock"); return writeFile(workspaceStoreSentinelPath, "owner", { flag: "wx", mode: 0o600 }); }',
+  ];
+  for (const text of separatePaths) {
+    assert.deepEqual(lockFileOpens([{ name: "separate.ts", text }]), []);
+    // Changing either path to an actual fence file must still trigger the guard,
+    // regardless of the variable's descriptive name.
+    const fence = text.replace(/(?:package-lock\.json|\.workspace-store\.lock)/, ".fence.lock");
+    assert.equal(lockFileOpens([{ name: "separate.ts", text: fence }]).length, 1);
+  }
+});
+
 // The static guard sees lock paths by name; a directory walk reaches them by readdir. The artifact scan walks the
 // whole state directory while the Runner may hold any lock in it, so: hold the locks it would meet, run the scan, and
 // another process must still find every one held.
