@@ -57,6 +57,7 @@ export interface RemoteStatusReport {
   /** The shells a script can run in, such as "powershell 5.1" or "pwsh 7.6" (shell-inventory.ts), so a client can pick one. */
   readonly shells?: readonly string[];
   readonly mcpTaskInput?: true;
+  readonly desktopControl?: true;
 }
 
 export interface RemoteResponseMessage {
@@ -110,6 +111,7 @@ export interface RemoteRequestRuntime {
   invoke(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal?: AbortSignal, rawRequest?: string, jobId?: string): Promise<ToolResult>;
   invokeAdmitted?(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal: AbortSignal, rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted?: boolean): Promise<RemoteInvocationResult>;
   authorizeJob?(identity: VerifiedRemoteIdentity, name?: string, args?: unknown): string | undefined;
+  supportsDesktopControl?(): boolean;
   latestPolicyNarrowing(identity: VerifiedRemoteIdentity): string | undefined;
   requiresCommandApproval?(identity: VerifiedRemoteIdentity, name: string): boolean;
   summarizeCommandApproval?(identity: VerifiedRemoteIdentity, jobId: string, code: string, name: string, args: unknown): CommandApprovalSummary;
@@ -165,6 +167,7 @@ export const REMOTE_TOOL_ID_TO_RUNNER: Readonly<Record<string, string>> = Object
   git_log: "git.log",
   image_inspect: "image.inspect",
   capture_screenshot: "image.capture_screenshot",
+  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect",
   show_image: "image.show",
 });
 
@@ -179,7 +182,8 @@ const MAX_STUB_ARTIFACTS = 256;
 const MAX_INDEX_ARTIFACTS = 100_000;
 const MAX_INDEX_BYTES = MAX_INDEX_ARTIFACTS * 67 + 2;
 const EFFECT_TOOL_IDS: ReadonlySet<string> = new Set(["files_write", "files_patch", "files_move", "files_delete",
-  "process_start", "process_run", "process_write_stdin", "process_interact", "process_signal"]);
+  "process_start", "process_run", "process_write_stdin", "process_interact", "process_signal",
+  "desktop_window_focus", "desktop_paste_text", "desktop_click", "desktop_keypress", "desktop_scroll", "desktop_window_resize"]);
 
 export interface RemoteConnectorOptions {
   readonly deviceStore: RemoteDeviceStore;
@@ -910,7 +914,7 @@ export class RemoteConnector {
     if (!owner || this.options.runtime.authorizeJob?.(owner)) return identity;
     const job = this.options.admission.getJob(owner, jobId);
     // These jobs can contain private screen pixels or downstream tool data.
-    if (job && ["capture_screenshot", "show_image", "mcp_tool_call"].includes(job.toolId)) return identity;
+    if (job && (job.toolId.startsWith("desktop_") || ["capture_screenshot", "show_image", "mcp_tool_call"].includes(job.toolId))) return identity;
     return owner;
   }
 
@@ -1275,7 +1279,9 @@ export class RemoteConnector {
         if (!processId) throw new Error("Managed process identity is unavailable.");
         admission.bindStartedProcess(identity, jobId, processId);
       }
-      const unknown = isUnknownResult(result) || (entry.isPlugin && result.isError &&
+      const unknown = isUnknownResult(result) ||
+        (entry.runnerName.startsWith("desktop.") && isEffect(request) && result.isError && brokerInvoked && stopEvidence?.effect !== "no_effect") ||
+        (entry.isPlugin && result.isError &&
         (entry.controller.signal.aborted || (this.pluginDegradedReason !== undefined &&
           /crash|closed|unavailable|restart/i.test(result.error?.message ?? ""))));
       if (entry.controller.signal.aborted && entry.runnerName === "process.start" && !result.isError) {
@@ -1453,7 +1459,7 @@ export class RemoteConnector {
     if (!report) return;
     try {
       void Promise.resolve(transport.send({ type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
-        platform: report.platform, policy: { ...report.policy }, ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
+        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
     } catch { /* same */ }
   }
 }

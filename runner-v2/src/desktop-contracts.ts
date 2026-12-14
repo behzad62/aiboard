@@ -1,0 +1,121 @@
+import { z } from "zod/v4";
+
+/** Desktop targets are identities observed from the backend, never fuzzy window titles. */
+export const desktopWindowSchema = z.object({
+  windowId: z.string().min(1).max(128).regex(/^[^\x00-\x20\x7f]+$/),
+  processId: z.number().int().positive().max(0xffffffff),
+}).strict();
+
+const desktopCoordinate = z.number().int().min(-100000).max(100000);
+const desktopSize = z.number().int().min(1).max(20000);
+export const desktopKeySchema = z.enum([
+  "Enter", "Escape", "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
+  "Left", "Right", "Up", "Down", "Space",
+  "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+  "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+]);
+const modifiers = z.array(z.enum(["Control", "Alt", "Shift"])).max(3)
+  .refine((items) => new Set(items).size === items.length, "Duplicate modifier");
+
+export const desktopRequestSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("windows_list") }).strict(),
+  z.object({ operation: z.literal("window_focus"), target: desktopWindowSchema }).strict(),
+  z.object({ operation: z.literal("click"), target: desktopWindowSchema,
+    x: desktopCoordinate, y: desktopCoordinate, button: z.enum(["left", "right", "middle"]).default("left"),
+    count: z.union([z.literal(1), z.literal(2)]).default(1),
+  }).strict(),
+  z.object({ operation: z.literal("keypress"), target: desktopWindowSchema,
+    key: desktopKeySchema, modifiers: modifiers.default([]),
+  }).strict(),
+  z.object({ operation: z.literal("scroll"), target: desktopWindowSchema,
+    x: desktopCoordinate, y: desktopCoordinate, axis: z.enum(["vertical", "horizontal"]),
+    steps: z.number().int().min(-10).max(10).refine((n) => n !== 0),
+  }).strict(),
+  z.discriminatedUnion("mode", [
+    z.object({ operation: z.literal("window_resize"), target: desktopWindowSchema,
+      mode: z.literal("maximize"),
+    }).strict(),
+    z.object({ operation: z.literal("window_resize"), target: desktopWindowSchema,
+      mode: z.literal("bounds"), x: desktopCoordinate, y: desktopCoordinate,
+      width: desktopSize, height: desktopSize,
+    }).strict(),
+  ]),
+  z.object({ operation: z.literal("inspect"), target: desktopWindowSchema,
+    maxDepth: z.number().int().min(0).max(8).default(4),
+    maxElements: z.number().int().min(1).max(300).default(100),
+  }).strict(),
+  z.object({
+    operation: z.literal("paste_text"),
+    target: desktopWindowSchema,
+    text: z.string().min(1).max(262144).refine((text) => !text.includes("\0"), "NUL is not supported by the clipboard"),
+    submit: z.boolean().default(false),
+  }).strict(),
+]);
+
+/** A named tool has an operation-specific schema without a redundant operation argument. */
+const desktopInputSchemas = new Map<string, z.ZodType>();
+for (const schema of desktopRequestSchema.options) {
+  if (schema instanceof z.ZodObject) {
+    const name = schema.shape.operation.value;
+    const { operation: _operation, ...shape } = schema.shape;
+    desktopInputSchemas.set(name, z.strictObject(shape));
+  } else {
+    desktopInputSchemas.set("window_resize", z.discriminatedUnion("mode",
+      [schema.options[0].omit({ operation: true }), schema.options[1].omit({ operation: true })]));
+  }
+}
+
+export const desktopOperations = [
+  "windows_list", "window_focus", "paste_text", "click", "keypress", "scroll", "window_resize", "inspect",
+] as const;
+export type DesktopOperation = typeof desktopOperations[number];
+
+export function desktopInputSchema(operation: DesktopOperation): z.ZodType {
+  const schema = desktopInputSchemas.get(operation);
+  if (!schema) throw new Error("Unknown desktop operation.");
+  return schema;
+}
+
+export type DesktopRequest = z.input<typeof desktopRequestSchema>;
+export type ParsedDesktopRequest = z.output<typeof desktopRequestSchema>;
+export const desktopResultSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("windows_list"), windows: z.array(desktopWindowSchema.extend({
+    title: z.string(), foreground: z.boolean(),
+  })) }).strict(),
+  z.object({ operation: z.literal("window_focus"), focused: z.literal(true) }).strict(),
+  z.object({ operation: z.literal("click"), dispatched: z.literal(true), count: z.union([z.literal(1), z.literal(2)]) }).strict(),
+  z.object({ operation: z.literal("keypress"), dispatched: z.literal(true) }).strict(),
+  z.object({ operation: z.literal("scroll"), dispatched: z.literal(true) }).strict(),
+  z.object({ operation: z.literal("window_resize"), maximized: z.boolean(),
+    bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().positive(), height: z.number().int().positive() }).strict(),
+  }).strict(),
+  z.object({ operation: z.literal("inspect"), truncated: z.boolean(),
+    elements: z.array(z.object({
+      index: z.number().int().nonnegative(),
+      parent: z.number().int().nonnegative().nullable(),
+      depth: z.number().int().nonnegative(),
+      name: z.string(),
+      controlType: z.string(),
+      enabled: z.boolean(),
+      focused: z.boolean(),
+      offscreen: z.boolean(),
+      bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().nonnegative(), height: z.number().int().nonnegative() }).nullable(),
+    }).strict()).max(300),
+  }).strict(),
+  z.object({ operation: z.literal("paste_text"), dispatched: z.literal(true), submitted: z.boolean(),
+    clipboard: z.enum(["restored", "changed_externally", "restore_failed"]),
+  }).strict(),
+]);
+export type DesktopResult = z.output<typeof desktopResultSchema>;
+
+/** Supplied by trusted composition, not by the caller's tool arguments. */
+export interface DesktopExecutionControl {
+  authorize(): boolean;
+  stopped?(effect: "no_effect" | "effect_outcome_unknown"): void;
+}
+
+export interface DesktopBackend {
+  execute(request: DesktopRequest, control: DesktopExecutionControl, signal?: AbortSignal): Promise<DesktopResult>;
+}

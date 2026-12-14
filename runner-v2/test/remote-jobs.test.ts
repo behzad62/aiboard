@@ -482,7 +482,10 @@ test("the real plugin provider preserves only locally proved MCP not-sent eviden
       throw new McpProtocolError("mcp_request_cancelled", "Fixture cancellation", outcome);
     },
   };
-  const runtime = { remoteAdmittedTools: async () => ({ tools: [tool], unavailable: [], close: async () => undefined }) } as unknown as ManagedMcpRuntime;
+  const runtime = {
+    remoteExposedServerNames: async () => ["fixture"],
+    remoteAdmittedTools: async () => ({ tools: [tool], unavailable: [], close: async () => undefined }),
+  } as unknown as ManagedMcpRuntime;
   const provider = createRemotePluginToolProvider(runtime, {
     generation: async () => 1, artifacts: new ArtifactStore(join(root, "artifacts")), workspacePath: root,
   });
@@ -817,4 +820,23 @@ test("signed jobs_status recovers only the original unknown MCP job and does not
   const result=await h.response(h.request({toolId:"jobs_result",payload:{jobId}}));
   assert.match(Buffer.from((result.data as {inline:string}).inline,"base64").toString("utf8"),/fixture output/);
   assert.equal(recovered,1);assert.equal(dispatched,1);
+});
+
+test("desktop enumeration and accessibility jobs never share results with peer conversations", async (t) => {
+  const h = await harness(t);
+  await h.connect();
+  for (const toolId of ["desktop_windows_list", "desktop_inspect"]) {
+    const payload = toolId === "desktop_inspect" ? { target: { windowId: "1", processId: 1 } } : {};
+    const request = h.request({ toolId, operationClass: "read", payload });
+    const result = await h.response(request);
+    assert.ok(result.response.jobId);
+    const jobId = result.response.jobId!;
+    await h.waitState(request, jobId, "completed");
+    const owned = await h.response(h.request({ toolId: "jobs_result", payload: { jobId } }));
+    assert.ok(owned.data);
+    for (const tool of ["jobs_status", "jobs_events", "jobs_result"]) {
+      const peer = await h.response(h.request({ clientId: "client-b", toolId: tool, payload: { jobId } }));
+      assert.equal(peer.response.errorCode, "not_found");
+    }
+  }
 });

@@ -21,6 +21,7 @@ import { parseLauncherArguments, runLauncher, runnerSpawnArguments } from "../sr
 import { createLocalMcpProxy, LOCAL_MCP_INSTRUCTIONS, LocalMcpSessions } from "../src/local-stdio-mcp.js";
 import { snapshotNativeBuildAmbientEnvironment } from "../src/native-build-factory.js";
 import { emptyRunnerCapabilitiesConfig } from "../src/runner-capabilities-config.js";
+import { RemotePrincipalStore, type VerifiedRemoteIdentity } from "../src/remote-principal.js";
 import type { RunSupervisor } from "../src/run-supervisor.js";
 
 type CallResult = { content: Array<{ type: string; text?: string }>; isError?: boolean };
@@ -321,4 +322,35 @@ test("initialize gives a local client the relay's guidance, less what only the r
   assert.equal(LOCAL_MCP_INSTRUCTIONS, expected, "change the relay's text with this one, or list the difference in REMOTE_ONLY_WORDING");
   assert.equal(LOCAL_MCP_INSTRUCTIONS.length, 1395);
   assert.ok(LOCAL_MCP_INSTRUCTIONS.length < 1500, "this text sits in every session's context");
+});
+
+test("local MCP observes authoritative device policy after pairing during its lifetime", async () => {
+  const root = await mkdtemp(join(process.cwd(), "runner-v2", "test", ".local-pair-policy-"));
+  const state = join(root, "state"), device = join(root, "device");
+  await mkdir(state); await mkdir(device);
+  let identity: VerifiedRemoteIdentity | undefined;
+  let dispatched = false;
+  const sessions = new LocalMcpSessions({
+    host: {} as ExecutionHost, workspacePath: root, statePath: join(state, "owners.sqlite"),
+    stateDirectory: state, deviceDirectory: device, permissionProfile: "full",
+    capabilitiesConfig: emptyRunnerCapabilitiesConfig(), policyIdentity: () => identity,
+    gateway: { invoke: async () => { dispatched = true; throw new Error("must not dispatch"); } } as never,
+  });
+  let writer: RemotePrincipalStore | undefined;
+  try {
+    await sessions.recover();
+    const issued = sessions.mint(0);
+    identity = { accountId: "account", clientId: "client", deviceId: "device" };
+    writer = new RemotePrincipalStore(join(root, "paired", "principals.sqlite"), undefined, join(device, "remote-device-policy.sqlite"));
+    writer.getOrCreate(identity);
+    writer.updatePolicy(identity, { readOnly: true, onlyHere: true, shell: false }, "local");
+    const result = await sessions.perform(issued.token, { operation: "call", name: "mcp_tool_call", arguments: {} }) as CallResult;
+    assert.equal(result.isError, true);
+    assert.match(resultText(result), /policy does not allow/);
+    assert.equal(dispatched, false);
+  } finally {
+    await sessions.close();
+    writer?.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

@@ -50,7 +50,7 @@ class FixtureTransport implements RemoteTransport {
   response(requestId: string) { return this.sent.find((frame) => frame.response.requestId === requestId); }
 }
 
-async function harness(t: test.TestContext, approvals: boolean) {
+async function harness(t: test.TestContext, approvals: boolean, desktopFault?: "before" | "after" | "cancel-before" | "cancel-after") {
   const root = await mkdtemp(join(tmpdir(), "aiboard-s1b2-"));
   const state = join(root, "state");
   await mkdir(state);
@@ -74,9 +74,19 @@ async function harness(t: test.TestContext, approvals: boolean) {
     invokeAdmitted: async (_identity, name, _args, _signal, _raw, _jobId, beforeBroker, approvalGranted) => {
       if (beforeBroker && !beforeBroker()) return { result: success(name), brokerInvoked: false };
       calls.push({ name, approvalGranted: approvalGranted === true });
+      if (name.startsWith("desktop.") && desktopFault) {
+        if (desktopFault.startsWith("cancel-") && !_signal.aborted) {
+          await new Promise<void>((resolve) => _signal.addEventListener("abort", () => resolve(), { once: true }));
+        }
+        return { result: { ...success(name), isError: true, error: {
+          code: "desktop_helper_failed", message: "simulated failure",
+        } }, brokerInvoked: true, stopEvidence: {
+          effect: desktopFault.endsWith("before") ? "no_effect" as const : "effect_outcome_unknown" as const,
+        } };
+      }
       return { result: success(name), brokerInvoked: true };
     },
-    requiresCommandApproval: (_identity, name) => approvals && APPROVAL_TOOLS.has(name),
+    requiresCommandApproval: (_identity, name) => name.startsWith("desktop.") || (approvals && APPROVAL_TOOLS.has(name)),
     summarizeCommandApproval: (_identity, jobId, code, name, args) => commandApprovalSummary(jobId, code, name, args, root),
   };
   const transport = new FixtureTransport();
@@ -504,3 +514,58 @@ test("approvals travel only over the HMAC-keyed launcher control channel", async
   assert.deepEqual(answers, ["job-7:bbbb:true"]);
   await assert.rejects(requestLauncherApproval(control.instance, key, { jobId: "job 7", nonce: pending.nonce, approved: true }), /Invalid approval answer/);
 });
+
+test("desktop paste always waits for approval and retries never dispatch twice", async (t) => {
+  const h = await harness(t, false);
+  const payload = { target: { windowId: "123", processId: 456 }, text: "private first\nsecond\t{literal}", submit: true };
+  const patch = { toolId: "desktop_paste_text", operationClass: "write" as const, payload, idempotencyKey: "desktop-paste-once" };
+  const original = await h.submit(h.request(patch));
+  assert.equal(original.status, "awaiting_approval");
+  const retry = await h.submit(h.request(patch));
+  assert.equal(retry.jobId, original.jobId);
+  assert.equal(h.calls.length, 0);
+  const pending = h.connector.pendingCommandApproval();
+  assert.ok(pending);
+  assert.match(pending.summary.commandLine, /submit=true/);
+  assert.doesNotMatch(pending.summary.commandLine, /private first/);
+  assert.equal(h.connector.answerCommandApproval(original.jobId!, pending.nonce, true), true);
+  await h.state(original.jobId!, "completed");
+  const after = await h.submit(h.request(patch));
+  assert.equal(after.jobId, original.jobId);
+  assert.deepEqual(h.calls, [{ name: "desktop.paste_text", approvalGranted: true }]);
+});
+
+for (const fault of ["before", "after"] as const) {
+  test("desktop " + fault + "-dispatch failure settles safely and never repeats", async (t) => {
+    const h = await harness(t, false, fault);
+    const patch = { toolId: "desktop_paste_text", operationClass: "write" as const,
+      payload: { target: { windowId: "123", processId: 456 }, text: "literal", submit: true },
+      idempotencyKey: "desktop-fault-once" };
+    const job = await h.submit(h.request(patch));
+    const pending = h.connector.pendingCommandApproval()!;
+    assert.equal(h.connector.answerCommandApproval(job.jobId!, pending.nonce, true), true);
+    await h.state(job.jobId!, fault === "before" ? "failed" : "outcome_unknown");
+    const retry = await h.submit(h.request(patch));
+    assert.equal(retry.jobId, job.jobId);
+    assert.equal(h.calls.length, 1);
+  });
+}
+for (const fault of ["cancel-before", "cancel-after"] as const) {
+  test("desktop " + fault + " retains stop evidence", async (t) => {
+    const h = await harness(t, false, fault);
+    const patch = { toolId: "desktop_paste_text", operationClass: "write" as const,
+      payload: { target: { windowId: "123", processId: 456 }, text: "literal", submit: true },
+      idempotencyKey: "desktop-cancel-once" };
+    const job = await h.submit(h.request(patch));
+    const pending = h.connector.pendingCommandApproval()!;
+    assert.equal(h.connector.answerCommandApproval(job.jobId!, pending.nonce, true), true);
+    await h.state(job.jobId!, "running");
+    for (let i=0; i<100 && h.calls.length===0; i++) await tick();
+    assert.equal(h.calls.length, 1);
+    await h.frame(h.request({ toolId: "jobs_cancel", payload: { jobId: job.jobId }, idempotencyKey: "desktop-cancel-request" }));
+    await h.state(job.jobId!, fault === "cancel-before" ? "cancelled" : "outcome_unknown");
+    const retry = await h.submit(h.request(patch));
+    assert.equal(retry.jobId, job.jobId);
+    assert.equal(h.calls.length, 1);
+  });
+}

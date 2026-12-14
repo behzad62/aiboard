@@ -137,3 +137,23 @@ function context() {
     actor: { role: "worker" as const, id: "worker_1" },
   };
 }
+
+test("desktop paste fingerprint is deterministic without persisting literal prompt text", () => {
+  const privateText = "distinctive private desktop prompt\nline 2";
+  const call = { type: "tool_call" as const, callId: "desktop-key", name: "desktop.paste_text",
+    arguments: { target: { windowId: "42", processId: 7 }, text: privateText, submit: true } };
+  const fingerprint = toolInvocationFingerprint(call);
+  assert.match(fingerprint, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(fingerprint, toolInvocationFingerprint(call));
+  assert.notEqual(fingerprint, toolInvocationFingerprint({ ...call, arguments: { ...call.arguments, text: "different" } }));
+  const root = mkdtempSync(join(tmpdir(), "aiboard-desktop-ledger-"));
+  const ledger = new SqliteToolLedger(join(root, "ledger.sqlite"));
+  try {
+    ledger.begin({ key: toolInvocationKey(context(), call.callId), fingerprint, callId: call.callId,
+      toolName: call.name, runId: "run_1", sessionId: "session_1", replaySafe: false, effect: "external",
+      access: { capability: call.name }, outsideWorkspace: false, occurredAt: "2026-12-14T00:00:00.000Z" });
+    const events = ledger.events(toolInvocationKey(context(), call.callId));
+    assert.equal(events[0]?.fingerprint, fingerprint);
+    assert.ok(!JSON.stringify(events).includes(privateText));
+  } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});

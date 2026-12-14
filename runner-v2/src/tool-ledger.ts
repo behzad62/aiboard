@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   AgentActor,
   ToolAccessRequest,
@@ -74,7 +75,10 @@ export function toolInvocationKey(
 }
 
 export function toolInvocationFingerprint(call: ToolCallBlock): string {
-  return canonicalJson([call.name, call.arguments]);
+  const canonical = canonicalJson([call.name, call.arguments]);
+  // Desktop tools have no legacy fingerprints and do not need argument reconstruction.
+  // Preserve compatibility with historical evidence consumers for other tool classes.
+  return call.name.startsWith("desktop.") ? "sha256:" + createHash("sha256").update(canonical, "utf8").digest("hex") : canonical;
 }
 
 function canonicalJson(value: unknown): string {
