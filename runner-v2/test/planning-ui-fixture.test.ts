@@ -259,6 +259,7 @@ test("actual supervisor pause and attachment controller retain manual ownership 
  const engineEffect = nodesMatching(clientSource, ts.isArrowFunction).find(node => node.getText(clientSource).includes("startedRef.current = true") && node.getText(clientSource).includes("runClientDiscussion("));
  assert.ok(engineEffect);
  let loads = 0, engineAdmissions = 0, buildStatus = "paused", browserStatus = "stopped", nextHandle = 0;
+ let discussionId = RUN_ID;
  const scheduled = new Map<number, () => Promise<void>>();
  const startedRef = { current: false };
  const options = {
@@ -266,7 +267,7 @@ test("actual supervisor pause and attachment controller retain manual ownership 
   load: async () => { loads += 1; return { runState: supervisor.getRun(RUN_ID).state, projection: { status: buildStatus } }; },
   apply: (snapshot: { projection: { status: string } }) => {
    browserStatus = runInNewContext("exports.nativeBuildDiscussionStatus(projection)", { exports, projection: snapshot.projection });
-   runInNewContext("(" + engineEffect.getText(clientSource) + ")()", { id: RUN_ID, discussion: {}, status: browserStatus, folderGrant: "ready", startedRef,
+   runInNewContext("(" + engineEffect.getText(clientSource) + ")()", { id: RUN_ID, discussion: { id: discussionId }, status: browserStatus, folderGrant: "ready", startedRef,
     setStreamConnected: () => undefined, handleEventRef: { current: () => undefined }, requestCommandApproval: () => assert.fail("No command approval expected"),
     runClientDiscussion: async () => { engineAdmissions += 1; } });
   },
@@ -284,9 +285,17 @@ test("actual supervisor pause and attachment controller retain manual ownership 
   assert.equal(loads, 1, "The fixture supervisor must already be paused so polling cannot re-admit the active browser engine");
   assert.equal(browserStatus, "stopped");
   assert.equal(engineAdmissions, 0);
+  discussionId = "stale-discussion";
   controller.wake();
   await tick();
   assert.equal(loads, 2, "An explicit wake must still load the current state");
+  assert.equal(browserStatus, "running");
+  assert.equal(engineAdmissions, 0, "An active snapshot for a stale discussion must not admit the browser engine");
+  assert.equal(startedRef.current, false);
+  discussionId = RUN_ID;
+  controller.wake();
+  await tick();
+  assert.equal(loads, 3, "A matching discussion must still be able to wake");
   assert.equal(browserStatus, "running");
   assert.equal(engineAdmissions, 1, "The real page effect remains enabled when explicitly woken to active state");
  } finally { controller.cancel(); supervisor.close(); }
