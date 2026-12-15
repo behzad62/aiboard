@@ -1459,7 +1459,7 @@ export class RemoteConnector {
     if (!report) return;
     try {
       void Promise.resolve(transport.send({ type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
-        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
+        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
     } catch { /* same */ }
   }
 }

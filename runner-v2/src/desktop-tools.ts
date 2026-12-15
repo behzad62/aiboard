@@ -7,11 +7,11 @@ const descriptions: Record<DesktopOperation, string> = {
   windows_list: "List visible desktop windows with backend-scoped identities. Requires desktop access.",
   window_focus: "Activate an observed desktop window and confirm foreground focus.",
   paste_text: "Paste literal Unicode text, including line breaks, tabs and braces, into the focused control of an observed foreground window. Submit with one Enter only after exact readback in the same initially empty editable control. If readback is unavailable, paste without submission, verify insertion, then send Enter separately. Dispatch alone does not prove insertion.",
-  click: "Click native screen pixel coordinates inside the visible foreground target window.",
+  click: "Click screen coordinates or a freshly observed elementId in the visible foreground target window. Element targeting re-resolves and hit-tests identity before dispatch.",
   keypress: "Dispatch one structured keyboard chord to the observed foreground window.",
   scroll: "Scroll at native screen pixel coordinates inside the visible foreground target window. Positive steps scroll up or right.",
   window_resize: "Maximize or change the bounds of the observed foreground window, returning its actual bounds.",
-  inspect: "Inspect a bounded accessibility tree of the observed foreground window; does not read value or text patterns.",
+  inspect: "Inspect a bounded control or raw accessibility tree, focus and native edit metadata; does not return text or value pattern contents. Use observed elementId for clicks.",
 };
 
 export function desktopOperationForTool(name: string): DesktopOperation | undefined {
@@ -58,12 +58,12 @@ export function desktopApprovalDescription(name: string, input: unknown): string
   const target = "target" in request ? ` window ${request.target.windowId} (PID ${request.target.processId})` : "";
   switch (request.operation) {
     case "paste_text": return `Paste ${request.text.length} UTF-16 units to${target}; submit=${request.submit}`;
-    case "click": return `Click${target} at (${request.x},${request.y}), ${request.button}, count=${request.count}`;
+    case "click": return request.elementId ? "Click" + target + " element " + request.elementId + ", " + request.button + ", count=" + request.count : `Click${target} at (${request.x},${request.y}), ${request.button}, count=${request.count}`;
     case "scroll": return `Scroll${target} at (${request.x},${request.y}), ${request.axis}, steps=${request.steps}`;
     case "keypress": return `Keypress${target}: ${[...request.modifiers, request.key].join("+")}`;
     case "window_resize": return request.mode === "maximize" ? `Maximize${target}` :
       `Resize${target}: (${request.x},${request.y}) ${request.width}x${request.height}`;
-    case "inspect": return `Inspect${target}, maxDepth=${request.maxDepth}, maxElements=${request.maxElements}`;
+    case "inspect": return `Inspect${target}, view=${request.view}, maxDepth=${request.maxDepth}, maxElements=${request.maxElements}`;
     case "window_focus": return `Focus${target}`;
     case "windows_list": return "List visible desktop windows and titles";
   }

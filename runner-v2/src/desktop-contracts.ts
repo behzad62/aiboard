@@ -8,6 +8,12 @@ export const desktopWindowSchema = z.object({
 
 const desktopCoordinate = z.number().int().min(-100000).max(100000);
 const desktopSize = z.number().int().min(1).max(20000);
+const elementId = z.string().regex(/^(?:control|raw):[a-f0-9]{64}$/);
+const desktopView = z.enum(["control", "raw"]);
+const clickLocation = (value: { x?: number; y?: number; elementId?: string }) =>
+  value.elementId !== undefined ? value.x === undefined && value.y === undefined :
+    value.x !== undefined && value.y !== undefined;
+const nativeEdit = z.enum(["editable", "readonly", "password", "disabled"]);
 export const desktopKeySchema = z.enum([
   "Enter", "Escape", "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
   "Left", "Right", "Up", "Down", "Space",
@@ -23,9 +29,10 @@ export const desktopRequestSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("windows_list") }).strict(),
   z.object({ operation: z.literal("window_focus"), target: desktopWindowSchema }).strict(),
   z.object({ operation: z.literal("click"), target: desktopWindowSchema,
-    x: desktopCoordinate, y: desktopCoordinate, button: z.enum(["left", "right", "middle"]).default("left"),
+    x: desktopCoordinate.optional(), y: desktopCoordinate.optional(), elementId: elementId.optional(),
+    button: z.enum(["left", "right", "middle"]).default("left"),
     count: z.union([z.literal(1), z.literal(2)]).default(1),
-  }).strict(),
+  }).strict().refine(clickLocation, "Provide either both coordinates or one observed elementId."),
   z.object({ operation: z.literal("keypress"), target: desktopWindowSchema,
     key: desktopKeySchema, modifiers: modifiers.default([]),
   }).strict(),
@@ -44,7 +51,7 @@ export const desktopRequestSchema = z.discriminatedUnion("operation", [
   ]),
   z.object({ operation: z.literal("inspect"), target: desktopWindowSchema,
     maxDepth: z.number().int().min(0).max(8).default(4),
-    maxElements: z.number().int().min(1).max(300).default(100),
+    maxElements: z.number().int().min(1).max(300).default(100), view: desktopView.default("control"),
   }).strict(),
   z.object({
     operation: z.literal("paste_text"),
@@ -60,7 +67,14 @@ for (const schema of desktopRequestSchema.options) {
   if (schema instanceof z.ZodObject) {
     const name = schema.shape.operation.value;
     const { operation: _operation, ...shape } = schema.shape;
-    desktopInputSchemas.set(name, z.strictObject(shape));
+    if (name === "click") {
+      const common = { target: desktopWindowSchema, button: z.enum(["left", "right", "middle"]).default("left"),
+        count: z.union([z.literal(1), z.literal(2)]).default(1) };
+      desktopInputSchemas.set(name, z.union([
+        z.strictObject({ ...common, x: desktopCoordinate, y: desktopCoordinate }),
+        z.strictObject({ ...common, elementId }),
+      ]));
+    } else desktopInputSchemas.set(name, z.strictObject(shape));
   } else {
     desktopInputSchemas.set("window_resize", z.discriminatedUnion("mode",
       [schema.options[0].omit({ operation: true }), schema.options[1].omit({ operation: true })]));
@@ -92,12 +106,24 @@ export const desktopResultSchema = z.discriminatedUnion("operation", [
     bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().positive(), height: z.number().int().positive() }).strict(),
   }).strict(),
   z.object({ operation: z.literal("inspect"), truncated: z.boolean(),
+    view: desktopView.optional(),
+    nativeFocus: z.object({ windowId: z.string(), className: z.string(), role: z.string().nullable().optional(), editKind: nativeEdit.nullable(),
+      bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().nonnegative(), height: z.number().int().nonnegative() }).nullable(),
+    }).strict().nullable().optional(),
     elements: z.array(z.object({
       index: z.number().int().nonnegative(),
       parent: z.number().int().nonnegative().nullable(),
       depth: z.number().int().nonnegative(),
       name: z.string(),
       controlType: z.string(),
+      elementId: elementId.nullable().optional(),
+      nativeClass: z.string().nullable().optional(), nativeRole: z.string().nullable().optional(),
+      nativeEditKind: nativeEdit.nullable().optional(),
+      nativeFocused: z.boolean().optional(),
+      exactFocus: z.boolean().optional(),
+      capabilities: z.object({ editable: z.boolean(), focusable: z.boolean(), clickable: z.boolean().optional(), invoke: z.boolean(),
+        select: z.boolean(), scroll: z.boolean(), scrollIntoView: z.boolean(), toggle: z.boolean(), expandCollapse: z.boolean(),
+      }).strict().optional(),
       enabled: z.boolean(),
       focused: z.boolean(),
       offscreen: z.boolean(),

@@ -68,6 +68,65 @@ for (const mode of ["success", "revoke-ready", "revoke-effect", "cancel-after", 
   });
 }
 
+test("accessibility tickets are private, single-use, generation-bound, target-bound and expire", testOptions, async () => {
+  const fingerprint = "raw:" + "a".repeat(64);
+  const inputs: Array<Record<string, unknown>> = [];
+  let launches = 0, now = Date.now();
+  const element = { index: 0, parent: null, depth: 0, name: "Fixture", controlType: "ControlType.Button",
+    enabled: true, focused: false, offscreen: false, bounds: { x: 0, y: 0, width: 50, height: 25 }, elementId: fingerprint };
+  const host = { filteredEnvironmentSource: () => ({}), internalProcesses: {
+    launch: async () => {
+      launches++;
+      let sink: ((metadata: { stream: string }, bytes: Uint8Array) => unknown) | undefined;
+      let input: Record<string, unknown>, exited = false;
+      const emit = (line: string) => sink?.({ stream: "stdout" }, Buffer.from(line + "\n"));
+      return {
+        setOutputSink(callback: typeof sink) { sink = callback; emit("AIBOARD_READY"); return () => {}; },
+        async write(bytes: Uint8Array) {
+          const line = Buffer.from(bytes).toString().trim();
+          if (line !== "ALLOW") {
+            input = JSON.parse(Buffer.from(line, "base64").toString());
+            inputs.push(input); emit("AIBOARD_EFFECT"); return;
+          }
+          emit(JSON.stringify(input.operation === "inspect" ?
+            { operation: "inspect", view: "raw", truncated: false, elements: [element] } :
+            { operation: "click", dispatched: true, count: 1 }));
+          exited = true;
+        },
+        async reconcile() { return { state: exited ? "exited" : "running" }; },
+        async closeInput() { exited = true; },
+        async closeVerified() { return { exitCode: 0 }; },
+      } as unknown as RunnerInternalOwnedProcess;
+    },
+  } } as unknown as ExecutionHost;
+  const backend = createWindowsDesktopBackend(host, () => now);
+  const peer = createWindowsDesktopBackend(host, () => now);
+  const control = { authorize: () => true };
+  const observe = async () => {
+    const r = await backend.execute({ operation: "inspect", target, view: "raw" }, control);
+    assert.equal(r.operation, "inspect");
+    if (r.operation !== "inspect") throw new Error("Unexpected result");
+    const ticket = r.elements[0]!.elementId!;
+    assert.ok(ticket && ticket !== fingerprint);
+    return ticket;
+  };
+  const first = await observe();
+  const rejectBeforeLaunch = async (action: () => Promise<unknown>) => {
+    const before = launches; await assert.rejects(action, /observation/); assert.equal(launches, before);
+  };
+  await rejectBeforeLaunch(() => peer.execute({ operation: "click", target, elementId: first }, control));
+  await rejectBeforeLaunch(() => backend.execute({ operation: "click", target: { ...target, processId: 8 }, elementId: first }, control));
+  await backend.execute({ operation: "click", target, elementId: first }, control);
+  assert.equal(inputs.at(-1)?.elementId, fingerprint);
+  assert.equal(inputs.at(-1)?.elementExpiresAt, now + 120_000);
+  await rejectBeforeLaunch(() => backend.execute({ operation: "click", target, elementId: first }, control));
+  const second = await observe(), third = await observe();
+  assert.notEqual(second, third);
+  await rejectBeforeLaunch(() => backend.execute({ operation: "click", target, elementId: second }, control));
+  now += 120_001;
+  await rejectBeforeLaunch(() => backend.execute({ operation: "click", target, elementId: third }, control));
+});
+
 test("real owned Windows helper handshake lists windows", {
   skip: !windowsDesktopAvailable() || process.env.AIBOARD_LIVE_DESKTOP_TEST !== "1", timeout: 60_000,
 }, async () => {
