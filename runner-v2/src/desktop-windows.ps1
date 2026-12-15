@@ -105,10 +105,20 @@ public static class AIBoardDesktop {
         return sent == 2;
     }
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    private static int AbsoluteAxis(int relative, int size) {
+        // Pick an integer in the normalized interval that decodes to the validated pixel.
+        // Round the interval boundaries up before choosing its center.
+        if(size<1 || size>65536 || relative<0 || relative>=size)throw new ArgumentOutOfRangeException("relative");
+        long lo=((long)relative*65536+size-1)/size;
+        long hi=(((long)relative+1)*65536+size-1)/size-1;
+        int encoded=(int)((lo+hi)/2);
+        if(encoded<0 || encoded>65535 || ((long)encoded*size)/65536!=relative)
+            throw new InvalidOperationException("Drag point is not exactly representable.");
+        return encoded;
+    }
     private static Input AbsoluteMove(int x, int y, int left, int top, int width, int height) {
-        // Center of the physical pixel in the absolute virtual-desktop coordinate range.
-        int ax=(int)(((long)(x-left)*65536+32768)/width);
-        int ay=(int)(((long)(y-top)*65536+32768)/height);
+        int ax=AbsoluteAxis(x-left,width);
+        int ay=AbsoluteAxis(y-top,height);
         return new Input { type=0, data=new InputData { mouse=new MouseInput {
             dx=ax,dy=ay,flags=0x8000u|0x4000u|0x2000u|1u } } };
     }

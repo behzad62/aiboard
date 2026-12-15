@@ -25,3 +25,5 @@ Existing owner approval applies to all desktop operations, including waits. Move
 ## Independent review follow-up
 
 Review found packet interpolation could round differently than raster validation, and wait sibling traversal needed deadline and permit rechecks. Both corrected; exact dispatched coordinates are now checked, and node/child/sibling queries recheck the polling deadline and permit. 33 focused tests and the complete V3 live fixture passed after correction. The relay-first deployment order is mandatory; V3 release must not be dispatched before compatible relay production readiness. V2 release v0.3.30 currently awaits protected signing environment approval.
+
+Final review identified a large virtual desktop normalization edge case. The encoder now chooses an integer in the exact normalized interval and verifies decoded pixel equality before dispatch. The opt-in fixture compiles the actual pure encoder and checks 275,141 roundtrips across representative dimensions up to 65,536; all passed, as did the complete V3 fixture.

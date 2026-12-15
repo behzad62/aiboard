@@ -17,6 +17,12 @@ public static class InteractionFixture {
 [void][InteractionFixture]::SetProcessDpiAwarenessContext([IntPtr](-4))
 if([InteractionFixture]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero){throw 'Fixture DPI setup failed'}
 $helper=(Resolve-Path (Join-Path $PSScriptRoot '..\src\desktop-windows.ps1')).Path
+# Regression for normalized coordinates on very large virtual desktops. Compile the exact helper
+# encoder, rather than a second implementation of the formula.
+$source=[regex]::Match([IO.File]::ReadAllText($helper),"(?s)private static int AbsoluteAxis\(.*?\r?\n    \}").Value
+if(-not $source){throw 'Could not locate the native coordinate encoder'}
+Add-Type -TypeDefinition ("using System; public static class AxisProof {"+$source+" public static long Verify(){long n=0; foreach(int s in new int[]{1,2,3,1920,3840,32767,32768,32769,40000,65535,65536}) for(int p=0;p<s;p++){int a=AbsoluteAxis(p,s); if(((long)a*s)/65536!=p)throw new Exception(); n++;}return n;} }")
+Write-Output "Exact normalized coordinate roundtrips: $([AxisProof]::Verify())"
 $form=New-Object Windows.Forms.Form
 $form.Text='AIBoard V3 disposable interaction fixture'
 $form.Width=720;$form.Height=420;$form.TopMost=$true;$form.KeyPreview=$true
