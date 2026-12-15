@@ -513,6 +513,69 @@ public static class AIBoardDesktop {
                 }
             } finally { foreach(IntPtr memory in buffers.Values) GlobalFree(memory); }
         }
+        public sealed class ClipboardObservation {
+            public uint Sequence;
+            public string Format;
+            public string Text;
+        }
+        // Explicit clipboard reads are bounded and never synthesize or expose binary formats.
+        public static ClipboardObservation ObserveText() {
+            using(var lease=new ClipboardLease()) {
+                lease.Open();
+                try {
+                    var formats=CheckedFormats();
+                    var result=new ClipboardObservation { Format="unsupported", Text=null };
+                    if(formats.Count==0) result.Format="empty";
+                    else if(formats.TrueForAll(IsSafeTextFormat) && formats.Contains(13)) {
+                        byte[] bytes=ReadFormat(13,131072);
+                        int len=0;
+                        while(len+1<bytes.Length && (bytes[len]!=0 || bytes[len+1]!=0))len+=2;
+                        if(len+1>=bytes.Length || len>32768)throw new InvalidOperationException("Clipboard text exceeds the bounded read limit.");
+                        result.Text=Encoding.Unicode.GetString(bytes,0,len);
+                        result.Format="text";
+                    }
+                    result.Sequence=GetClipboardSequenceNumber();
+                    return result;
+                } finally {CloseClipboard();}
+            }
+        }
+        // Deliberate persistent replacement, not a temporary paste lease. The caller supplies
+        // an observed sequence; compare inside the same lock that guards snapshot and write.
+        public static uint ReplaceText(uint expectedSequence,string text) {
+            if(String.IsNullOrEmpty(text)||text.Length>16384||text.IndexOf('\0')>=0)
+                throw new InvalidOperationException("Clipboard replacement text is invalid.");
+            if(System.IO.File.Exists(JournalPath()))
+                throw new InvalidOperationException("Previous clipboard recovery is unresolved; replacement refused.");
+            using(var lease=new ClipboardLease()) {
+                lease.Open();
+                try {
+                    if(GetClipboardSequenceNumber()!=expectedSequence)
+                        throw new InvalidOperationException("Clipboard changed; observe again before replacement.");
+                    lease.Snapshot();
+                    if(GetClipboardSequenceNumber()!=expectedSequence)
+                        throw new InvalidOperationException("Clipboard sequence changed during snapshot; replacement refused.");
+                    var replacement=new System.Collections.Generic.Dictionary<uint,byte[]>();
+                    byte[] replacementText=Encoding.Unicode.GetBytes(text+"\0");
+                    replacement.Add(13,replacementText);
+                    // Preserve an encrypted backup before a persistent replacement. There is no lease
+                    // marker in the final clipboard. Interrupted writes remain uncertain rather than
+                    // causing a blind restoration of data that the user may since have replaced.
+                    lease.WriteJournal(replacementText);
+                    lease.MarkRestoring();
+                    try { Replace(replacement); }
+                    catch {
+                        if(GetClipboardOwner()==lease.owner.Handle) {
+                            try { lease.RestoreOriginal();lease.DeleteJournal(); }
+                            catch { throw new InvalidOperationException("Clipboard replacement failed and rollback could not be confirmed."); }
+                        }
+                        else if(lease.OriginalMatches())lease.DeleteJournal();
+                        throw;
+                    }
+                    lease.DeleteJournal();
+                    return GetClipboardSequenceNumber();
+                } finally {CloseClipboard();}
+            }
+        }
         public static ClipboardLease Begin(string text) {
             string recovered=Recover();
             if(recovered=="recovery_uncertain")throw new InvalidOperationException("Previous clipboard recovery is unresolved; paste refused.");
@@ -875,6 +938,91 @@ public static class AIBoardDesktop {
         }
         return @{matched=$false;limited=($limited -or $queue.Count -gt 0)}
     }
+    function Get-SnapshotBounds([IntPtr]$h) {
+        $r=New-Object AIBoardDesktop+Rect
+        if(-not [AIBoardDesktop]::GetWindowRect($h,[ref]$r)){Fail 'Could not read snapshot bounds.'}
+        $w=$r.Right-$r.Left;$height=$r.Bottom-$r.Top
+        $screen=[Windows.Forms.SystemInformation]::VirtualScreen
+        if($w -lt 1 -or $height -lt 1 -or $w -gt 8192 -or $height -gt 8192 -or ([long]$w*$height) -gt 16000000 -or
+            $r.Left -lt $screen.Left -or $r.Top -lt $screen.Top -or $r.Right -gt $screen.Right -or $r.Bottom -gt $screen.Bottom){
+            Fail 'Snapshot requires a bounded window fully inside the virtual desktop.'
+        }
+        return @{x=$r.Left;y=$r.Top;width=$w;height=$height}
+    }
+    function Assert-SnapshotIdentity($target,$expectedBounds,$nativeFocusHandle,[string]$focusedId) {
+        Assert-Desktop
+        $h=Get-Target $target
+        if([AIBoardDesktop]::GetForegroundWindow() -ne $h -or [AIBoardDesktop]::FocusedControl($h) -ne $nativeFocusHandle -or
+            (Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)) -cne $focusedId){
+            Fail 'Window or focus changed during snapshot.'
+        }
+        $current=Get-SnapshotBounds $h
+        foreach($k in @('x','y','width','height')){if($current[$k] -ne $expectedBounds[$k]){Fail 'Window bounds changed during snapshot.'}}
+    }
+    function Capture-AccessibilityImage($target,$source,$elements,[bool]$annotated,$nativeFocusHandle,[string]$focusedId) {
+        Add-Type -AssemblyName System.Drawing
+        Request-Permit
+        Assert-SnapshotIdentity $target $source $nativeFocusHandle $focusedId
+        $bitmap=$null;$rawGraphics=$null
+        try {
+            $bitmap=New-Object Drawing.Bitmap([int]$source.width,[int]$source.height,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $rawGraphics=[Drawing.Graphics]::FromImage($bitmap)
+            $rawGraphics.CopyFromScreen([int]$source.x,[int]$source.y,0,0,$bitmap.Size,[Drawing.CopyPixelOperation]::SourceCopy)
+            $rawGraphics.Dispose();$rawGraphics=$null
+            Assert-SnapshotIdentity $target $source $nativeFocusHandle $focusedId
+            $jpeg=[Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg' | Select-Object -First 1
+            if($null -eq $jpeg){Fail 'JPEG encoder unavailable.'}
+            $counts=@{}
+            foreach($el in $elements){if($el.elementId){$counts[$el.elementId]=1+[int]$counts[$el.elementId]}}
+            foreach($limit in @(960,720,540)){
+                $scale=[Math]::Min(1.0,$limit/[double][Math]::Max($source.width,$source.height))
+                $w=[Math]::Max(1,[int][Math]::Floor($source.width*$scale));$h=[Math]::Max(1,[int][Math]::Floor($source.height*$scale))
+                $image=$null;$g=$null;$stream=$null;$font=$null;$enc=$null;$parameter=$null
+                try {
+                    $image=New-Object Drawing.Bitmap($w,$h,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+                    $g=[Drawing.Graphics]::FromImage($image)
+                    $g.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                    $g.DrawImage($bitmap,0,0,$w,$h)
+                    $markers=New-Object 'Collections.Generic.List[int]'
+                    $occupied=New-Object 'Collections.Generic.List[Drawing.Rectangle]'
+                    if($annotated -and $w -ge 30 -and $h -ge 20){
+                        $font=New-Object Drawing.Font('Segoe UI',10,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+                        foreach($el in $elements){
+                            if(-not $el.elementId -or $counts[$el.elementId] -ne 1 -or $el.offscreen -or -not $el.enabled -or $null -eq $el.bounds -or $el.bounds.width -le 0 -or $el.bounds.height -le 0){continue}
+                            $bounds=$el.bounds
+                            if($bounds.x -lt $source.x -or $bounds.y -lt $source.y -or ($bounds.x+$bounds.width) -gt ($source.x+$source.width) -or ($bounds.y+$bounds.height) -gt ($source.y+$source.height)){continue}
+                            $sx=$w/[double]$source.width;$sy=$h/[double]$source.height
+                            $x=[int][Math]::Floor(($bounds.x-$source.x)*$sx)
+                            $y=[int][Math]::Floor(($bounds.y-$source.y)*$sy)
+                            $right=[Math]::Min($w-1,[int][Math]::Ceiling(($bounds.x+$bounds.width-$source.x)*$sx))
+                            $bottom=[Math]::Min($h-1,[int][Math]::Ceiling(($bounds.y+$bounds.height-$source.y)*$sy))
+                            $tag=New-Object Drawing.Rectangle([Math]::Min($x,$w-26),[Math]::Min($y,$h-16),26,16)
+                            $overlap=$false
+                            foreach($used in $occupied){if($used.IntersectsWith($tag)){$overlap=$true;break}}
+                            if($overlap){continue}
+                            if($right -gt $x -and $bottom -gt $y){$g.DrawRectangle([Drawing.Pens]::Cyan,$x,$y,($right-$x),($bottom-$y))}
+                            $g.FillRectangle([Drawing.Brushes]::DarkBlue,$tag)
+                            $g.DrawString([string]$el.index,$font,[Drawing.Brushes]::White,[single]($tag.X+2),[single]($tag.Y+1))
+                            $occupied.Add($tag);$markers.Add([int]$el.index)
+                        }
+                    }
+                    $stream=New-Object IO.MemoryStream
+                    $enc=New-Object Drawing.Imaging.EncoderParameters(1)
+                    $parameter=New-Object Drawing.Imaging.EncoderParameter([Drawing.Imaging.Encoder]::Quality,[long]72)
+                    $enc.Param[0]=$parameter
+                    $image.Save($stream,$jpeg,$enc)
+                    if($stream.Length -le 110000){
+                        Assert-SnapshotIdentity $target $source $nativeFocusHandle $focusedId
+                        return @{data=[Convert]::ToBase64String($stream.ToArray());mimeType='image/jpeg';width=$w;height=$h;source=$source;annotated=$annotated;markers=@($markers.ToArray())}
+                    }
+                } finally {
+                    if($enc){$enc.Dispose()}elseif($parameter){$parameter.Dispose()}
+                    if($font){$font.Dispose()};if($stream){$stream.Dispose()};if($g){$g.Dispose()};if($image){$image.Dispose()}
+                }
+            }
+            Fail 'Snapshot exceeds the bounded image result size.'
+        } finally {if($rawGraphics){$rawGraphics.Dispose()};if($bitmap){$bitmap.Dispose()}}
+    }
     function Move-Point($target, [int]$x, [int]$y, [string]$elementId="") {
         Assert-Point $target $x $y
         Request-Permit
@@ -1066,7 +1214,31 @@ public static class AIBoardDesktop {
                 $result=@{operation='window_resize';maximized=[AIBoardDesktop]::IsZoomed($h);bounds=@{
                     x=$rect.Left;y=$rect.Top;width=($rect.Right-$rect.Left);height=($rect.Bottom-$rect.Top)}}
             }
-            'inspect' {
+            'clipboard_get' {
+                Request-Permit
+                Assert-Desktop
+                $observation=[AIBoardDesktop+ClipboardLease]::ObserveText()
+                $result=@{operation='clipboard_get';sequence=$observation.Sequence;format=$observation.Format;text=$observation.Text}
+            }
+            'clipboard_set' {
+                Request-Permit
+                Assert-Desktop
+                try {
+                    $sequence=[AIBoardDesktop+ClipboardLease]::ReplaceText([uint32]$request.expectedSequence,[string]$request.text)
+                } catch {
+                    # PowerShell wraps native method exceptions. Expose only fixed, non-sensitive refusal reasons.
+                    $cause=$_.Exception.InnerException
+                    if($cause -is [InvalidOperationException]){
+                        if($cause.Message -eq 'Clipboard changed; observe again before replacement.' -or
+                           $cause.Message -eq 'Clipboard sequence changed during snapshot; replacement refused.'){Fail 'Clipboard changed; observe again before replacement.'}
+                        if($cause.Message -eq 'Previous clipboard recovery is unresolved; replacement refused.'){Fail 'Previous clipboard recovery is unresolved; replacement refused.'}
+                        if($cause.Message -eq 'Clipboard contains non-plain-text data; refusing to replace it.'){Fail 'Clipboard contains non-plain-text data; replacement refused.'}
+                    }
+                    Fail 'Clipboard replacement was refused or could not be confirmed.'
+                }
+                $result=@{operation='clipboard_set';sequence=$sequence;written=$true}
+            }
+            {$_ -in @('inspect','snapshot')} {
                 Request-Permit
                 $h=Get-Target $request.target
                 if ([AIBoardDesktop]::GetForegroundWindow() -ne $h) { Fail 'Target must be foreground for inspection.' }
@@ -1078,6 +1250,11 @@ public static class AIBoardDesktop {
                 $nativeFocus=Get-NativeMetadata $h $nativeFocusHandle
                 $focusedId=Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)
                 $rootId=Get-UiaRuntimeId $root
+                $sourceBounds=$null
+                if($request.operation -eq 'snapshot'){
+                    if([int]$request.maxElements -lt 1 -or [int]$request.maxElements -gt 50){Fail 'Snapshot accessibility limit is 1 to 50 elements.'}
+                    $sourceBounds=Get-SnapshotBounds $h
+                }
                 $elements=New-Object 'Collections.Generic.List[object]'
                 $queue=New-Object 'Collections.Generic.Queue[object]'
                 $queue.Enqueue(@{node=$root;parent=$null;depth=0})
@@ -1121,7 +1298,10 @@ public static class AIBoardDesktop {
                 if($queue.Count -gt 0){$truncated=$true}
                 if([AIBoardDesktop]::GetForegroundWindow() -ne $h){Fail 'Foreground changed during inspection.'}
                 if([AIBoardDesktop]::FocusedControl($h) -ne $nativeFocusHandle -or (Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)) -cne $focusedId){Fail 'Focus changed during inspection; inspect again.'}
-                $result=@{operation='inspect';view=$view;nativeFocus=$nativeFocus;truncated=$truncated;elements=@($elements.ToArray())}
+                $result=@{operation=[string]$request.operation;view=$view;nativeFocus=$nativeFocus;truncated=$truncated;elements=@($elements.ToArray())}
+                if($request.operation -eq 'snapshot'){
+                    $result.image=Capture-AccessibilityImage $request.target $sourceBounds $result.elements ([bool]$request.annotated) $nativeFocusHandle $focusedId
+                }
             }
             'paste_text' {
                 Assert-Foreground $request.target

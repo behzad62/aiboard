@@ -40,7 +40,25 @@ export const desktopKeySchema = z.enum([
 const modifiers = z.array(z.enum(["Control", "Alt", "Shift", "Win"])).max(4)
   .refine((items) => new Set(items).size === items.length, "Duplicate modifier");
 
+const actionLocation = { x: desktopCoordinate.optional(), y: desktopCoordinate.optional(), elementId: elementId.optional() };
+const batchAction = z.union([
+  z.strictObject({ operation: z.literal("click"), ...actionLocation,
+    button: z.enum(["left", "right", "middle"]).default("left"), count: z.union([z.literal(1), z.literal(2)]).default(1) }).refine(clickLocation),
+  z.strictObject({ operation: z.literal("move"), ...actionLocation }).refine(clickLocation),
+  z.strictObject({ operation: z.literal("scroll"), ...actionLocation, axis: z.enum(["vertical", "horizontal"]),
+    steps: z.number().int().min(-10).max(10).refine(n => n !== 0) }).refine(clickLocation),
+  z.strictObject({ operation: z.literal("keypress"), key: desktopKeySchema, modifiers: modifiers.default([]) })
+    .refine(v => v.key !== "Win" || !v.modifiers.includes("Win")),
+]);
+const clipboardSequence = z.number().int().min(0).max(0xffffffff);
+const clipboardText = z.string().min(1).max(16384).refine(v => !v.includes("\0"));
 export const desktopRequestSchema = z.discriminatedUnion("operation", [
+  z.strictObject({ operation: z.literal("snapshot"), target: desktopWindowSchema, view: desktopView.default("control"),
+    maxDepth: z.number().int().min(0).max(8).default(4), maxElements: z.number().int().min(1).max(50).default(40),
+    annotated: z.boolean().default(true) }),
+  z.strictObject({ operation: z.literal("batch"), target: desktopWindowSchema, actions: z.array(batchAction).min(1).max(4) }),
+  z.strictObject({ operation: z.literal("clipboard_get") }),
+  z.strictObject({ operation: z.literal("clipboard_set"), expectedSequence: clipboardSequence, text: clipboardText }),
   z.object({ operation: z.literal("windows_list") }).strict(),
   z.object({ operation: z.literal("window_focus"), target: desktopWindowSchema }).strict(),
   z.object({ operation: z.literal("click"), target: desktopWindowSchema,
@@ -120,7 +138,7 @@ for (const schema of desktopRequestSchema.options) {
 }
 
 export const desktopOperations = [
-  "windows_list", "window_focus", "paste_text", "click", "keypress", "scroll", "window_resize", "inspect", "move", "drag", "wait_for",
+  "windows_list", "window_focus", "paste_text", "click", "keypress", "scroll", "window_resize", "inspect", "move", "drag", "wait_for", "snapshot", "batch", "clipboard_get", "clipboard_set",
 ] as const;
 export type DesktopOperation = typeof desktopOperations[number];
 
@@ -148,7 +166,16 @@ export const desktopResultSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("window_resize"), maximized: z.boolean(),
     bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().positive(), height: z.number().int().positive() }).strict(),
   }).strict(),
-  z.object({ operation: z.literal("inspect"), truncated: z.boolean(),
+  z.strictObject({ operation: z.literal("batch"), completed: z.number().int().min(1).max(4), dispatched: z.literal(true) }),
+  z.strictObject({ operation: z.literal("clipboard_get"), sequence: clipboardSequence, format: z.enum(["text", "empty", "unsupported"]), text: z.string().max(16384).nullable() })
+    .refine(v => (v.format === "text") === (v.text !== null)),
+  z.strictObject({ operation: z.literal("clipboard_set"), sequence: clipboardSequence, written: z.literal(true) }),
+  z.object({ operation: z.enum(["inspect", "snapshot"]), truncated: z.boolean(),
+    image: z.strictObject({ data: z.string().max(180000).regex(/^[A-Za-z0-9+/]+={0,2}$/), mimeType: z.literal("image/jpeg"),
+      width: z.number().int().positive().max(960), height: z.number().int().positive().max(960),
+      source: z.strictObject({ x: z.number().int(), y: z.number().int(), width: z.number().int().positive(), height: z.number().int().positive() }),
+      annotated: z.boolean(), markers: z.array(z.number().int().min(0).max(49)).max(50)
+    }).optional(),
     view: desktopView.optional(),
     nativeFocus: z.object({ windowId: z.string(), className: z.string(), role: z.string().nullable().optional(), editKind: nativeEdit.nullable(),
       bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().nonnegative(), height: z.number().int().nonnegative() }).nullable(),
@@ -172,7 +199,7 @@ export const desktopResultSchema = z.discriminatedUnion("operation", [
       offscreen: z.boolean(),
       bounds: z.object({ x: z.number().int(), y: z.number().int(), width: z.number().int().nonnegative(), height: z.number().int().nonnegative() }).nullable(),
     }).strict()).max(300),
-  }).strict(),
+  }).strict().refine(v => v.operation === "snapshot" ? !!v.image && v.elements.length <= 50 : !v.image),
   z.object({ operation: z.literal("paste_text"), dispatched: z.literal(true), submitted: z.boolean(),
     clipboard: z.enum(["restored", "changed_externally", "restore_failed"]),
   }).strict(),

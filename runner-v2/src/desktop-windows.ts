@@ -73,16 +73,16 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
         // No reuse, including failed or cancelled attempts.
         observations.delete(input.elementId);
       }
-      if (input.operation === "inspect") observations.clear();
+      if (input.operation === "inspect" || input.operation === "snapshot") observations.clear();
       const fresh = () => observation === undefined || observation.expiresAt > now();
       const wireInput = observation ? { ...input, elementId: observation.fingerprint, elementExpiresAt: observation.expiresAt } : input;
       const payload = Buffer.from(JSON.stringify(wireInput), "utf8").toString("base64");
-      const mutating = input.operation !== "windows_list" && input.operation !== "inspect" && input.operation !== "wait_for";
+      const mutating = input.operation !== "windows_list" && input.operation !== "inspect" && input.operation !== "wait_for" && input.operation !== "snapshot" && input.operation !== "clipboard_get";
       let owned: RunnerInternalOwnedProcess | undefined;
       let effectPermitted = false, verified = false, inputClosed = false, ready = false;
       let pasteRecoveryAttempted = false, clipboardConfirmed = false;
       const recoverPaste = async () => {
-        if (input.operation !== "paste_text" || !effectPermitted || pasteRecoveryAttempted) return undefined;
+        if ((input.operation !== "paste_text" && input.operation !== "clipboard_set") || !effectPermitted || pasteRecoveryAttempted) return undefined;
         pasteRecoveryAttempted = true;
         const recovery = await recoverClipboard(host);
         clipboardConfirmed = true;
@@ -160,8 +160,8 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
           if (recovered === "restored") return { ...parsed, clipboard: "restored" };
           throw new Error("Paste was dispatched but clipboard restoration could not be confirmed.");
         }
-        if (parsed.operation === "paste_text") clipboardConfirmed = true;
-        if (parsed.operation === "inspect" && input.operation === "inspect") {
+        if (parsed.operation === "paste_text" || parsed.operation === "clipboard_set") clipboardConfirmed = true;
+        if ((parsed.operation === "inspect" || parsed.operation === "snapshot") && (input.operation === "inspect" || input.operation === "snapshot")) {
           observations.clear();
           const expiresAt = observedAt + observationLifetimeMs;
           // Duplicate provider fingerprints are ambiguous, never publish a usable ticket.
@@ -188,11 +188,11 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
           } catch { /* No verified stop evidence on failed cleanup. */ }
         }
         if (verified) {
-          if (input.operation === "paste_text" && effectPermitted && !clipboardConfirmed && !pasteRecoveryAttempted) {
+          if ((input.operation === "paste_text" || input.operation === "clipboard_set") && effectPermitted && !clipboardConfirmed && !pasteRecoveryAttempted) {
             await recoverPaste();
           }
           // A failed or unresolved recovery must not become verified cancellation evidence.
-          if (input.operation !== "paste_text" || !effectPermitted || clipboardConfirmed) {
+          if ((input.operation !== "paste_text" && input.operation !== "clipboard_set") || !effectPermitted || clipboardConfirmed) {
             control.stopped?.(effectPermitted ? "effect_outcome_unknown" : "no_effect");
           }
         }

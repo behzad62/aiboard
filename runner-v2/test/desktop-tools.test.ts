@@ -1,3 +1,8 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ArtifactStore } from "../src/artifact-store.js";
+import { RUNNER_VISUAL_TOOLS } from "../src/image-tools.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDesktopTools, desktopApprovalDescription, parseDesktopToolInput } from "../src/desktop-tools.js";
@@ -7,13 +12,13 @@ import type { ToolExecutionContext } from "../src/agent-contracts.js";
 const target = { windowId: "42", processId: 7 };
 const context = { runId: "test", sessionId: "test", actor: { role: "local_mcp", id: "test" } } as ToolExecutionContext;
 
-test("all eleven named desktop tools use strict operation-specific arguments", () => {
+test("all fifteen named desktop tools use strict operation-specific arguments", () => {
   const backend = { execute: async () => { throw new Error("must not execute"); } } satisfies DesktopBackend;
   const tools = createDesktopTools(backend);
   assert.deepEqual(tools.map((t) => t.definition.name), desktopOperations.map((o) => "desktop." + o));
   for (const tool of tools) {
     assert.equal(tool.validate({ operation: "windows_list" }).ok, false);
-    const read = ["desktop.windows_list", "desktop.inspect", "desktop.wait_for"].includes(tool.definition.name);
+    const read = ["desktop.windows_list", "desktop.inspect", "desktop.wait_for", "desktop.snapshot", "desktop.clipboard_get"].includes(tool.definition.name);
     assert.equal(tool.definition.readOnly, read);
     assert.equal(tool.definition.effect, read ? "none" : "external");
   }
@@ -93,4 +98,95 @@ test("interaction V3 validates exact location alternatives, bounded waits, drag 
   assert.equal(parseDesktopToolInput("wait_for", { target, condition: "element_exists", selector: { name: "x" }, timeoutMs: 4001 }).ok, false);
   const label = "private fixture label";
   assert.ok(!desktopApprovalDescription("desktop.wait_for", { target, condition: "text_exists", selector: { name: label } }).includes(label));
+});
+test("efficiency V4 bounds snapshot and clipboard schemas and disallows arbitrary batch actions", () => {
+  const actions = [{ operation: "move", x: 10, y: 20 }, { operation: "keypress", key: "F13" }];
+  assert.equal(parseDesktopToolInput("batch", { target, actions }).ok, true);
+  assert.equal(parseDesktopToolInput("batch", { target, actions: [] }).ok, false);
+  assert.equal(parseDesktopToolInput("batch", { target, actions: Array(5).fill(actions[0]) }).ok, false);
+  assert.equal(parseDesktopToolInput("batch", { target, actions: [{ operation: "clipboard_set", expectedSequence: 1, text: "x" }] }).ok, false);
+  assert.equal(parseDesktopToolInput("batch", { target, actions: [{ ...actions[0], target }] }).ok, false);
+  assert.equal(parseDesktopToolInput("batch", { target, actions: [{ operation: "click", x: 1 }] }).ok, false);
+  assert.equal(parseDesktopToolInput("snapshot", { target, maxElements: 51 }).ok, false);
+  assert.equal(parseDesktopToolInput("snapshot", { target, annotated: false }).ok, true);
+  assert.equal(parseDesktopToolInput("clipboard_get", { text: "x" }).ok, false);
+  assert.equal(parseDesktopToolInput("clipboard_set", { expectedSequence: 123, text: "safe fixture" }).ok, true);
+  assert.equal(parseDesktopToolInput("clipboard_set", { text: "no CAS" }).ok, false);
+  assert.equal(parseDesktopToolInput("clipboard_set", { expectedSequence: -1, text: "x" }).ok, false);
+  assert.equal(parseDesktopToolInput("clipboard_set", { expectedSequence: 1, text: "x\0y" }).ok, false);
+  assert.equal(parseDesktopToolInput("clipboard_set", { expectedSequence: 1, text: "x".repeat(16385) }).ok, false);
+  assert.ok(!desktopApprovalDescription("desktop.clipboard_set", { expectedSequence: 4, text: "secret canary" }).includes("secret canary"));
+  assert.match(desktopApprovalDescription("desktop.batch", { target, actions }), /Move cursor.*Keypress/);
+});
+
+test("batch stops after failure or withdrawn approval, validates each action on the shared target, and never replays", async () => {
+  for (const mode of ["success", "failure", "revocation", "cancel"] as const) {
+    const calls: unknown[] = [];
+    let allowed = true;
+    const abort = new AbortController();
+    const stop: string[] = [];
+    const backend: DesktopBackend = {
+      async execute(request, control) {
+        assert.ok(control.authorize());
+        calls.push(request);
+        if (mode === "failure" && calls.length === 2) { control.stopped?.("effect_outcome_unknown"); throw new Error("fixture refused"); }
+        if (mode === "revocation") allowed = false;
+        if (mode === "cancel") abort.abort();
+        control.stopped?.("effect_outcome_unknown");
+        return { operation: "keypress", dispatched: true };
+      },
+    };
+    const tool = createDesktopTools(backend).find(t => t.definition.name === "desktop.batch")!;
+    const input = tool.validate({ target, actions: [{ operation: "keypress", key: "F13" },
+      { operation: "keypress", key: "F14" }, { operation: "keypress", key: "F15" }] });
+    assert.ok(input.ok);
+    if (!input.ok) throw new Error("invalid fixture");
+    const ctx = { ...context, signal: abort.signal, desktop: { authorize: () => allowed, stopped: (effect: string) => stop.push(effect) } };
+    if (mode === "success") {
+      const r = await tool.execute(input.value, ctx);
+      assert.equal(r.isError, false);
+      assert.equal(calls.length, 3);
+      assert.deepEqual(stop, ["effect_outcome_unknown"]);
+    } else {
+      await assert.rejects(tool.execute(input.value, ctx), /Batch stopped after 1 of 3/);
+      assert.equal(calls.length, mode === "failure" ? 2 : 1);
+      if (mode === "failure") assert.deepEqual(stop, ["effect_outcome_unknown"]);
+    }
+    for (const call of calls) assert.deepEqual((call as {target: unknown}).target, target);
+  }
+});
+test("snapshot returns verified JPEG artifact and matching tree, never base64 in text metadata", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "desktop-v4-artifact-"));
+  const artifacts = new ArtifactStore(directory);
+  const data = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAMABQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDQooor648MKKKKAP/Z";
+  let width = 20;
+  const backend: DesktopBackend = {
+    async execute() {
+      return { operation: "snapshot", truncated: false, elements: [], image: {
+        data, mimeType: "image/jpeg", width, height: 12,
+        source: { x: 10, y: 20, width: 40, height: 24 }, annotated: false, markers: [],
+      } };
+    },
+  };
+  try {
+    const tool = createDesktopTools(backend, artifacts).find(t => t.definition.name === "desktop.snapshot")!;
+    const input = tool.validate({ target, annotated: false });
+    assert.ok(input.ok);
+    if (!input.ok) throw new Error("invalid fixture");
+    const ctx = { ...context, desktop: { authorize: () => true } };
+    const output = await tool.execute(input.value, ctx);
+    assert.equal(output.isError, false);
+    assert.ok(RUNNER_VISUAL_TOOLS.has("desktop.snapshot"));
+    assert.equal(output.content[0]?.type, "text");
+    const text = output.content[0]?.type === "text" ? output.content[0].text : "";
+    assert.ok(!text.includes(data));
+    assert.equal(JSON.parse(text).image.width, 20);
+    const original = output.content.find(b => b.type === "artifact" && !b.visual);
+    assert.ok(original && original.type === "artifact");
+    if (!original || original.type !== "artifact") throw new Error("missing artifact");
+    assert.deepEqual(await artifacts.get(original.hash), Buffer.from(data, "base64"));
+    assert.ok(output.content.some(b => b.type === "artifact" && !!b.visual));
+    width = 19;
+    await assert.rejects(tool.execute(input.value, ctx), /metadata did not match/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

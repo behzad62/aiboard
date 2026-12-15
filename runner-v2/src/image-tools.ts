@@ -11,7 +11,7 @@ import { detectImageType, probeImage, IMAGE_LIMITS, ImageInspectionError, prepar
  * Runner tools whose artifact blocks may carry model-visible image metadata. The evidence tools
  * deliver image outputs of a command (VF6) through visualArtifactOutput, like browser.screenshot.
  */
-export const RUNNER_VISUAL_TOOLS: ReadonlySet<string> = new Set(["image.inspect", "browser.screenshot", "run_evidence_command", "inspect_evidence"]);
+export const RUNNER_VISUAL_TOOLS: ReadonlySet<string> = new Set(["image.inspect", "browser.screenshot", "run_evidence_command", "inspect_evidence", "desktop.snapshot"]);
 
 /**
  * Images AIBoard Remote returns in one tool result. The whole stored result has to stay inline (the connector's 256 KiB

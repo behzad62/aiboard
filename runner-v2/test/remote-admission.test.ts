@@ -460,13 +460,13 @@ test("valid pairing fixtures carry signatures from the documented synthetic keys
   assert.equal(verify(null, Buffer.from(canonicalJson(unsignedSession)), relayRoot, Buffer.from(envelopeSignature as string, "base64url")), true);
 });
 
-test("production durable admission maps all eight desktop mutations and deduplicates approved dispatch", async () => temporary(async (root) => {
+test("production durable admission maps all ten desktop mutations and deduplicates approved dispatch", async () => temporary(async (root) => {
   const store = openStore(join(root, "desktop.sqlite"));
   store.registerAuthenticatedEpoch(identity, "5");
   const adapter = createRemoteAdmissionAdapter(store);
   let count = 0;
   try {
-    for (const op of ["window_focus", "paste_text", "click", "keypress", "scroll", "window_resize", "move", "drag"]) {
+    for (const op of ["window_focus", "paste_text", "click", "keypress", "scroll", "window_resize", "move", "drag", "batch", "clipboard_set"]) {
       const request = { ...await fixture("remote-request.valid.write.json"),
         toolId: "desktop_" + op, idempotencyKey: "desktop-" + op, payload: { target: { windowId: "1", processId: 1 } } };
       request.payloadDigest = remotePayloadDigest(request);
@@ -476,6 +476,6 @@ test("production durable admission maps all eight desktop mutations and deduplic
       const retry = await adapter(invocation, async () => { count++; return success(); });
       assert.equal(retry.isError, false, JSON.stringify(retry));
     }
-    assert.equal(count, 8);
+    assert.equal(count, 10);
   } finally { store.close(); }
 }));

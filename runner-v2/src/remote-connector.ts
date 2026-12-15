@@ -60,6 +60,7 @@ export interface RemoteStatusReport {
   readonly desktopControl?: true;
   readonly desktopAccessibility?: true;
   readonly desktopInteraction?: true;
+  readonly desktopEfficiency?: true;
 }
 
 export interface RemoteResponseMessage {
@@ -169,11 +170,11 @@ export const REMOTE_TOOL_ID_TO_RUNNER: Readonly<Record<string, string>> = Object
   git_log: "git.log",
   image_inspect: "image.inspect",
   capture_screenshot: "image.capture_screenshot",
-  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect", desktop_move: "desktop.move", desktop_drag: "desktop.drag", desktop_wait_for: "desktop.wait_for",
+  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect", desktop_move: "desktop.move", desktop_drag: "desktop.drag", desktop_wait_for: "desktop.wait_for", desktop_snapshot: "desktop.snapshot", desktop_batch: "desktop.batch", desktop_clipboard_get: "desktop.clipboard_get", desktop_clipboard_set: "desktop.clipboard_set",
   show_image: "image.show",
 });
 
-const IMAGE_RESULT_TOOL_IDS = new Set(["image_inspect", "capture_screenshot", "show_image", "mcp_tool_call"]);
+const IMAGE_RESULT_TOOL_IDS = new Set(["image_inspect", "capture_screenshot", "show_image", "mcp_tool_call", "desktop_snapshot"]);
 const JOB_TOOL_IDS: ReadonlySet<string> = new Set(["jobs_status", "jobs_events", "jobs_result", "jobs_cancel", "jobs_mcp_input"]);
 /** Results above this many encoded bytes are stored as an artifact and returned by outputRef. */
 export const INLINE_RESULT_MAX_BYTES = 256 * 1024;
@@ -185,7 +186,7 @@ const MAX_INDEX_ARTIFACTS = 100_000;
 const MAX_INDEX_BYTES = MAX_INDEX_ARTIFACTS * 67 + 2;
 const EFFECT_TOOL_IDS: ReadonlySet<string> = new Set(["files_write", "files_patch", "files_move", "files_delete",
   "process_start", "process_run", "process_write_stdin", "process_interact", "process_signal",
-  "desktop_window_focus", "desktop_paste_text", "desktop_click", "desktop_keypress", "desktop_scroll", "desktop_window_resize", "desktop_move", "desktop_drag"]);
+  "desktop_window_focus", "desktop_paste_text", "desktop_click", "desktop_keypress", "desktop_scroll", "desktop_window_resize", "desktop_move", "desktop_drag", "desktop_batch", "desktop_clipboard_set"]);
 
 export interface RemoteConnectorOptions {
   readonly deviceStore: RemoteDeviceStore;
@@ -1326,7 +1327,7 @@ export class RemoteConnector {
    * outputRef with a small stub naming its artifacts — never silently truncated.
    */
   private async storedResult(result: ToolResult, entry: Pick<InFlight, "isPlugin" | "runnerName">): Promise<{ inline: Uint8Array; outputRef?: string }> {
-    const withImage = ["image.inspect", "image.capture_screenshot", "image.show", "mcp_tool_call"].includes(entry.runnerName)
+    const withImage = ["image.inspect", "image.capture_screenshot", "image.show", "mcp_tool_call", "desktop.snapshot"].includes(entry.runnerName)
       ? await this.withImageContent(result) : undefined;
     if (withImage) return { inline: withImage };
     const bytes = Buffer.from(JSON.stringify(result), "utf8");
@@ -1461,7 +1462,7 @@ export class RemoteConnector {
     if (!report) return;
     try {
       void Promise.resolve(transport.send({ type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
-        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
+        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true, desktopEfficiency: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
     } catch { /* same */ }
   }
 }

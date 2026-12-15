@@ -825,8 +825,8 @@ test("signed jobs_status recovers only the original unknown MCP job and does not
 test("desktop enumeration and accessibility jobs never share results with peer conversations", async (t) => {
   const h = await harness(t);
   await h.connect();
-  for (const toolId of ["desktop_windows_list", "desktop_inspect", "desktop_wait_for"]) {
-    const payload = toolId === "desktop_wait_for" ? { target: { windowId: "1", processId: 1 }, condition: "active_window" } : toolId === "desktop_inspect" ? { target: { windowId: "1", processId: 1 } } : {};
+  for (const toolId of ["desktop_windows_list", "desktop_inspect", "desktop_wait_for", "desktop_snapshot", "desktop_clipboard_get"]) {
+    const payload = toolId === "desktop_wait_for" ? { target: { windowId: "1", processId: 1 }, condition: "active_window" } : (toolId === "desktop_inspect" || toolId === "desktop_snapshot") ? { target: { windowId: "1", processId: 1 } } : {};
     const request = h.request({ toolId, operationClass: "read", payload });
     const result = await h.response(request);
     assert.ok(result.response.jobId);

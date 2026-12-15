@@ -1039,7 +1039,7 @@ const REMOTE_EFFECT_NAMES: Readonly<Record<string, string>> = Object.freeze({
   files_write: "fs.write", files_patch: "fs.patch", files_move: "fs.move", files_delete: "fs.delete",
   files_search: "fs.search", process_start: "process.start", process_run: "process.run",
   process_write_stdin: "process.write_stdin", process_interact: "process.interact", process_signal: "process.signal",
-  ...Object.fromEntries(desktopOperations.filter((op) => op !== "windows_list" && op !== "inspect" && op !== "wait_for")
+  ...Object.fromEntries(desktopOperations.filter((op) => op !== "windows_list" && op !== "inspect" && op !== "wait_for" && op !== "snapshot" && op !== "clipboard_get")
     .map((op) => ["desktop_" + op, "desktop." + op])),
 });
 
