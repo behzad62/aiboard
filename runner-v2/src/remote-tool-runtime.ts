@@ -92,7 +92,7 @@ const SHELL_TOOLS = new Set(["process.start", "process.run", "process.write_stdi
 const MUTATING_TOOLS = new Set([
   "fs.write", "fs.patch", "fs.move", "fs.delete", "process.start", "process.run",
   "process.write_stdin", "process.interact", "process.signal",
-  "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize", "desktop.move", "desktop.drag",
+  "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize", "desktop.move", "desktop.drag", "desktop.batch", "desktop.clipboard_set",
 ]);
 const AUTHORITY_ARGUMENTS = new Set([
   "actor", "role", "runId", "sessionId", "workspace", "workspacePath", "scope", "scopeRef",
@@ -124,11 +124,11 @@ export class RemoteToolRuntime {
   }
 
   async invokeAdmitted(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal: AbortSignal,
-    rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted = false): Promise<RemoteInvocationResult> {
+    rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted = false, batchProgress?: (completed: number) => void): Promise<RemoteInvocationResult> {
     let brokerInvoked = false;
     let stopEvidence: RemoteInvocationResult["stopEvidence"];
     const result = await this.beginInvocation(identity, name, args, signal, rawRequest, jobId, () => { brokerInvoked = true; }, beforeBroker, undefined, approvalGranted,
-      (effect) => { stopEvidence = { effect }; });
+      (effect) => { stopEvidence = { effect }; }, batchProgress);
     return { result, brokerInvoked, ...(stopEvidence ? { stopEvidence } : {}) };
   }
 
@@ -184,7 +184,7 @@ export class RemoteToolRuntime {
   }
   private beginInvocation(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal?: AbortSignal,
     rawRequest?: string, admittedJobId?: string, onBrokerInvoke?: () => void, beforeBroker?: () => boolean, auditJobId?: string,
-    approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"]): Promise<ToolResult> {
+    approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"], batchProgress?: (completed: number) => void): Promise<ToolResult> {
     const callId = `remote-call-${randomUUID()}`;
     const jobId = admittedJobId ?? auditJobId;
     const work = this.pathGuard.withWorkspaceScope(this.workspacePath, () => this.options.principals.policy(identity).onlyHere, async (scope) => {
@@ -199,7 +199,7 @@ export class RemoteToolRuntime {
           result = snapshot === undefined && args !== undefined
             ? failure(callId, name, "invalid_arguments", "Tool arguments cannot be copied safely.")
             : await this.invokeChecked(identity, name, snapshot, callId, signal, rawRequest, admittedJobId, onBrokerInvoke, beforeBroker,
-              (value) => { dispatched = value; }, approvalGranted && admittedJobId !== undefined, screenshotStopped);
+              (value) => { dispatched = value; }, approvalGranted && admittedJobId !== undefined, screenshotStopped, batchProgress);
         }
       } catch (error) {
         this.options.principals.auditStore.recordTool({ role: "remote", ...identity, toolName: safeToolName(name, ALLOWED_TOOLS),
@@ -220,7 +220,7 @@ export class RemoteToolRuntime {
 
   private async invokeChecked(identity: VerifiedRemoteIdentity, name: string, args: unknown, callId: string,
     signal?: AbortSignal, rawRequest?: string, admittedJobId?: string, onBrokerInvoke?: () => void, beforeBroker?: () => boolean,
-    onDispatch?: (result: ToolResult) => void, approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"]): Promise<ToolResult> {
+    onDispatch?: (result: ToolResult) => void, approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"], batchProgress?: (completed: number) => void): Promise<ToolResult> {
     let principal = this.options.principals.getOrCreate(identity);
     identity = principal.identity;
     if (principal.revoked) return failure(callId, name, "principal_revoked", "Remote principal is revoked.");
@@ -279,7 +279,7 @@ export class RemoteToolRuntime {
         actor: { role: "remote", id: principal.principalId }, workspacePath: this.workspacePath,
         ...(signal ? { signal } : {}), ...(name === "image.inspect" ? { imageInput: true } : {}),
         ...(name === "image.capture_screenshot" ? { screenshot: { authorize: () => !authorize(), stopped: screenshotStopped } } : {}),
-        ...(desktopOperationForTool(name) ? { desktop: { authorize: () => !authorize(), stopped: screenshotStopped } } : {}),
+        ...(desktopOperationForTool(name) ? { desktop: { authorize: () => !authorize(), stopped: screenshotStopped, batchProgress } } : {}),
       });
       if (!result.isError && (name === "fs.write" || name === "fs.move") && args && typeof args === "object" && !Array.isArray(args)) {
         const dest = (args as Record<string, unknown>)[name === "fs.write" ? "path" : "destination"];
@@ -416,7 +416,7 @@ async function createGovernedBinding(
       ...(localMcpDepth !== undefined ? { approve: async (request) => !request.outsideWorkspace } : {}) });
     const tools = [
       ...createFilesystemTools({ artifacts: options.host.artifacts, pathGuard }), ...createGitTools(binding.git),
-      ...createDesktopTools(createWindowsDesktopBackend(options.host)),
+      ...createDesktopTools(createWindowsDesktopBackend(options.host), options.host.artifacts),
       // The same process tools Build's workers get (worker-runtime.ts); a client only sees them by its own names.
       ...createProcessTools({ execution: binding.commandExecution, names: "mcp",
         support: processRunSupport(binding.managedProcesses, options.host.artifacts) }),
@@ -447,7 +447,7 @@ const LOCAL_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   process_write_stdin: "process.write_stdin", process_interact: "process.interact", process_signal: "process.signal", process_list: "process.list",
   git_status: "git.status", git_diff: "git.diff", git_log: "git.log", image_inspect: "image.inspect",
   capture_screenshot: "image.capture_screenshot", show_image: "image.show",
-  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect", desktop_move: "desktop.move", desktop_drag: "desktop.drag", desktop_wait_for: "desktop.wait_for",
+  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect", desktop_move: "desktop.move", desktop_drag: "desktop.drag", desktop_wait_for: "desktop.wait_for", desktop_snapshot: "desktop.snapshot", desktop_batch: "desktop.batch", desktop_clipboard_get: "desktop.clipboard_get", desktop_clipboard_set: "desktop.clipboard_set",
 });
 const LOCAL_ALLOWED = new Set(roleAllowList("local_mcp", "local_mcp"));
 /**

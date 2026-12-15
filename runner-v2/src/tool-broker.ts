@@ -581,10 +581,15 @@ export class ToolBroker implements AgentToolRuntime {
     toolName: string,
     output: ToolExecutionOutput
   ): void {
+    // Clipboard reads are delivered through the authenticated encrypted remote result store.
+    // The ordinary tool ledger may be SQLite plaintext, including historical event payloads.
+    const stored = toolName === "desktop.clipboard_get"
+      ? outputFailure("private_result_not_replayed", "Clipboard content is not retained in the ordinary tool ledger.")
+      : output;
     this.ledger?.complete(
       key,
       fingerprint,
-      { callId, toolName, ...output },
+      { callId, toolName, ...stored },
       this.clock()
     );
   }
@@ -688,6 +693,12 @@ export class ToolBroker implements AgentToolRuntime {
     extensionId?: string,
     maxInlineOutputBytes = this.maxInlineOutputBytes,
   ): Promise<ToolExecutionOutput> {
+    if (toolName === "desktop.clipboard_get" && extensionId === undefined) {
+      // The native clipboard contract bounds text at 16,384 UTF-16 units. Even worst-case
+      // JSON escaping fits the remote inline envelope; never spill clipboard data to artifacts.
+      return Buffer.byteLength(JSON.stringify(output), "utf8") <= 128 * 1024
+        ? output : outputFailure("private_result_too_large", "Clipboard result exceeds the protected delivery limit.");
+    }
     let changed = false;
     const content: ToolExecutionOutput["content"] = [];
     for (const block of output.content) {

@@ -157,3 +157,42 @@ test("desktop paste fingerprint is deterministic without persisting literal prom
     assert.ok(!JSON.stringify(events).includes(privateText));
   } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("private clipboard output bypasses plaintext artifacts and ledger, including replay after restart", async () => {
+  const { ArtifactStore } = await import("../src/artifact-store.js");
+  const { createDesktopTools } = await import("../src/desktop-tools.js");
+  const root = mkdtempSync(join(tmpdir(), "aiboard-clipboard-private-"));
+  const db = join(root, "ledger.sqlite");
+  const artifacts = new ArtifactStore(join(root, "artifacts"));
+  let ledger = new SqliteToolLedger(db);
+  let executions = 0;
+  const text = "private-clipboard-canary-" + "X".repeat(12000);
+  const makeBroker = () => {
+    const b = new ToolBroker({ permissionProfile: "full", workspacePath: root, ledger, artifacts });
+    const tool = createDesktopTools({ async execute() {
+      executions++;
+      return { operation: "clipboard_get", format: "text", sequence: 123, text };
+    } }).find(t => t.definition.name === "desktop.clipboard_get")!;
+    b.register(tool);
+    return b;
+  };
+  const request = { type: "tool_call" as const, callId: "clipboard", name: "desktop.clipboard_get", arguments: {} };
+  const ctx = { ...context(), desktop: { authorize: () => true } };
+  try {
+    const first = await makeBroker().invoke(request, ctx);
+    assert.equal(first.isError, false);
+    assert.ok(JSON.stringify(first).includes(text));
+    assert.equal((await artifacts.listPayloadHashes()).size, 0);
+    assert.ok(!JSON.stringify(ledger.listRun(ctx.runId)).includes("private-clipboard-canary"));
+    ledger.close();
+    ledger = new SqliteToolLedger(db);
+    const replay = await makeBroker().invoke(request, ctx);
+    assert.equal(replay.error?.code, "private_result_not_replayed");
+    assert.equal(executions, 1);
+    assert.ok(!JSON.stringify(replay).includes("private-clipboard-canary"));
+    assert.equal((await artifacts.listPayloadHashes()).size, 0);
+  } finally {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

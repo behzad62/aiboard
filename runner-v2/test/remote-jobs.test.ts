@@ -54,7 +54,7 @@ class FixtureTransport implements RemoteTransport {
   response(requestId: string) { return this.sent.find((frame) => frame.response.requestId === requestId); }
 }
 
-type Work = (name: string, signal: AbortSignal, clientId: string) => Promise<RemoteInvocationResult>;
+type Work = (name: string, signal: AbortSignal, clientId: string, batchProgress?: (completed: number) => void) => Promise<RemoteInvocationResult>;
 
 async function harness(t: test.TestContext, limits: { running?: number; queued?: number; grace?: number; deadline?: number; plugin?: RemotePluginToolProvider } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aiboard-r2-jobs-"));
@@ -82,10 +82,10 @@ async function harness(t: test.TestContext, limits: { running?: number; queued?:
     authorizeJob: (identity) => revoked.has(identity.clientId) ? "unauthorized" : undefined,
     invoke: async (_identity, name) => success(name),
     stopStartedProcess: async (identity, processId) => await stop(identity.clientId, processId),
-    invokeAdmitted: async (identity, name, _args, signal, _raw, _jobId, beforeBroker) => {
+    invokeAdmitted: async (identity, name, _args, signal, _raw, _jobId, beforeBroker, _approvalGranted, batchProgress) => {
       if (beforeBroker && !beforeBroker()) return { result: cancelled(name), brokerInvoked: false };
       calls.push(identity.clientId);
-      return await work(name, signal, identity.clientId);
+      return await work(name, signal, identity.clientId, batchProgress);
     },
   };
   let transport = new FixtureTransport();
@@ -825,8 +825,8 @@ test("signed jobs_status recovers only the original unknown MCP job and does not
 test("desktop enumeration and accessibility jobs never share results with peer conversations", async (t) => {
   const h = await harness(t);
   await h.connect();
-  for (const toolId of ["desktop_windows_list", "desktop_inspect", "desktop_wait_for"]) {
-    const payload = toolId === "desktop_wait_for" ? { target: { windowId: "1", processId: 1 }, condition: "active_window" } : toolId === "desktop_inspect" ? { target: { windowId: "1", processId: 1 } } : {};
+  for (const toolId of ["desktop_windows_list", "desktop_inspect", "desktop_wait_for", "desktop_snapshot", "desktop_clipboard_get"]) {
+    const payload = toolId === "desktop_wait_for" ? { target: { windowId: "1", processId: 1 }, condition: "active_window" } : (toolId === "desktop_inspect" || toolId === "desktop_snapshot") ? { target: { windowId: "1", processId: 1 } } : {};
     const request = h.request({ toolId, operationClass: "read", payload });
     const result = await h.response(request);
     assert.ok(result.response.jobId);
@@ -839,4 +839,70 @@ test("desktop enumeration and accessibility jobs never share results with peer c
       assert.equal(peer.response.errorCode, "not_found");
     }
   }
+});
+
+test("verified batch cancellation retains preceding action count in its private result", async (t) => {
+  const h = await harness(t, { grace: 1000 });
+  const started = deferred();
+  h.setWork(async (name, signal) => {
+    started.resolve();
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return { result: { ...cancelled(name), content: [{ type: "json", value: {
+      operation: "batch", completed: 1, total: 3, stopped: true, status: "outcome_unknown",
+    } }], error: { code: "desktop_batch_stopped", message: "Batch stopped after 1 of 3" } },
+      brokerInvoked: true, stopEvidence: { effect: "effect_outcome_unknown" } };
+  });
+  await h.connect();
+  const request = h.request({ toolId: "desktop_batch", operationClass: "write",
+    payload: { target: { windowId: "123", processId: 456 }, actions: ["F13", "F14", "F15"].map(key => ({ operation: "keypress", key })) } });
+  const pending = h.send(request);
+  await started.promise;
+  const jobId = h.idFor(request);
+  await h.response(h.request({ toolId: "jobs_cancel", payload: { jobId } }));
+  await pending;
+  await h.waitState(request, jobId, "outcome_unknown");
+  const view = h.admission.view({ accountId: ACCOUNT, clientId: CLIENT, deviceId: h.device.deviceId }, jobId).job;
+  assert.equal(view.cancellation?.stop, "stopped");
+  assert.equal(view.cancellation?.effect, "effect_outcome_unknown");
+  const reply = await h.response(h.request({ toolId: "jobs_result", payload: { jobId } }));
+  const json = JSON.parse(Buffer.from((reply.data as { inline: string }).inline, "base64").toString("utf8"));
+  assert.deepEqual(json.content[0].value, { operation: "batch", completed: 1, total: 3, stopped: true, status: "outcome_unknown" });
+  const peer = await h.response(h.request({ clientId: "client-b", toolId: "jobs_result", payload: { jobId } }));
+  assert.equal(peer.response.errorCode, "not_found");
+});
+test("batch cancellation grace retains confirmed prefix without falsely verifying cleanup", async (t) => {
+  const h = await harness(t, { grace: 10 });
+  const started = deferred(), cleanup = deferred();
+  h.setWork(async (name, signal, _client, batchProgress) => {
+    assert.ok(batchProgress);
+    batchProgress(1);
+    started.resolve();
+    await cleanup.promise;
+    assert.equal(signal.aborted, true);
+    // A late completion must not overwrite an already settled unknown outcome.
+    batchProgress(2);
+    return { result: success(name), brokerInvoked: true, stopEvidence: { effect: "effect_outcome_unknown" } };
+  });
+  await h.connect();
+  const request = h.request({ toolId: "desktop_batch", operationClass: "write",
+    payload: { target: { windowId: "123", processId: 456 }, actions: ["F13", "F14", "F15"].map(key => ({ operation: "keypress", key })) } });
+  const pending = h.send(request);
+  await started.promise;
+  const jobId = h.idFor(request);
+  try {
+    await h.response(h.request({ toolId: "jobs_cancel", payload: { jobId } }));
+    await pending;
+    await h.waitState(request, jobId, "outcome_unknown");
+    const read = async () => {
+      const view = h.admission.view({ accountId: ACCOUNT, clientId: CLIENT, deviceId: h.device.deviceId }, jobId).job;
+      assert.equal(view.cancellation?.stop, "unverified");
+      const reply = await h.response(h.request({ toolId: "jobs_result", payload: { jobId } }));
+      const json = JSON.parse(Buffer.from((reply.data as { inline: string }).inline, "base64").toString("utf8"));
+      assert.deepEqual(json.content[0].value, { operation: "batch", completed: 1, total: 3, stopped: false, status: "outcome_unknown" });
+    };
+    await read();
+    cleanup.resolve();
+    await tick();
+    await read();
+  } finally { cleanup.resolve(); await pending; }
 });
