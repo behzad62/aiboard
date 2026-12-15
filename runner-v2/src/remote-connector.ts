@@ -58,6 +58,8 @@ export interface RemoteStatusReport {
   readonly shells?: readonly string[];
   readonly mcpTaskInput?: true;
   readonly desktopControl?: true;
+  readonly desktopAccessibility?: true;
+  readonly desktopInteraction?: true;
 }
 
 export interface RemoteResponseMessage {
@@ -167,7 +169,7 @@ export const REMOTE_TOOL_ID_TO_RUNNER: Readonly<Record<string, string>> = Object
   git_log: "git.log",
   image_inspect: "image.inspect",
   capture_screenshot: "image.capture_screenshot",
-  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect",
+  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect", desktop_move: "desktop.move", desktop_drag: "desktop.drag", desktop_wait_for: "desktop.wait_for",
   show_image: "image.show",
 });
 
@@ -183,7 +185,7 @@ const MAX_INDEX_ARTIFACTS = 100_000;
 const MAX_INDEX_BYTES = MAX_INDEX_ARTIFACTS * 67 + 2;
 const EFFECT_TOOL_IDS: ReadonlySet<string> = new Set(["files_write", "files_patch", "files_move", "files_delete",
   "process_start", "process_run", "process_write_stdin", "process_interact", "process_signal",
-  "desktop_window_focus", "desktop_paste_text", "desktop_click", "desktop_keypress", "desktop_scroll", "desktop_window_resize"]);
+  "desktop_window_focus", "desktop_paste_text", "desktop_click", "desktop_keypress", "desktop_scroll", "desktop_window_resize", "desktop_move", "desktop_drag"]);
 
 export interface RemoteConnectorOptions {
   readonly deviceStore: RemoteDeviceStore;
@@ -1459,7 +1461,7 @@ export class RemoteConnector {
     if (!report) return;
     try {
       void Promise.resolve(transport.send({ type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
-        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
+        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
     } catch { /* same */ }
   }
 }

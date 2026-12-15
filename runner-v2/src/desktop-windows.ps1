@@ -63,7 +63,7 @@ public static class AIBoardDesktop {
         return new Input { type=0, data=new InputData { mouse=new MouseInput { flags=flags, data=unchecked((uint)data) } } };
     }
     private static Input KeyPacket(int vk, bool up) {
-        uint extended = (vk >= 0x21 && vk <= 0x28) || vk == 0x2E ? 1u : 0u;
+        uint extended = ((vk >= 0x21 && vk <= 0x28) || vk == 0x2C || vk == 0x2D || vk == 0x2E || vk == 0x5B || vk == 0x5C || vk == 0x5D || vk == 0x6F || vk == 0x90) ? 1u : 0u;
         return new Input { type=1, data=new InputData { keyboard=new KeyboardInput {
             vk=(ushort)vk, flags=extended | (up ? 2u : 0u)
         } } };
@@ -103,6 +103,69 @@ public static class AIBoardDesktop {
         uint sent = SendInput(2, inputs, Marshal.SizeOf(typeof(Input)));
         if (sent == 1) Mouse(up, 0);
         return sent == 2;
+    }
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    private static int AbsoluteAxis(int relative, int size) {
+        // Pick an integer in the normalized interval that decodes to the validated pixel.
+        // Round the interval boundaries up before choosing its center.
+        if(size<1 || size>65536 || relative<0 || relative>=size)throw new ArgumentOutOfRangeException("relative");
+        long lo=((long)relative*65536+size-1)/size;
+        long hi=(((long)relative+1)*65536+size-1)/size-1;
+        int encoded=(int)((lo+hi)/2);
+        if(encoded<0 || encoded>65535 || ((long)encoded*size)/65536!=relative)
+            throw new InvalidOperationException("Drag point is not exactly representable.");
+        return encoded;
+    }
+    private static Input AbsoluteMove(int x, int y, int left, int top, int width, int height) {
+        int ax=AbsoluteAxis(x-left,width);
+        int ay=AbsoluteAxis(y-top,height);
+        return new Input { type=0, data=new InputData { mouse=new MouseInput {
+            dx=ax,dy=ay,flags=0x8000u|0x4000u|0x2000u|1u } } };
+    }
+    private static bool InRoot(IntPtr root, int x, int y) {
+        IntPtr hit=WindowFromPoint(new Point { X=x,Y=y });
+        return hit!=IntPtr.Zero && GetAncestor(hit,2)==root;
+    }
+    // Single SendInput batch contains down, bounded path and up. There is no remotely held drag state.
+    // 0 = refused before dispatch; 1 = accepted; -1 = partial/unknown, release attempted.
+    public static int Drag(IntPtr root, uint expectedPid, int x0, int y0, int x1, int y1) {
+        double distance=Math.Sqrt((double)(x1-x0)*(x1-x0)+(double)(y1-y0)*(y1-y0));
+        if(distance<8 || distance>2000)return 0;
+        int left=GetSystemMetrics(76), top=GetSystemMetrics(77), width=GetSystemMetrics(78), height=GetSystemMetrics(79);
+        if(width<=0 || height<=0 || width>65536 || height>65536)return 0;
+        if(x0<left || x0>=left+width || x1<left || x1>=left+width || y0<top || y0>=top+height || y1<top || y1>=top+height)return 0;
+        int samples=Math.Max(Math.Abs(x1-x0),Math.Abs(y1-y0));
+        // Validate every raster step, not merely the two endpoints. Refuse covered/outside paths.
+        for(int i=0;i<=samples;i++) {
+            int x=x0+(int)Math.Round((double)(x1-x0)*i/samples);
+            int y=y0+(int)Math.Round((double)(y1-y0)*i/samples);
+            if(!InRoot(root,x,y))return 0;
+        }
+        var packets=new System.Collections.Generic.List<Input>();
+        packets.Add(MousePacket(2,0));
+        int steps=Math.Max(2,(int)Math.Ceiling(distance/4.0));
+        for(int i=1;i<=steps;i++) {
+            int x=x0+(int)Math.Round((double)(x1-x0)*i/steps);
+            int y=y0+(int)Math.Round((double)(y1-y0)*i/steps);
+            // Packet interpolation can round differently from the raster check above.
+            // Validate each exact coordinate that will actually be dispatched as well.
+            if(!InRoot(root,x,y))return 0;
+            packets.Add(AbsoluteMove(x,y,left,top,width,height));
+        }
+        packets.Add(MousePacket(4,0));
+        Point actual;uint pid;
+        if(!IsWindow(root)||!IsWindowVisible(root)||GetWindowThreadProcessId(root,out pid)==0||pid!=expectedPid||
+           GetForegroundWindow()!=root||AnyModifierHeld()||!GetCursorPos(out actual)||actual.X!=x0||actual.Y!=y0||
+           !InRoot(root,x0,y0)||!InRoot(root,x1,y1))return 0;
+        uint sent=SendInput((uint)packets.Count,packets.ToArray(),Marshal.SizeOf(typeof(Input)));
+        if(sent==packets.Count)return 1;
+        // Windows can accept only a prefix. Release our button immediately on that exceptional path;
+        // failure remains an unknown effect, not a successful drag and not a retryable operation.
+        if(sent>0) {
+            for(int i=0;i<3;i++){if(Mouse(4,0))break;}
+            return -1;
+        }
+        return 0;
     }
     [StructLayout(LayoutKind.Sequential)] public struct GuiThreadInfo {
         public uint size, flags;
@@ -750,6 +813,68 @@ public static class AIBoardDesktop {
         Assert-ElementPoint $target $elementId $x $y
         return @{x=$x;y=$y}
     }
+    function Get-ActionPoint($request) {
+        $id=[string]$request.elementId
+        if($id){
+            if($null -ne $request.x -or $null -ne $request.y){Fail 'Element and coordinate targets are mutually exclusive.'}
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+            $point=Resolve-ElementPoint $request.target $id
+            return @{x=$point.x;y=$point.y;elementId=$id}
+        }
+        if($null -eq $request.x -or $null -eq $request.y){Fail 'Both coordinates are required.'}
+        return @{x=[int]$request.x;y=[int]$request.y;elementId=''}
+    }
+    function Test-WaitCondition($request,$clock,[int]$timeoutMs) {
+        Assert-Desktop
+        $h=Get-Target $request.target
+        if([AIBoardDesktop]::GetForegroundWindow() -ne $h){return @{matched=$false;limited=$false}}
+        if($request.condition -ceq 'active_window'){return @{matched=$true;limited=$false}}
+        $walker=Get-UiaWalker ([string]$request.view)
+        $root=[Windows.Automation.AutomationElement]::FromHandle($h)
+        $rootId=Get-UiaRuntimeId $root
+        $focusedId=if($request.condition -ceq 'focused_element'){Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)}else{$null}
+        $queue=New-Object 'Collections.Generic.Queue[object]'
+        $queue.Enqueue(@{node=$root;depth=0});$visited=0;$limited=$false
+        while($queue.Count -gt 0 -and $visited -lt 200){
+            if($clock.ElapsedMilliseconds -ge $timeoutMs){return @{matched=$false;limited=$true}}
+            Request-Permit
+            if($clock.ElapsedMilliseconds -ge $timeoutMs){return @{matched=$false;limited=$true}}
+            Assert-Desktop
+            if([AIBoardDesktop]::GetForegroundWindow() -ne $h){return @{matched=$false;limited=$true}}
+            $item=$queue.Dequeue();$visited++
+            $snapshot=Get-ElementSnapshot $item.node $h $rootId
+            if($snapshot.private){continue}
+            $matches=($null -eq $request.selector.name -or $snapshot.name -ceq [string]$request.selector.name) -and
+                ($null -eq $request.selector.controlType -or $snapshot.controlType -ceq [string]$request.selector.controlType)
+            if($matches -and -not $snapshot.offscreen){
+                if($request.condition -ceq 'element_enabled'){$matches=$snapshot.enabled}
+                if($request.condition -ceq 'focused_element'){$matches=[bool]$focusedId -and $snapshot.runtimeId -ceq $focusedId}
+                if($matches -and $clock.ElapsedMilliseconds -lt $timeoutMs){
+                    Assert-Desktop
+                    [void](Get-Target $request.target)
+                    if([AIBoardDesktop]::GetForegroundWindow() -ne $h){return @{matched=$false;limited=$true}}
+                    if($request.condition -ceq 'focused_element' -and (Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)) -cne $focusedId){return @{matched=$false;limited=$true}}
+                    return @{matched=$true;limited=$limited}
+                }
+            }
+            if($clock.ElapsedMilliseconds -ge $timeoutMs){return @{matched=$false;limited=$true}}
+            Request-Permit
+            if($clock.ElapsedMilliseconds -ge $timeoutMs){return @{matched=$false;limited=$true}}
+            if([AIBoardDesktop]::GetForegroundWindow() -ne $h){return @{matched=$false;limited=$true}}
+            $child=$walker.GetFirstChild($item.node)
+            if($item.depth -ge 8){if($null -ne $child){$limited=$true};continue}
+            while($null -ne $child){
+                if($visited+$queue.Count -ge 200){$limited=$true;break}
+                $queue.Enqueue(@{node=$child;depth=$item.depth+1})
+                if($clock.ElapsedMilliseconds -ge $timeoutMs){return @{matched=$false;limited=$true}}
+                Request-Permit
+                if($clock.ElapsedMilliseconds -ge $timeoutMs){return @{matched=$false;limited=$true}}
+                if([AIBoardDesktop]::GetForegroundWindow() -ne $h){return @{matched=$false;limited=$true}}
+                $child=$walker.GetNextSibling($child)
+            }
+        }
+        return @{matched=$false;limited=($limited -or $queue.Count -gt 0)}
+    }
     function Move-Point($target, [int]$x, [int]$y, [string]$elementId="") {
         Assert-Point $target $x $y
         Request-Permit
@@ -844,12 +969,57 @@ public static class AIBoardDesktop {
                 }
                 $result=@{operation='click';dispatched=$true;count=[int]$request.count}
             }
+            'move' {
+                $point=Get-ActionPoint $request
+                Move-Point $request.target $point.x $point.y $point.elementId
+                $result=@{operation='move';dispatched=$true;x=$point.x;y=$point.y}
+            }
+            'drag' {
+                $x0=[int]$request.from.x;$y0=[int]$request.from.y
+                $x1=[int]$request.to.x;$y1=[int]$request.to.y
+                $distance=[Math]::Sqrt([Math]::Pow($x1-$x0,2)+[Math]::Pow($y1-$y0,2))
+                if($distance -lt 8 -or $distance -gt 2000){Fail 'Drag must be between 8 and 2000 physical pixels.'}
+                Assert-Point $request.target $x0 $y0
+                Assert-Point $request.target $x1 $y1
+                Move-Point $request.target $x0 $y0
+                Request-Permit
+                Assert-Point $request.target $x0 $y0
+                Assert-Point $request.target $x1 $y1
+                $h=Get-Target $request.target
+                $dispatched=[AIBoardDesktop]::Drag($h,[uint32]$request.target.processId,$x0,$y0,$x1,$y1)
+                if($dispatched -ne 1){Fail 'Drag refused or partially dispatched; do not retry without inspection.'}
+                $result=@{operation='drag';dispatched=$true}
+            }
+            'wait_for' {
+                $timeoutMs=[int]$request.timeoutMs
+                if($timeoutMs -lt 100 -or $timeoutMs -gt 4000){Fail 'Wait timeout must be 100 to 4000 milliseconds.'}
+                if([string]$request.condition -cnotin @('active_window','text_exists','element_exists','element_enabled','focused_element')){Fail 'Unknown wait condition.'}
+                if($request.condition -ceq 'active_window'){
+                    if($null -ne $request.selector){Fail 'Active-window wait does not accept a selector.'}
+                }else{
+                    if($null -eq $request.selector -or (-not $request.selector.name -and -not $request.selector.controlType) -or ($request.condition -ceq 'text_exists' -and -not $request.selector.name)){Fail 'Exact accessibility selector required.'}
+                    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+                }
+                $clock=[Diagnostics.Stopwatch]::StartNew();$matched=$false;$limited=$false
+                while($clock.ElapsedMilliseconds -lt $timeoutMs){
+                    Request-Permit
+                    if($clock.ElapsedMilliseconds -ge $timeoutMs){break}
+                    $observation=Test-WaitCondition $request $clock $timeoutMs
+                    $limited=$limited -or $observation.limited
+                    if($observation.matched -and $clock.ElapsedMilliseconds -lt $timeoutMs){$matched=$true;break}
+                    $remaining=$timeoutMs-$clock.ElapsedMilliseconds
+                    if($remaining -gt 0){Start-Sleep -Milliseconds ([int][Math]::Min(100,$remaining))}
+                }
+                $result=@{operation='wait_for';matched=$matched;timedOut=(-not $matched);elapsedMs=[int]$clock.ElapsedMilliseconds;scanLimited=$limited}
+            }
             'scroll' {
-                $x=[int]$request.x; $y=[int]$request.y
-                Move-Point $request.target $x $y
+                $point=Get-ActionPoint $request
+                $x=$point.x;$y=$point.y;$elementId=$point.elementId
+                Move-Point $request.target $x $y $elementId
                 $flag=if($request.axis -eq 'horizontal'){0x1000}else{0x0800}
                 Request-Permit
                 Assert-Point $request.target $x $y
+                if($elementId){Assert-ElementPoint $request.target $elementId $x $y}
                 $actual=New-Object AIBoardDesktop+Point
                 if(-not [AIBoardDesktop]::GetCursorPos([ref]$actual) -or $actual.X -ne $x -or $actual.Y -ne $y){Fail 'Cursor moved before scroll.'}
                 if (-not [AIBoardDesktop]::Mouse($flag,([int]$request.steps*120))) { Fail 'Windows refused scroll input.' }
@@ -860,18 +1030,22 @@ public static class AIBoardDesktop {
                 $key=[string]$request.key
                 $mapping=@{Enter=0x0D; Escape=0x1B; Tab=0x09; Backspace=0x08; Delete=0x2E;
                     Home=0x24; End=0x23; PageUp=0x21; PageDown=0x22; Left=0x25; Right=0x27;
-                    Up=0x26; Down=0x28; Space=0x20}
+                    Up=0x26; Down=0x28; Space=0x20; Win=0x5B; Insert=0x2D; Apps=0x5D; PrintScreen=0x2C;
+                    Pause=0x13; CapsLock=0x14; NumLock=0x90; ScrollLock=0x91;
+                    Multiply=0x6A; Add=0x6B; Subtract=0x6D; Decimal=0x6E; Divide=0x6F}
                 if ($mapping.ContainsKey($key)) {$vk=[int]$mapping[$key]}
-                elseif($key -cmatch '^F([1-9]|1[0-2])$'){$vk=0x70+[int]$key.Substring(1)-1}
+                elseif($key -cmatch '^F([1-9]|1[0-9]|2[0-4])$'){$vk=0x70+[int]$key.Substring(1)-1}
+                elseif($key -cmatch '^Numpad[0-9]$'){$vk=0x60+[int]$key.Substring(6)}
                 elseif($key -cmatch '^[A-Z0-9]$'){$vk=[int][char]$key}
                 else {Fail 'Unsupported key.'}
                 $mods=New-Object 'Collections.Generic.List[int]'
                 foreach($modifier in $request.modifiers){
-                    switch($modifier){'Control'{$mods.Add(0x11)} 'Alt'{$mods.Add(0x12)} 'Shift'{$mods.Add(0x10)} default{Fail 'Unknown modifier.'}}
+                    switch($modifier){'Control'{$mods.Add(0x11)} 'Alt'{$mods.Add(0x12)} 'Shift'{$mods.Add(0x10)} 'Win'{$mods.Add(0x5B)} default{Fail 'Unknown modifier.'}}
                 }
                 Assert-Foreground $request.target
                 Request-Permit
                 Assert-Foreground $request.target
+                if($mods.Contains($vk)){Fail 'Key cannot also be a modifier.'}
                 if(-not [AIBoardDesktop]::KeyChord($vk,$mods.ToArray())){Fail 'Windows did not accept the complete keyboard chord.'}
                 $result=@{operation='keypress';dispatched=$true}
             }

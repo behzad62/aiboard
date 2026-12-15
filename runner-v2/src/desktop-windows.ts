@@ -63,7 +63,7 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
       if (!control.authorize()) throw new Error("Desktop operation was not authorized.");
       const observedAt = now();
       let observation: { fingerprint: string; windowId: string; processId: number; expiresAt: number } | undefined;
-      if (input.operation === "click" && input.elementId !== undefined) {
+      if ((input.operation === "click" || input.operation === "move" || input.operation === "scroll") && input.elementId !== undefined) {
         observation = observations.get(input.elementId);
         if (!observation || observation.expiresAt <= now() || observation.windowId !== input.target.windowId ||
           observation.processId !== input.target.processId) {
@@ -77,7 +77,7 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
       const fresh = () => observation === undefined || observation.expiresAt > now();
       const wireInput = observation ? { ...input, elementId: observation.fingerprint, elementExpiresAt: observation.expiresAt } : input;
       const payload = Buffer.from(JSON.stringify(wireInput), "utf8").toString("base64");
-      const mutating = input.operation !== "windows_list" && input.operation !== "inspect";
+      const mutating = input.operation !== "windows_list" && input.operation !== "inspect" && input.operation !== "wait_for";
       let owned: RunnerInternalOwnedProcess | undefined;
       let effectPermitted = false, verified = false, inputClosed = false, ready = false;
       let pasteRecoveryAttempted = false, clipboardConfirmed = false;

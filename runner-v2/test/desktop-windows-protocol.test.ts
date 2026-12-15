@@ -90,6 +90,8 @@ test("accessibility tickets are private, single-use, generation-bound, target-bo
           }
           emit(JSON.stringify(input.operation === "inspect" ?
             { operation: "inspect", view: "raw", truncated: false, elements: [element] } :
+                        input.operation === "move" ? { operation: "move", dispatched: true, x: 1, y: 2 } :
+            input.operation === "scroll" ? { operation: "scroll", dispatched: true } :
             { operation: "click", dispatched: true, count: 1 }));
           exited = true;
         },
@@ -123,8 +125,17 @@ test("accessibility tickets are private, single-use, generation-bound, target-bo
   const second = await observe(), third = await observe();
   assert.notEqual(second, third);
   await rejectBeforeLaunch(() => backend.execute({ operation: "click", target, elementId: second }, control));
+  const moveTicket = await observe();
+  await backend.execute({ operation: "move", target, elementId: moveTicket }, control);
+  assert.equal(inputs.at(-1)?.elementId, fingerprint);
+  await rejectBeforeLaunch(() => backend.execute({ operation: "scroll", target, elementId: moveTicket, axis: "vertical", steps: -1 }, control));
+  const scrollTicket = await observe();
+  await backend.execute({ operation: "scroll", target, elementId: scrollTicket, axis: "vertical", steps: -1 }, control);
+  assert.equal(inputs.at(-1)?.elementId, fingerprint);
+  await rejectBeforeLaunch(() => backend.execute({ operation: "move", target, elementId: scrollTicket }, control));
+  const expired = await observe();
   now += 120_001;
-  await rejectBeforeLaunch(() => backend.execute({ operation: "click", target, elementId: third }, control));
+  await rejectBeforeLaunch(() => backend.execute({ operation: "click", target, elementId: expired }, control));
 });
 
 test("real owned Windows helper handshake lists windows", {

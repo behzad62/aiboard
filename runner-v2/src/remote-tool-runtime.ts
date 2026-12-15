@@ -92,7 +92,7 @@ const SHELL_TOOLS = new Set(["process.start", "process.run", "process.write_stdi
 const MUTATING_TOOLS = new Set([
   "fs.write", "fs.patch", "fs.move", "fs.delete", "process.start", "process.run",
   "process.write_stdin", "process.interact", "process.signal",
-  "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize",
+  "desktop.window_focus", "desktop.paste_text", "desktop.click", "desktop.keypress", "desktop.scroll", "desktop.window_resize", "desktop.move", "desktop.drag",
 ]);
 const AUTHORITY_ARGUMENTS = new Set([
   "actor", "role", "runId", "sessionId", "workspace", "workspacePath", "scope", "scopeRef",
@@ -447,7 +447,7 @@ const LOCAL_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   process_write_stdin: "process.write_stdin", process_interact: "process.interact", process_signal: "process.signal", process_list: "process.list",
   git_status: "git.status", git_diff: "git.diff", git_log: "git.log", image_inspect: "image.inspect",
   capture_screenshot: "image.capture_screenshot", show_image: "image.show",
-  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect",
+  desktop_windows_list: "desktop.windows_list", desktop_window_focus: "desktop.window_focus", desktop_paste_text: "desktop.paste_text", desktop_click: "desktop.click", desktop_keypress: "desktop.keypress", desktop_scroll: "desktop.scroll", desktop_window_resize: "desktop.window_resize", desktop_inspect: "desktop.inspect", desktop_move: "desktop.move", desktop_drag: "desktop.drag", desktop_wait_for: "desktop.wait_for",
 });
 const LOCAL_ALLOWED = new Set(roleAllowList("local_mcp", "local_mcp"));
 /**
