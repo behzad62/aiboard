@@ -124,11 +124,11 @@ export class RemoteToolRuntime {
   }
 
   async invokeAdmitted(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal: AbortSignal,
-    rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted = false): Promise<RemoteInvocationResult> {
+    rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted = false, batchProgress?: (completed: number) => void): Promise<RemoteInvocationResult> {
     let brokerInvoked = false;
     let stopEvidence: RemoteInvocationResult["stopEvidence"];
     const result = await this.beginInvocation(identity, name, args, signal, rawRequest, jobId, () => { brokerInvoked = true; }, beforeBroker, undefined, approvalGranted,
-      (effect) => { stopEvidence = { effect }; });
+      (effect) => { stopEvidence = { effect }; }, batchProgress);
     return { result, brokerInvoked, ...(stopEvidence ? { stopEvidence } : {}) };
   }
 
@@ -184,7 +184,7 @@ export class RemoteToolRuntime {
   }
   private beginInvocation(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal?: AbortSignal,
     rawRequest?: string, admittedJobId?: string, onBrokerInvoke?: () => void, beforeBroker?: () => boolean, auditJobId?: string,
-    approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"]): Promise<ToolResult> {
+    approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"], batchProgress?: (completed: number) => void): Promise<ToolResult> {
     const callId = `remote-call-${randomUUID()}`;
     const jobId = admittedJobId ?? auditJobId;
     const work = this.pathGuard.withWorkspaceScope(this.workspacePath, () => this.options.principals.policy(identity).onlyHere, async (scope) => {
@@ -199,7 +199,7 @@ export class RemoteToolRuntime {
           result = snapshot === undefined && args !== undefined
             ? failure(callId, name, "invalid_arguments", "Tool arguments cannot be copied safely.")
             : await this.invokeChecked(identity, name, snapshot, callId, signal, rawRequest, admittedJobId, onBrokerInvoke, beforeBroker,
-              (value) => { dispatched = value; }, approvalGranted && admittedJobId !== undefined, screenshotStopped);
+              (value) => { dispatched = value; }, approvalGranted && admittedJobId !== undefined, screenshotStopped, batchProgress);
         }
       } catch (error) {
         this.options.principals.auditStore.recordTool({ role: "remote", ...identity, toolName: safeToolName(name, ALLOWED_TOOLS),
@@ -220,7 +220,7 @@ export class RemoteToolRuntime {
 
   private async invokeChecked(identity: VerifiedRemoteIdentity, name: string, args: unknown, callId: string,
     signal?: AbortSignal, rawRequest?: string, admittedJobId?: string, onBrokerInvoke?: () => void, beforeBroker?: () => boolean,
-    onDispatch?: (result: ToolResult) => void, approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"]): Promise<ToolResult> {
+    onDispatch?: (result: ToolResult) => void, approvalGranted = false, screenshotStopped?: NonNullable<ToolExecutionContext["screenshot"]>["stopped"], batchProgress?: (completed: number) => void): Promise<ToolResult> {
     let principal = this.options.principals.getOrCreate(identity);
     identity = principal.identity;
     if (principal.revoked) return failure(callId, name, "principal_revoked", "Remote principal is revoked.");
@@ -279,7 +279,7 @@ export class RemoteToolRuntime {
         actor: { role: "remote", id: principal.principalId }, workspacePath: this.workspacePath,
         ...(signal ? { signal } : {}), ...(name === "image.inspect" ? { imageInput: true } : {}),
         ...(name === "image.capture_screenshot" ? { screenshot: { authorize: () => !authorize(), stopped: screenshotStopped } } : {}),
-        ...(desktopOperationForTool(name) ? { desktop: { authorize: () => !authorize(), stopped: screenshotStopped } } : {}),
+        ...(desktopOperationForTool(name) ? { desktop: { authorize: () => !authorize(), stopped: screenshotStopped, batchProgress } } : {}),
       });
       if (!result.isError && (name === "fs.write" || name === "fs.move") && args && typeof args === "object" && !Array.isArray(args)) {
         const dest = (args as Record<string, unknown>)[name === "fs.write" ? "path" : "destination"];

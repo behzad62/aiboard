@@ -58,8 +58,11 @@ export function commandApprovalSummary(jobId: string, code: string, toolName: st
   workspace: string, forceWorkspace = false): CommandApprovalSummary {
   if (!APPROVAL_TOOLS.has(toolName) || !isRecord(payload)) throw new Error("Invalid approval payload.");
   if (desktopOperationForTool(toolName)) {
+    const description = desktopApprovalDescription(toolName, payload);
+    const displayed = escapeControls(description, 200);
+    if (toolName === "desktop.batch" && displayed !== description) throw new Error("Batch approval summary cannot be displayed completely.");
     return Object.freeze({ jobId, code, toolName, executable: "Native desktop",
-      argumentCount: Object.keys(payload).length, commandLine: escapeControls(desktopApprovalDescription(toolName, payload), 200), cwdCategory: "not applicable" });
+      argumentCount: Object.keys(payload).length, commandLine: displayed, cwdCategory: "not applicable" });
   }
   if (toolName === "image.capture_screenshot") {
     const input = screenshotSchema.parse(payload);

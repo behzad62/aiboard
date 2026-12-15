@@ -210,6 +210,8 @@ export type DesktopResult = z.output<typeof desktopResultSchema>;
 export interface DesktopExecutionControl {
   authorize(): boolean;
   stopped?(effect: "no_effect" | "effect_outcome_unknown"): void;
+  /** Confirmed preceding dispatches, emitted only after an individual action's verified stop. */
+  batchProgress?(completed: number): void;
 }
 
 export interface DesktopBackend {

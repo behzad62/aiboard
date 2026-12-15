@@ -116,15 +116,16 @@ test("efficiency V4 bounds snapshot and clipboard schemas and disallows arbitrar
   assert.equal(parseDesktopToolInput("clipboard_set", { expectedSequence: 1, text: "x\0y" }).ok, false);
   assert.equal(parseDesktopToolInput("clipboard_set", { expectedSequence: 1, text: "x".repeat(16385) }).ok, false);
   assert.ok(!desktopApprovalDescription("desktop.clipboard_set", { expectedSequence: 4, text: "secret canary" }).includes("secret canary"));
-  assert.match(desktopApprovalDescription("desktop.batch", { target, actions }), /Move cursor.*Keypress/);
+  assert.match(desktopApprovalDescription("desktop.batch", { target, actions }), /Move.*Key/);
 });
 
 test("batch stops after failure or withdrawn approval, validates each action on the shared target, and never replays", async () => {
-  for (const mode of ["success", "failure", "revocation", "cancel"] as const) {
+  for (const mode of ["success", "failure", "revocation", "cancel", "missing-stop"] as const) {
     const calls: unknown[] = [];
     let allowed = true;
     const abort = new AbortController();
     const stop: string[] = [];
+    const progress: number[] = [];
     const backend: DesktopBackend = {
       async execute(request, control) {
         assert.ok(control.authorize());
@@ -132,7 +133,7 @@ test("batch stops after failure or withdrawn approval, validates each action on 
         if (mode === "failure" && calls.length === 2) { control.stopped?.("effect_outcome_unknown"); throw new Error("fixture refused"); }
         if (mode === "revocation") allowed = false;
         if (mode === "cancel") abort.abort();
-        control.stopped?.("effect_outcome_unknown");
+        if (mode !== "missing-stop") control.stopped?.("effect_outcome_unknown");
         return { operation: "keypress", dispatched: true };
       },
     };
@@ -141,17 +142,22 @@ test("batch stops after failure or withdrawn approval, validates each action on 
       { operation: "keypress", key: "F14" }, { operation: "keypress", key: "F15" }] });
     assert.ok(input.ok);
     if (!input.ok) throw new Error("invalid fixture");
-    const ctx = { ...context, signal: abort.signal, desktop: { authorize: () => allowed, stopped: (effect: string) => stop.push(effect) } };
+    const ctx = { ...context, signal: abort.signal, desktop: { authorize: () => allowed, stopped: (effect: string) => stop.push(effect), batchProgress: (completed: number) => progress.push(completed) } };
     if (mode === "success") {
       const r = await tool.execute(input.value, ctx);
       assert.equal(r.isError, false);
       assert.equal(calls.length, 3);
       assert.deepEqual(stop, ["effect_outcome_unknown"]);
     } else {
-      await assert.rejects(tool.execute(input.value, ctx), /Batch stopped after 1 of 3/);
+      const r = await tool.execute(input.value, ctx);
+      assert.equal(r.isError, true);
+      assert.match(r.error?.message ?? "", mode === "missing-stop" ? /Batch stopped after 0 of 3/ : /Batch stopped after 1 of 3/);
       assert.equal(calls.length, mode === "failure" ? 2 : 1);
-      if (mode === "failure") assert.deepEqual(stop, ["effect_outcome_unknown"]);
+      const evidence = r.content.find(b => b.type === "json");
+      assert.equal(evidence?.type === "json" && (evidence.value as { completed: number }).completed, mode === "missing-stop" ? 0 : 1);
+      assert.deepEqual(stop, mode === "missing-stop" ? [] : ["effect_outcome_unknown"]);
     }
+    assert.deepEqual(progress, mode === "success" ? [1, 2, 3] : mode === "missing-stop" ? [] : [1]);
     for (const call of calls) assert.deepEqual((call as {target: unknown}).target, target);
   }
 });

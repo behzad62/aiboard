@@ -569,3 +569,18 @@ for (const fault of ["cancel-before", "cancel-after"] as const) {
     assert.equal(h.calls.length, 1);
   });
 }
+
+test("batch approval displays every action and refuses a summary that cannot fit", () => {
+  const target = { windowId: "123", processId: 456 };
+  const elementId = "raw:" + "a".repeat(64);
+  const actions = [{ operation: "click", elementId }, { operation: "keypress", key: "F13" },
+    { operation: "move", x: 10, y: 20 }, { operation: "scroll", x: 10, y: 20, axis: "vertical", steps: -1 }];
+  const approval = commandApprovalSummary("job-batch", "ABC123", "desktop.batch", { target, actions }, tmpdir());
+  assert.ok(approval.commandLine.length <= 200);
+  assert.match(approval.commandLine, /Click raw:[a-f0-9]{64} left x1; Key F13; Move \(10,20\); Scroll \(10,20\) vertical -1$/);
+  assert.equal(approval.commandLine.match(/window 123/g)?.length, 1);
+  assert.throws(() => commandApprovalSummary("job-batch", "ABC123", "desktop.batch", {
+    target, actions: [{ operation: "click", elementId }, { operation: "move", elementId },
+      { operation: "keypress", key: "F13" }, { operation: "keypress", key: "F14" }],
+  }, tmpdir()), /Invalid desktop approval payload/);
+});

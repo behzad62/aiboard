@@ -112,7 +112,7 @@ export interface RemoteTransportContext { readonly deviceId: string }
 /** The slice of RemoteToolRuntime the connector may use. Never an authority. */
 export interface RemoteRequestRuntime {
   invoke(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal?: AbortSignal, rawRequest?: string, jobId?: string): Promise<ToolResult>;
-  invokeAdmitted?(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal: AbortSignal, rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted?: boolean): Promise<RemoteInvocationResult>;
+  invokeAdmitted?(identity: VerifiedRemoteIdentity, name: string, args: unknown, signal: AbortSignal, rawRequest: string, jobId: string, beforeBroker?: () => boolean, approvalGranted?: boolean, batchProgress?: (completed: number) => void): Promise<RemoteInvocationResult>;
   authorizeJob?(identity: VerifiedRemoteIdentity, name?: string, args?: unknown): string | undefined;
   supportsDesktopControl?(): boolean;
   latestPolicyNarrowing(identity: VerifiedRemoteIdentity): string | undefined;
@@ -250,6 +250,7 @@ interface InFlight {
   approval?: CommandApprovalRequest;
   approvalDeadline?: number;
   approvalGranted?: boolean;
+  batchCompleted?: number;
   approvalTimer?: ReturnType<typeof setTimeout>;
   physicalDone?: Promise<void>;
 }
@@ -394,7 +395,12 @@ export class RemoteConnector {
         const job = this.options.admission.getJob(entry.identity, entry.jobId);
         if (job?.state === "running") {
           this.options.admission.recordStop(entry.identity, entry.jobId, "unverified");
-          this.finish(entry, this.options.admission.settleCancelled(entry.identity, entry.jobId, "effect_outcome_unknown"));
+          const progress = this.batchEvidence(entry, false);
+          const evidence = progress ? { inline: Buffer.from(JSON.stringify({
+            isError: true, content: [progress],
+            error: { code: "desktop_batch_stopped", message: "Batch cancellation grace expired; current action outcome is unknown." },
+          }), "utf8") } : undefined;
+          this.finish(entry, this.options.admission.settleCancelled(entry.identity, entry.jobId, "effect_outcome_unknown", evidence));
         } else if (job) this.finish(entry, job);
       }
       for (const [jobId, entry] of this.processStops) {
@@ -1247,7 +1253,12 @@ export class RemoteConnector {
           }
         } else if (this.options.runtime.invokeAdmitted) {
           const outcome = await this.options.runtime.invokeAdmitted(identity, entry.runnerName, request.payload,
-            entry.controller.signal, entry.rawRequest, jobId, () => this.canDispatch(entry), entry.approvalGranted === true);
+            entry.controller.signal, entry.rawRequest, jobId, () => this.canDispatch(entry), entry.approvalGranted === true,
+            entry.runnerName === "desktop.batch" ? completed => {
+              const total = this.batchTotal(entry);
+              if (!entry.settled && total !== undefined && Number.isInteger(completed) &&
+                  completed === (entry.batchCompleted ?? 0) + 1 && completed <= total) entry.batchCompleted = completed;
+            } : undefined);
           result = outcome.result;
           brokerInvoked = outcome.brokerInvoked;
           stopEvidence = outcome.stopEvidence;
@@ -1282,6 +1293,13 @@ export class RemoteConnector {
         if (!processId) throw new Error("Managed process identity is unavailable.");
         admission.bindStartedProcess(identity, jobId, processId);
       }
+      // A broker timeout can replace a tool's error with a generic failure while cleanup is
+      // still running. Retain only independently reported completed dispatches in that case.
+      if (entry.runnerName === "desktop.batch" && result.isError &&
+          !result.content.some(block => block.type === "json" && isRecord(block.value) && block.value.operation === "batch")) {
+        const progress = this.batchEvidence(entry, !!stopEvidence);
+        if (progress) result = { ...result, content: [...result.content, progress] };
+      }
       const unknown = isUnknownResult(result) ||
         (entry.runnerName.startsWith("desktop.") && isEffect(request) && result.isError && brokerInvoked && stopEvidence?.effect !== "no_effect") ||
         (entry.isPlugin && result.isError &&
@@ -1294,8 +1312,11 @@ export class RemoteConnector {
         if (!entry.settled) this.finish(entry, admission.settleCancelled(identity, jobId, "effect_outcome_unknown"));
       } else if (entry.controller.signal.aborted && (!brokerInvoked || stopEvidence)) {
         admission.recordStop(identity, jobId, "verified");
-        this.finish(entry, admission.settleCancelled(identity, jobId,
-          stopEvidence?.effect ?? "no_effect"));
+        const effect = stopEvidence?.effect ?? "no_effect";
+        // Verified termination does not undo already dispatched batch actions.
+        const evidence = entry.runnerName === "desktop.batch" && effect === "effect_outcome_unknown"
+          ? await this.storedResult(result, entry) : undefined;
+        this.finish(entry, admission.settleCancelled(identity, jobId, effect, evidence));
       } else if (!brokerInvoked && result.isError) {
         this.finish(entry, admission.settle(identity, jobId, "failed",
           { inline: Buffer.from(JSON.stringify({ reason: result.error?.code ?? "dispatch_refused",
@@ -1332,6 +1353,12 @@ export class RemoteConnector {
     if (withImage) return { inline: withImage };
     const bytes = Buffer.from(JSON.stringify(result), "utf8");
     if (bytes.byteLength <= INLINE_RESULT_MAX_BYTES) return { inline: bytes };
+    if (entry.runnerName === "desktop.clipboard_get") {
+      // Defense in depth: sensitive clipboard results must never use ordinary artifact spill.
+      return { inline: Buffer.from(JSON.stringify({ isError: true, content: [{ type: "text",
+        text: "Clipboard result exceeds protected delivery limit." }], error: { code: "private_result_too_large",
+        message: "Clipboard result exceeds protected delivery limit." } }), "utf8") };
+    }
     const allHashes = [...artifactHashes(result)];
     if (allHashes.length > MAX_INDEX_ARTIFACTS) throw new Error("Remote result artifact index exceeds its limit.");
     const hashes = allHashes.slice(0, MAX_STUB_ARTIFACTS);
@@ -1408,6 +1435,20 @@ export class RemoteConnector {
       } catch { /* An unrecorded request cannot authorize a cancellation signal. */ }
     }
   }
+  private batchTotal(entry: InFlight): number | undefined {
+    const payload = entry.request.payload;
+    return entry.runnerName === "desktop.batch" && isRecord(payload) && Array.isArray(payload.actions) &&
+      payload.actions.length >= 1 && payload.actions.length <= 4 ? payload.actions.length : undefined;
+  }
+
+  private batchEvidence(entry: InFlight, stopped: boolean): { type: "json"; value: {
+    operation: "batch"; completed: number; total: number; stopped: boolean; status: "outcome_unknown";
+  } } | undefined {
+    const total = this.batchTotal(entry);
+    if (total === undefined) return undefined;
+    return { type: "json", value: { operation: "batch", completed: entry.batchCompleted ?? 0, total, stopped, status: "outcome_unknown" } };
+  }
+
   private cancelEntry(entry: InFlight): void {
     if (entry.approvalTimer) clearTimeout(entry.approvalTimer);
     entry.controller.abort();
@@ -1426,7 +1467,12 @@ export class RemoteConnector {
         const job = this.options.admission.getJob(entry.identity, entry.jobId);
         if (job?.state === "running") {
           this.options.admission.recordStop(entry.identity, entry.jobId, "unverified");
-          this.finish(entry, this.options.admission.settleCancelled(entry.identity, entry.jobId, "effect_outcome_unknown"));
+          const progress = this.batchEvidence(entry, false);
+          const evidence = progress ? { inline: Buffer.from(JSON.stringify({
+            isError: true, content: [progress],
+            error: { code: "desktop_batch_stopped", message: "Batch cancellation grace expired; current action outcome is unknown." },
+          }), "utf8") } : undefined;
+          this.finish(entry, this.options.admission.settleCancelled(entry.identity, entry.jobId, "effect_outcome_unknown", evidence));
         } else if (job) this.finish(entry, job);
       } catch { /* The durable marker remains for startup reconciliation. */ }
     });
