@@ -7,13 +7,13 @@ import type { ToolExecutionContext } from "../src/agent-contracts.js";
 const target = { windowId: "42", processId: 7 };
 const context = { runId: "test", sessionId: "test", actor: { role: "local_mcp", id: "test" } } as ToolExecutionContext;
 
-test("all eight named desktop tools use strict operation-specific arguments", () => {
+test("all eleven named desktop tools use strict operation-specific arguments", () => {
   const backend = { execute: async () => { throw new Error("must not execute"); } } satisfies DesktopBackend;
   const tools = createDesktopTools(backend);
   assert.deepEqual(tools.map((t) => t.definition.name), desktopOperations.map((o) => "desktop." + o));
   for (const tool of tools) {
     assert.equal(tool.validate({ operation: "windows_list" }).ok, false);
-    const read = ["desktop.windows_list", "desktop.inspect"].includes(tool.definition.name);
+    const read = ["desktop.windows_list", "desktop.inspect", "desktop.wait_for"].includes(tool.definition.name);
     assert.equal(tool.definition.readOnly, read);
     assert.equal(tool.definition.effect, read ? "none" : "external");
   }
@@ -69,4 +69,28 @@ test("approval summaries identify target and submission without leaking paste pa
   assert.ok(!summary.includes(text));
   assert.match(desktopApprovalDescription("desktop.keypress", { target, key: "V", modifiers: ["Control"] }), /Control\+V/);
   assert.throws(() => desktopApprovalDescription("desktop.paste_text", { target, text, submit: "true" }), /Invalid/);
+});
+
+test("interaction V3 validates exact location alternatives, bounded waits, drag and keys", () => {
+  const elementId = "raw:" + "a".repeat(64);
+  for (const op of ["move", "scroll"] as const) {
+    const extra = op === "scroll" ? { axis: "vertical", steps: -1 } : {};
+    assert.equal(parseDesktopToolInput(op, { target, elementId, ...extra }).ok, true);
+    assert.equal(parseDesktopToolInput(op, { target, x: 1, y: 2, ...extra }).ok, true);
+    for (const location of [{}, { x: 1 }, { elementId, x: 1, y: 2 }])
+      assert.equal(parseDesktopToolInput(op, { target, ...location, ...extra }).ok, false);
+  }
+  assert.equal(parseDesktopToolInput("drag", { target, from: { x: 1, y: 2 }, to: { x: 101, y: 102 } }).ok, true);
+  assert.equal(parseDesktopToolInput("drag", { target, from: { x: 1, y: 2 }, to: { x: 2, y: 2 } }).ok, false);
+  assert.equal(parseDesktopToolInput("drag", { target, from: { x: 1, y: 2 }, to: { x: 3000, y: 2 } }).ok, false);
+  assert.equal(parseDesktopToolInput("keypress", { target, key: "F24", modifiers: ["Win"] }).ok, true);
+  assert.equal(parseDesktopToolInput("keypress", { target, key: "Win", modifiers: ["Win"] }).ok, false);
+  assert.equal(parseDesktopToolInput("keypress", { target, key: "F25" }).ok, false);
+  assert.equal(parseDesktopToolInput("wait_for", { target, condition: "active_window" }).ok, true);
+  assert.equal(parseDesktopToolInput("wait_for", { target, condition: "active_window", selector: { name: "x" } }).ok, false);
+  assert.equal(parseDesktopToolInput("wait_for", { target, condition: "text_exists", selector: { controlType: "ControlType.Button" } }).ok, false);
+  assert.equal(parseDesktopToolInput("wait_for", { target, condition: "focused_element", selector: { controlType: "ControlType.Edit" } }).ok, true);
+  assert.equal(parseDesktopToolInput("wait_for", { target, condition: "element_exists", selector: { name: "x" }, timeoutMs: 4001 }).ok, false);
+  const label = "private fixture label";
+  assert.ok(!desktopApprovalDescription("desktop.wait_for", { target, condition: "text_exists", selector: { name: label } }).includes(label));
 });
