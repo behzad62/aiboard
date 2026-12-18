@@ -583,8 +583,12 @@ public static class AIBoardDesktop {
                         throw;
                     }
                     lease.DeleteJournal();
-                    return GetClipboardSequenceNumber();
                 } finally {CloseClipboard();}
+                // Windows can synthesize text formats on CloseClipboard and advance the sequence.
+                uint sequence=GetClipboardSequenceNumber();
+                if(GetClipboardOwner()!=lease.owner.Handle || GetClipboardSequenceNumber()!=sequence)
+                    throw new InvalidOperationException("Clipboard changed immediately after replacement; observe again.");
+                return sequence;
             }
         }
         public static ClipboardLease Begin(string text) {
