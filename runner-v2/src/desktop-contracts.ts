@@ -95,7 +95,7 @@ export const desktopRequestSchema = z.discriminatedUnion("operation", [
     }).strict(),
   ]),
   z.object({ operation: z.literal("inspect"), target: desktopWindowSchema,
-    maxDepth: z.number().int().min(0).max(8).default(4),
+    maxDepth: z.number().int().min(0).max(24).default(12),
     maxElements: z.number().int().min(1).max(300).default(100), view: desktopView.default("control"),
   }).strict(),
   z.object({
@@ -103,6 +103,7 @@ export const desktopRequestSchema = z.discriminatedUnion("operation", [
     target: desktopWindowSchema,
     text: z.string().min(1).max(262144).refine((text) => !text.includes("\0"), "NUL is not supported by the clipboard"),
     submit: z.boolean().default(false),
+    focus: z.boolean().default(false),
   }).strict(),
 ]);
 
@@ -212,6 +213,11 @@ export interface DesktopExecutionControl {
   stopped?(effect: "no_effect" | "effect_outcome_unknown"): void;
   /** Confirmed preceding dispatches, emitted only after an individual action's verified stop. */
   batchProgress?(completed: number): void;
+}
+
+/** A bounded native execution failure, distinct from argument validation. */
+export class DesktopExecutionError extends Error {
+  constructor(readonly code: string, message: string) { super(message); this.name = "DesktopExecutionError"; }
 }
 
 export interface DesktopBackend {

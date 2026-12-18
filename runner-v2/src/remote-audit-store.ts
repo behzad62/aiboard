@@ -130,7 +130,7 @@ export class RemoteAuditStore {
 }
 
 function flags(policy: Readonly<RemoteDevicePolicy>): string {
-  return JSON.stringify({ shell: policy.shell, approvals: policy.approvals, readOnly: policy.readOnly, onlyHere: policy.onlyHere, audit: policy.audit });
+  return JSON.stringify({ shell: policy.shell, approvals: policy.approvals, readOnly: policy.readOnly, onlyHere: policy.onlyHere, audit: policy.audit, ...(policy.desktopApproval !== undefined ? { desktopApproval: policy.desktopApproval } : {}) });
 }
 
 function safeCode(value: string | null | undefined): string | null {

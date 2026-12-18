@@ -42,6 +42,17 @@ public static class AIBoardDesktop {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out Rect rect, int size);
+    public static bool GetVisibleWindowRect(IntPtr hwnd, out Rect rect) {
+        // Extended frame bounds exclude invisible resize borders and use physical pixels.
+        if (DwmGetWindowAttribute(hwnd, 9, out rect, Marshal.SizeOf(typeof(Rect))) == 0 &&
+            rect.Right > rect.Left && rect.Bottom > rect.Top) return true;
+        return GetWindowRect(hwnd, out rect);
+    }
+    public static Rect IntersectRect(Rect a, Rect b) {
+        return new Rect { Left = Math.Max(a.Left,b.Left), Top = Math.Max(a.Top,b.Top),
+            Right = Math.Min(a.Right,b.Right), Bottom = Math.Min(a.Bottom,b.Bottom) };
+    }
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -698,6 +709,16 @@ public static class AIBoardDesktop {
         if ([AIBoardDesktop]::AnyModifierHeld()) { Fail 'A keyboard modifier or mouse button is held. No further input was sent.' }
     }
 
+    function Focus-Target($target) {
+        Request-Permit
+        Assert-Desktop
+        $h=Get-Target $target
+        if ([AIBoardDesktop]::IsIconic($h)) { [void][AIBoardDesktop]::ShowWindowAsync($h,9) }
+        if ([AIBoardDesktop]::GetForegroundWindow() -ne $h) { [void][AIBoardDesktop]::SetForegroundWindow($h) }
+        for ($i=0; $i -lt 10 -and [AIBoardDesktop]::GetForegroundWindow() -ne $h; $i++) { Start-Sleep -Milliseconds 50 }
+        Assert-Foreground $target
+    }
+
     function Assert-Point($target, [int]$x, [int]$y) {
         Assert-Foreground $target
         $h = Get-Target $target
@@ -940,12 +961,15 @@ public static class AIBoardDesktop {
     }
     function Get-SnapshotBounds([IntPtr]$h) {
         $r=New-Object AIBoardDesktop+Rect
-        if(-not [AIBoardDesktop]::GetWindowRect($h,[ref]$r)){Fail 'Could not read snapshot bounds.'}
-        $w=$r.Right-$r.Left;$height=$r.Bottom-$r.Top
+        if(-not [AIBoardDesktop]::GetVisibleWindowRect($h,[ref]$r)){Fail 'Could not read snapshot bounds.'}
+        # Per-monitor DPI awareness keeps DWM and virtual screen coordinates in physical pixels.
         $screen=[Windows.Forms.SystemInformation]::VirtualScreen
-        if($w -lt 1 -or $height -lt 1 -or $w -gt 8192 -or $height -gt 8192 -or ([long]$w*$height) -gt 16000000 -or
-            $r.Left -lt $screen.Left -or $r.Top -lt $screen.Top -or $r.Right -gt $screen.Right -or $r.Bottom -gt $screen.Bottom){
-            Fail 'Snapshot requires a bounded window fully inside the virtual desktop.'
+        $desktop=New-Object AIBoardDesktop+Rect
+        $desktop.Left=$screen.Left;$desktop.Top=$screen.Top;$desktop.Right=$screen.Right;$desktop.Bottom=$screen.Bottom
+        $r=[AIBoardDesktop]::IntersectRect($r,$desktop)
+        $w=([long]$r.Right)-$r.Left;$height=([long]$r.Bottom)-$r.Top
+        if($w -lt 1 -or $height -lt 1 -or $w -gt 8192 -or $height -gt 8192 -or ($w*$height) -gt 16000000){
+            Fail 'Snapshot has no capturable visible area or exceeds the bounded capture size.'
         }
         return @{x=$r.Left;y=$r.Top;width=$w;height=$height}
     }
@@ -1081,14 +1105,7 @@ public static class AIBoardDesktop {
                 $result = @{operation='windows_list'; windows=@($windows.ToArray())}
             }
             'window_focus' {
-                $h = Get-Target $request.target
-                Request-Permit
-                Assert-Desktop
-                $h=Get-Target $request.target
-                if ([AIBoardDesktop]::IsIconic($h)) { [void][AIBoardDesktop]::ShowWindowAsync($h, 9) }
-                if ([AIBoardDesktop]::GetForegroundWindow() -ne $h) { [void][AIBoardDesktop]::SetForegroundWindow($h) }
-                for ($i=0; $i -lt 10 -and [AIBoardDesktop]::GetForegroundWindow() -ne $h; $i++) { Start-Sleep -Milliseconds 50 }
-                Assert-Foreground $request.target
+                Focus-Target $request.target
                 $result = @{operation='window_focus'; focused=$true}
             }
             'click' {
@@ -1250,6 +1267,24 @@ public static class AIBoardDesktop {
                 $nativeFocus=Get-NativeMetadata $h $nativeFocusHandle
                 $focusedId=Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)
                 $rootId=Get-UiaRuntimeId $root
+                # In deep Chromium/Electron trees, ordinary breadth-first traversal can exhaust
+                # its element budget before the focused editor is visited. Prioritize only the
+                # verified ancestry within the requested view and the observed window root.
+                $focusPath=@{}
+                try {
+                    $node=$walker.Normalize([Windows.Automation.AutomationElement]::FocusedElement)
+                    $candidate=@{}
+                    for($depth=0;$null -ne $node -and $depth -le [int]$request.maxDepth;$depth++){
+                        $id=Get-UiaRuntimeId $node
+                        if(-not $id){break}
+                        if($id -ceq $rootId){$focusPath=$candidate;break}
+                        $parent=$walker.GetParent($node)
+                        $parentId=Get-UiaRuntimeId $parent
+                        if(-not $parentId -or $candidate.ContainsKey($parentId)){break}
+                        $candidate[$parentId]=@{node=$node;id=$id}
+                        $node=$parent
+                    }
+                }catch{$focusPath=@{}}
                 $sourceBounds=$null
                 if($request.operation -eq 'snapshot'){
                     if([int]$request.maxElements -lt 1 -or [int]$request.maxElements -gt 50){Fail 'Snapshot accessibility limit is 1 to 50 elements.'}
@@ -1257,11 +1292,12 @@ public static class AIBoardDesktop {
                 }
                 $elements=New-Object 'Collections.Generic.List[object]'
                 $queue=New-Object 'Collections.Generic.Queue[object]'
-                $queue.Enqueue(@{node=$root;parent=$null;depth=0})
+                $priority=New-Object 'Collections.Generic.Queue[object]'
+                $priority.Enqueue(@{node=$root;parent=$null;depth=0})
                 $truncated=$false
-                while($queue.Count -gt 0 -and $elements.Count -lt [int]$request.maxElements) {
+                while(($priority.Count -gt 0 -or $queue.Count -gt 0) -and $elements.Count -lt [int]$request.maxElements) {
                     if([AIBoardDesktop]::GetForegroundWindow() -ne $h){Fail 'Foreground changed during inspection.'}
-                    $item=$queue.Dequeue()
+                    $item=if($priority.Count -gt 0){$priority.Dequeue()}else{$queue.Dequeue()}
                     $node=$item.node
                     $snapshot=Get-ElementSnapshot $node $h $rootId
                     $native=$snapshot.native
@@ -1289,13 +1325,19 @@ public static class AIBoardDesktop {
                         if($null -ne $child){$truncated=$true}
                         continue
                     }
+                    $priorityChild=$null
+                    if($snapshot.runtimeId -and $focusPath.ContainsKey($snapshot.runtimeId)){
+                        $priorityChild=$focusPath[$snapshot.runtimeId]
+                        $priority.Enqueue(@{node=$priorityChild.node;parent=$index;depth=$item.depth+1})
+                    }
                     while($null -ne $child){
-                        if($elements.Count+$queue.Count -ge [int]$request.maxElements){$truncated=$true;break}
+                        if($priorityChild -and (Get-UiaRuntimeId $child) -ceq $priorityChild.id){$child=$walker.GetNextSibling($child);continue}
+                        if($elements.Count+$queue.Count+$priority.Count -ge [int]$request.maxElements){$truncated=$true;break}
                         $queue.Enqueue(@{node=$child;parent=$index;depth=$item.depth+1})
                         $child=$walker.GetNextSibling($child)
                     }
                 }
-                if($queue.Count -gt 0){$truncated=$true}
+                if($queue.Count -gt 0 -or $priority.Count -gt 0){$truncated=$true}
                 if([AIBoardDesktop]::GetForegroundWindow() -ne $h){Fail 'Foreground changed during inspection.'}
                 if([AIBoardDesktop]::FocusedControl($h) -ne $nativeFocusHandle -or (Get-UiaRuntimeId ([Windows.Automation.AutomationElement]::FocusedElement)) -cne $focusedId){Fail 'Focus changed during inspection; inspect again.'}
                 $result=@{operation=[string]$request.operation;view=$view;nativeFocus=$nativeFocus;truncated=$truncated;elements=@($elements.ToArray())}
@@ -1304,6 +1346,9 @@ public static class AIBoardDesktop {
                 }
             }
             'paste_text' {
+                # The optional focus is part of this same governed operation and mutex.
+                # Never refocus after paste or blindly send input to recover.
+                if($request.focus -eq $true){Focus-Target $request.target}
                 Assert-Foreground $request.target
                 $h=Get-Target $request.target
                 $focused=[AIBoardDesktop]::FocusedControl($h)

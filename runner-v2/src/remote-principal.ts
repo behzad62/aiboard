@@ -27,7 +27,11 @@ export interface RemotePrincipal {
   readonly revoked: boolean;
 }
 
+export type DesktopApprovalMode = "disabled" | "always_ask" | "session" | "always_allow";
+const desktopApprovalModes: readonly DesktopApprovalMode[] = ["disabled", "always_ask", "session", "always_allow"];
 export interface RemoteDevicePolicy {
+  /** Missing preserves the legacy shell gate and per-operation approval. */
+  readonly desktopApproval?: DesktopApprovalMode;
   readonly shell: boolean;
   readonly approvals: boolean;
   readonly readOnly: boolean;
@@ -39,12 +43,17 @@ export const DEFAULT_REMOTE_DEVICE_POLICY: Readonly<RemoteDevicePolicy> = Object
   shell: true, approvals: false, readOnly: false, onlyHere: false, audit: true,
 });
 
+export function desktopApprovalMode(policy: Readonly<RemoteDevicePolicy>): DesktopApprovalMode {
+  return policy.desktopApproval ?? (policy.shell ? "always_ask" : "disabled");
+}
+function desktopModeRank(policy: Readonly<RemoteDevicePolicy>): number { return desktopApprovalModes.indexOf(desktopApprovalMode(policy)); }
+
 type PolicyOrigin = "local" | "remote";
 type PrincipalRow = {
   account_id: string; client_id: string; device_id: string; principal_id: string;
   run_id: string; session_id: string; revoked: number;
 };
-type PolicyRow = { shell: number; approvals: number; read_only: number; only_here: number; audit: number };
+type PolicyRow = { shell: number; approvals: number; read_only: number; only_here: number; audit: number; desktop_approval?: DesktopApprovalMode | null };
 
 /** Local durable identity and policy. Revocation leaves a tombstone, never a new owner. */
 export class RemotePrincipalStore {
@@ -76,6 +85,7 @@ export class RemotePrincipalStore {
       );
     `);
     this.ensureNarrowingColumn("main");
+    this.ensureDesktopColumn("main");
     this.policyTable = devicePolicyPath ? "remote_device.remote_device_policy" : "remote_device_policy";
     if (devicePolicyPath) {
       mkdirSync(dirname(devicePolicyPath), { recursive: true, mode: 0o700 });
@@ -87,6 +97,7 @@ export class RemotePrincipalStore {
       );
       CREATE TABLE IF NOT EXISTS remote_policy_migrations (policy_path TEXT PRIMARY KEY);`);
       this.ensureNarrowingColumn("remote_device");
+      this.ensureDesktopColumn("remote_device");
       this.migratePolicy(devicePolicyPath);
     }
   }
@@ -161,7 +172,7 @@ export class RemotePrincipalStore {
 
   policyStatus(identity: VerifiedRemoteIdentity): { readonly policy: Readonly<RemoteDevicePolicy>; readonly fromDefaults: boolean } {
     const verified = checkedIdentity(identity);
-    const row = this.database.prepare(`SELECT shell, approvals, read_only, only_here, audit
+    const row = this.database.prepare(`SELECT shell, approvals, read_only, only_here, audit, desktop_approval
       FROM ${this.policyTable} WHERE account_id = ? AND device_id = ?`).get(
       verified.accountId, verified.deviceId,
     ) as unknown as PolicyRow | undefined;
@@ -173,7 +184,9 @@ export class RemotePrincipalStore {
     const verified = checkedIdentity(identity);
     const database = new DatabaseSync(sqliteDatabaseLocation(path), { readOnly: true });
     try {
-      const row = database.prepare(`SELECT shell, approvals, read_only, only_here, audit FROM remote_device_policy
+      const columns = database.prepare("PRAGMA table_info(remote_device_policy)").all() as { name: string }[];
+      const desktop = columns.some(column => column.name === "desktop_approval") ? ", desktop_approval" : "";
+      const row = database.prepare(`SELECT shell, approvals, read_only, only_here, audit${desktop} FROM remote_device_policy
         WHERE account_id = ? AND device_id = ?`).get(verified.accountId, verified.deviceId) as unknown as PolicyRow | undefined;
       return policyFromRow(row);
     } finally { database.close(); }
@@ -183,6 +196,7 @@ export class RemotePrincipalStore {
     const verified = checkedIdentity(identity);
     if (origin !== "local" && origin !== "remote") throw new Error("Remote policy origin is invalid.");
     if (!patch || typeof patch !== "object" || Array.isArray(patch) || Object.entries(patch).some(([key, value]) =>
+      key === "desktopApproval" ? !desktopApprovalModes.includes(value as DesktopApprovalMode) :
       !Object.hasOwn(DEFAULT_REMOTE_DEVICE_POLICY, key) || typeof value !== "boolean")) throw new Error("Remote device policy update is invalid.");
     this.database.exec("BEGIN IMMEDIATE");
     try {
@@ -190,17 +204,18 @@ export class RemotePrincipalStore {
       if (!principal || principal.revoked) throw new Error("Remote principal is unavailable or revoked.");
       const before = this.policy(verified);
       const next = { ...before, ...patch };
+      if (origin !== "local" && Object.hasOwn(patch, "desktopApproval")) throw new Error("Only the local user can change desktop approval policy.");
       const previousNarrowing = this.latestPolicyNarrowing(verified);
       const narrowedAt = policyNarrowed(before, next) ? nextNarrowingTimestamp(previousNarrowing, this.clock().toISOString()) : previousNarrowing;
       if (origin !== "local" && ((!before.shell && next.shell) || (before.approvals && !next.approvals) ||
         (before.readOnly && !next.readOnly) || (before.onlyHere && !next.onlyHere) || (before.audit && !next.audit))) {
         throw new Error("Only the local user can broaden remote device policy.");
       }
-      this.database.prepare(`INSERT INTO ${this.policyTable} (account_id, device_id, shell, approvals, read_only, only_here, audit, narrowed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, device_id) DO UPDATE SET
+      this.database.prepare(`INSERT INTO ${this.policyTable} (account_id, device_id, shell, approvals, read_only, only_here, audit, narrowed_at, desktop_approval)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, device_id) DO UPDATE SET
         shell=excluded.shell, approvals=excluded.approvals, read_only=excluded.read_only,
-        only_here=excluded.only_here, audit=excluded.audit, narrowed_at=excluded.narrowed_at`).run(verified.accountId, verified.deviceId,
-        Number(next.shell), Number(next.approvals), Number(next.readOnly), Number(next.onlyHere), Number(next.audit), narrowedAt ?? null);
+        only_here=excluded.only_here, audit=excluded.audit, narrowed_at=excluded.narrowed_at, desktop_approval=excluded.desktop_approval`).run(verified.accountId, verified.deviceId,
+        Number(next.shell), Number(next.approvals), Number(next.readOnly), Number(next.onlyHere), Number(next.audit), narrowedAt ?? null, next.desktopApproval ?? null);
       // Record before committing: a failed audit write must never broaden policy silently.
       this.auditStore.recordPolicy(verified, origin, before, next);
       this.database.exec("COMMIT");
@@ -225,6 +240,11 @@ export class RemotePrincipalStore {
     } catch (error) { this.database.exec("ROLLBACK"); throw error; }
   }
 
+  private ensureDesktopColumn(schema: "main" | "remote_device"): void {
+    const columns = this.database.prepare(`PRAGMA ${schema}.table_info(remote_device_policy)`).all() as { name: string }[];
+    if (!columns.some(column => column.name === "desktop_approval")) this.database.exec(`ALTER TABLE ${schema}.remote_device_policy ADD COLUMN desktop_approval TEXT`);
+  }
+
   /** Migrate each project's earlier policy once, preserving the stricter choices. */
   private migratePolicy(path: string): void {
     if (this.database.prepare("SELECT 1 FROM remote_policy_migrations WHERE policy_path = ?").get(path)) return;
@@ -236,17 +256,18 @@ export class RemotePrincipalStore {
         if (!principal) throw new Error("Remote policy migration cannot identify its owner.");
         if ([row.shell, row.approvals, row.read_only, row.only_here, row.audit].some((value) => value !== 0 && value !== 1)) throw new Error("Remote device policy is invalid.");
         const identity = checkedIdentity({ accountId: row.account_id, clientId: principal.client_id, deviceId: row.device_id });
-        const legacy: RemoteDevicePolicy = { shell: row.shell === 1, approvals: row.approvals === 1, readOnly: row.read_only === 1, onlyHere: row.only_here === 1, audit: row.audit === 1 };
+        const legacy = policyFromRow(row).policy;
         const current = this.policyStatus(identity);
         const next = current.fromDefaults ? legacy : { shell: current.policy.shell && legacy.shell,
           approvals: current.policy.approvals || legacy.approvals, readOnly: current.policy.readOnly || legacy.readOnly,
-          onlyHere: current.policy.onlyHere || legacy.onlyHere, audit: current.policy.audit || legacy.audit };
+          onlyHere: current.policy.onlyHere || legacy.onlyHere, audit: current.policy.audit || legacy.audit,
+          ...(current.policy.desktopApproval !== undefined || legacy.desktopApproval !== undefined ? { desktopApproval: desktopModeRank(current.policy) <= desktopModeRank(legacy) ? desktopApprovalMode(current.policy) : desktopApprovalMode(legacy) } : {}) };
         let narrowedAt = laterTimestamp(this.latestPolicyNarrowing(identity), row.narrowed_at ?? undefined);
         if (policyNarrowed(current.policy, next)) narrowedAt = nextNarrowingTimestamp(narrowedAt, this.clock().toISOString());
-        this.database.prepare(`INSERT INTO ${this.policyTable} (account_id, device_id, shell, approvals, read_only, only_here, audit, narrowed_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, device_id) DO UPDATE SET shell=excluded.shell,
-          approvals=excluded.approvals, read_only=excluded.read_only, only_here=excluded.only_here, audit=excluded.audit, narrowed_at=excluded.narrowed_at`).run(
-          identity.accountId, identity.deviceId, Number(next.shell), Number(next.approvals), Number(next.readOnly), Number(next.onlyHere), Number(next.audit), narrowedAt ?? null);
+        this.database.prepare(`INSERT INTO ${this.policyTable} (account_id, device_id, shell, approvals, read_only, only_here, audit, narrowed_at, desktop_approval)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, device_id) DO UPDATE SET shell=excluded.shell,
+          approvals=excluded.approvals, read_only=excluded.read_only, only_here=excluded.only_here, audit=excluded.audit, narrowed_at=excluded.narrowed_at, desktop_approval=excluded.desktop_approval`).run(
+          identity.accountId, identity.deviceId, Number(next.shell), Number(next.approvals), Number(next.readOnly), Number(next.onlyHere), Number(next.audit), narrowedAt ?? null, next.desktopApproval ?? null);
         this.auditStore.recordPolicy(identity, "system", current.policy, next);
       }
       this.database.prepare("INSERT INTO remote_policy_migrations (policy_path) VALUES (?)").run(path);
@@ -257,7 +278,7 @@ export class RemotePrincipalStore {
 
 function policyNarrowed(before: Readonly<RemoteDevicePolicy>, next: Readonly<RemoteDevicePolicy>): boolean {
   return (before.shell && !next.shell) || (!before.approvals && next.approvals) ||
-    (!before.readOnly && next.readOnly) || (!before.onlyHere && next.onlyHere);
+    (!before.readOnly && next.readOnly) || (!before.onlyHere && next.onlyHere) || desktopModeRank(next) < desktopModeRank(before);
 }
 
 function laterTimestamp(a: string | undefined, b: string | undefined): string | undefined {
@@ -273,9 +294,11 @@ function nextNarrowingTimestamp(previous: string | undefined, now: string): stri
 
 function policyFromRow(row: PolicyRow | undefined): { readonly policy: Readonly<RemoteDevicePolicy>; readonly fromDefaults: boolean } {
   if (!row) return { policy: DEFAULT_REMOTE_DEVICE_POLICY, fromDefaults: true };
-  if (Object.values(row).some((value) => value !== 0 && value !== 1)) throw new Error("Remote device policy is invalid.");
+  if ([row.shell, row.approvals, row.read_only, row.only_here, row.audit].some((value) => value !== 0 && value !== 1) ||
+    (row.desktop_approval != null && !desktopApprovalModes.includes(row.desktop_approval))) throw new Error("Remote device policy is invalid.");
   return { policy: Object.freeze({ shell: row.shell === 1, approvals: row.approvals === 1,
-    readOnly: row.read_only === 1, onlyHere: row.only_here === 1, audit: row.audit === 1 }), fromDefaults: false };
+    readOnly: row.read_only === 1, onlyHere: row.only_here === 1, audit: row.audit === 1,
+    ...(row.desktop_approval != null ? { desktopApproval: row.desktop_approval } : {}) }), fromDefaults: false };
 }
 
 /** The session code the relay puts at the end of a conversation's client id ("mcp-<app hash>-<code>"), if there is one. */

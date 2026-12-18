@@ -20,7 +20,7 @@ import { roleAllowList } from "./role-capabilities.js";
 import type { RunnerCapabilitiesConfig } from "./runner-capabilities-config.js";
 import { createRunnerCapabilityContract } from "./runner-capability-contract.js";
 import type { ManagedProcessObservation } from "./managed-process-contracts.js";
-import { DEFAULT_REMOTE_DEVICE_POLICY, RemotePrincipalStore, remoteSessionCode, type LocalMcpIdentity, type RemoteDevicePolicy, type RemotePrincipal, type VerifiedRemoteIdentity } from "./remote-principal.js";
+import { DEFAULT_REMOTE_DEVICE_POLICY, RemotePrincipalStore, remoteSessionCode, desktopApprovalMode, type LocalMcpIdentity, type RemoteDevicePolicy, type RemotePrincipal, type VerifiedRemoteIdentity } from "./remote-principal.js";
 import type { RemoteAuditStore } from "./remote-audit-store.js";
 import { APPROVAL_TOOLS, commandApprovalSummary, type CommandApprovalSummary } from "./remote-approval.js";
 import { SqliteToolLedger } from "./sqlite-tool-ledger.js";
@@ -105,6 +105,8 @@ const AUTHORITY_ARGUMENTS = new Set([
  */
 export class RemoteToolRuntime {
   private readonly workspacePath: string;
+  // Principal identity is conversation-scoped; a grant never survives a Runner restart or policy narrowing.
+  private readonly desktopSessionGrants = new Map<string, string | null>();
   private readonly bindings = new Map<string, Promise<BoundRemote>>();
   private readonly partialBindings = new Map<string, { binding: ExecutionHostRunBinding; ledger?: SqliteToolLedger }>();
   private readonly active = new Set<Promise<ToolResult>>();
@@ -161,12 +163,36 @@ export class RemoteToolRuntime {
     return this.options.principals.latestPolicyNarrowing(identity);
   }
 
+  hasDesktopSessionApproval(identity: VerifiedRemoteIdentity, name: string): boolean {
+    if (!isDesktopAccess(name) || desktopApprovalMode(this.options.principals.policy(identity)) !== "session") return false;
+    const principal = this.options.principals.find(identity);
+    return !!principal && !principal.revoked && this.desktopSessionGrants.has(principal.principalId) &&
+      this.desktopSessionGrants.get(principal.principalId) === (this.latestPolicyNarrowing(identity) ?? null);
+  }
+
   requiresCommandApproval(identity: VerifiedRemoteIdentity, name: string): boolean {
-    return name === "image.capture_screenshot" || !!desktopOperationForTool(name) || (this.options.principals.policy(identity).approvals && APPROVAL_TOOLS.has(name));
+    const policy = this.options.principals.policy(identity);
+    if (isDesktopAccess(name)) {
+      const mode = desktopApprovalMode(policy);
+      return mode === "always_ask" || (mode === "session" && !this.hasDesktopSessionApproval(identity, name));
+    }
+    return policy.approvals && APPROVAL_TOOLS.has(name);
   }
 
   summarizeCommandApproval(identity: VerifiedRemoteIdentity, jobId: string, code: string, name: string, args: unknown): CommandApprovalSummary {
-    return commandApprovalSummary(jobId, code, name, args, this.workspacePath, this.options.principals.policy(identity).onlyHere);
+    const policy = this.options.principals.policy(identity);
+    const summary = commandApprovalSummary(jobId, code, name, args, this.workspacePath, policy.onlyHere);
+    return isDesktopAccess(name) && desktopApprovalMode(policy) === "session"
+      ? Object.freeze({ ...summary, executable: "Desktop: allow all tools for this session" }) : summary;
+  }
+
+  /** Called only after the connector validates a user's reply to the displayed approval. */
+  acceptDesktopSessionApproval(identity: VerifiedRemoteIdentity, name: string, summary: CommandApprovalSummary, policyFence: string | null | undefined): void {
+    if (!isDesktopAccess(name) || summary.executable !== "Desktop: allow all tools for this session" ||
+        desktopApprovalMode(this.options.principals.policy(identity)) !== "session" ||
+        policyFence !== (this.latestPolicyNarrowing(identity) ?? null) || this.authorizeJob(identity, name)) return;
+    const principal = this.options.principals.find(identity);
+    if (principal && !principal.revoked) this.desktopSessionGrants.set(principal.principalId, policyFence ?? null);
   }
 
   /** Stop only a process issued to this exact Runner-owned remote principal. */
@@ -203,14 +229,14 @@ export class RemoteToolRuntime {
         }
       } catch (error) {
         this.options.principals.auditStore.recordTool({ role: "remote", ...identity, toolName: safeToolName(name, ALLOWED_TOOLS),
-          decision: "failed", outcomeCode: "exception", ...(scope.lastDenied ? { pathCategory: scope.lastDenied.pathCategory } : {}), ...(jobId ? { jobId } : {}) }, auditEnabled(this.options.principals, identity));
+          decision: "failed", outcomeCode: "exception", ...(scope.lastDenied ? { pathCategory: scope.lastDenied.pathCategory } : {}), ...(jobId ? { jobId } : {}) }, isDesktopAccess(name) || auditEnabled(this.options.principals, identity));
         throw error;
       }
       const observed = dispatched ?? result;
       const admittedJob = result.content.find((part) => part.type === "json" && part.value && typeof part.value === "object" && "jobId" in part.value);
       const resultJob = admittedJob?.type === "json" && typeof (admittedJob.value as { jobId?: unknown }).jobId === "string" ? (admittedJob.value as { jobId: string }).jobId : undefined;
       this.options.principals.auditStore.recordTool({ role: "remote", ...identity, toolName: safeToolName(name, ALLOWED_TOOLS),
-        ...auditOutcome(observed), ...(scope.lastDenied ? { pathCategory: scope.lastDenied.pathCategory } : {}), ...((jobId ?? resultJob) ? { jobId: jobId ?? resultJob } : {}) }, auditEnabled(this.options.principals, identity));
+        ...auditOutcome(observed), ...(scope.lastDenied ? { pathCategory: scope.lastDenied.pathCategory } : {}), ...((jobId ?? resultJob) ? { jobId: jobId ?? resultJob } : {}) }, isDesktopAccess(name) || auditEnabled(this.options.principals, identity));
       return result;
     });
     this.active.add(work);
@@ -233,7 +259,7 @@ export class RemoteToolRuntime {
     if (name === "image.inspect" && args && typeof args === "object" && Object.hasOwn(args, "artifactHash")) {
       return failure(callId, name, "tool_unavailable", "Artifact-hash inspection is not authorized for remote principals.");
     }
-    let refusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted);
+    let refusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
     if (refusal) return failure(callId, name, refusal.code, refusal.message);
     try { await constrainArguments(this.pathGuard, this.workspacePath, this.options.principals.policy(identity), name, args, `remote:${principal.principalId}`); }
     catch (error) { if (error instanceof RemotePathDeniedError) return failure(callId, name, error.code, error.message); throw error; }
@@ -251,13 +277,13 @@ export class RemoteToolRuntime {
     // Binding and recovery can await; revocation and narrowing must win before dispatch.
     principal = this.options.principals.find(identity)!;
     if (!principal || principal.revoked) return failure(callId, name, "principal_revoked", "Remote principal is revoked.");
-    refusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted);
+    refusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
     if (refusal) return failure(callId, name, refusal.code, refusal.message);
     const authorize = (): ToolResult | undefined => {
       const current = this.options.principals.find(identity);
       if (!current || current.revoked) return failure(callId, name, "principal_revoked", "Remote principal is revoked.");
       principal = current;
-      const currentRefusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted);
+      const currentRefusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
       if (currentRefusal) return failure(callId, name, currentRefusal.code, currentRefusal.message);
       if (this.closing || signal?.aborted) return failure(callId, name, "tool_cancelled", "Remote invocation was cancelled.");
       if (beforeBroker && !beforeBroker()) return failure(callId, name, "unauthorized", "Remote authorization changed before dispatch.");
@@ -718,22 +744,24 @@ export class LocalMcpToolSession {
   }
 }
 
+function isDesktopAccess(name: string): boolean { return name === "image.capture_screenshot" || !!desktopOperationForTool(name); }
+
 function policyRefusal(policy: Readonly<RemoteDevicePolicy>, name: string, args: unknown, approvalGranted = false, local = false): { code: string; message: string } | undefined {
   const desktop = desktopOperationForTool(name);
-  if (desktop && (local || policy.onlyHere || policy.readOnly || !policy.shell || !windowsDesktopAvailable())) {
+  if (desktop && (local || policy.onlyHere || policy.readOnly || desktopApprovalMode(policy) === "disabled" || !windowsDesktopAvailable())) {
     return { code: "permission_denied", message: "Desktop control requires Windows and full device access outside the project." };
   }
-  if (desktop && !approvalGranted && (!local || policy.approvals)) {
+  if (desktop && !approvalGranted && desktopApprovalMode(policy) !== "always_allow") {
     return { code: "approval_required", message: "A local desktop approval is required." };
   }
-  if (name === "image.capture_screenshot" && (policy.onlyHere || policy.readOnly || !policy.shell || process.platform !== "win32")) {
+  if (name === "image.capture_screenshot" && (policy.onlyHere || policy.readOnly || desktopApprovalMode(policy) === "disabled" || process.platform !== "win32")) {
     return { code: "permission_denied", message: "Desktop capture requires Windows and device access outside the project." };
   }
   if (policy.readOnly && isMutating(name, args)) {
     return { code: "permission_denied", message: "Device policy is read-only." };
   }
   if (!policy.shell && SHELL_TOOLS.has(name)) return { code: "permission_denied", message: "Device policy disables process launch and input." };
-  if (!approvalGranted && ((name === "image.capture_screenshot" && !local) || (policy.approvals && APPROVAL_TOOLS.has(name)))) return { code: "approval_required", message: "A local command approval is required." };
+  if (!approvalGranted && (name === "image.capture_screenshot" && !local ? desktopApprovalMode(policy) !== "always_allow" : !desktop && policy.approvals && APPROVAL_TOOLS.has(name))) return { code: "approval_required", message: "A local command approval is required." };
   return undefined;
 }
 

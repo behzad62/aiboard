@@ -31,7 +31,7 @@ import { serveLocalStdioMcp } from "./local-stdio-mcp.js";
 import { createLocalPairTicket, type LocalPairPeer } from "./local-pairing.js";
 import { cleanAccountLabel, RemoteDeviceStore } from "./remote-device-store.js";
 import { DEFAULT_REMOTE_RELAY_URL } from "./remote-relay-roots.js";
-import { DEFAULT_REMOTE_DEVICE_POLICY, RemotePrincipalStore } from "./remote-principal.js";
+import { DEFAULT_REMOTE_DEVICE_POLICY, RemotePrincipalStore, desktopApprovalMode } from "./remote-principal.js";
 import { RemoteAuditStore } from "./remote-audit-store.js";
 import { REMOTE_FIRST_RUN_NOTICE } from "./remote-service.js";
 import { createRemoteStateNotices, REMOTE_REPAIR_NOTICE, REMOTE_STATE_MESSAGE, stampRemoteNotice } from "./remote-state-notice.js";
@@ -85,6 +85,7 @@ const POLICY_FLAGS: Readonly<Record<string, string>> = Object.freeze({
   "--only-here": "scope", "--anywhere": "scope", "--read-only": "writes", "--writable": "writes",
   "--no-shell": "shell", "--shell": "shell", "--approve-commands": "approvals", "--no-approve-commands": "approvals",
   "--no-audit": "audit", "--audit-on": "audit",
+  "--desktop-disabled": "desktop", "--desktop-always-ask": "desktop", "--desktop-session": "desktop", "--desktop-always-allow": "desktop",
 });
 const runnerEntry = fileURLToPath(new URL("../bin/aiboard-runner-v2.mjs", import.meta.url));
 const packagePath = fileURLToPath(new URL("../package.json", import.meta.url));
@@ -1427,7 +1428,7 @@ async function showRemoteLocalState(stateDirectory: string, deviceDirectory: str
       } else if (await exists(devicePolicyPath)) status = RemotePrincipalStore.readDevicePolicy(devicePolicyPath, verified);
     }
     write(`Remote policy (${status.fromDefaults ? "defaults" : "saved"}):\n` +
-      `  shell: ${status.policy.shell ? "on" : "off"}\n  approvals: ${status.policy.approvals ? "on" : "off"}\n` +
+      `  shell: ${status.policy.shell ? "on" : "off"}\n  approvals: ${status.policy.approvals ? "on" : "off"}\n  desktop approval: ${desktopApprovalMode(status.policy)}\n` +
       `  read-only: ${status.policy.readOnly ? "on" : "off"}\n  only-here: ${status.policy.onlyHere ? "on" : "off"}\n  audit: ${status.policy.audit ? "on" : "off"}\n`);
     return;
   }
@@ -1508,7 +1509,8 @@ function help(): string {
     "  aiboard remote            Start Runner V2 connected to the AIBoard relay (mcp.aiboard.me); --logout signs this computer out, so it can pair again with any account.",
     "  remote --relay-url <wss-url> [--relay-root-key <base64url-spki> ...]",
     "  remote --only-here|--anywhere --read-only|--writable --no-shell|--shell",
-    "  remote --approve-commands|--no-approve-commands  Set per-command approval (answer in the terminal or on the dashboard).",
+    "  remote --approve-commands|--no-approve-commands  Set shell command approval.",
+    "  remote --desktop-disabled|--desktop-always-ask|--desktop-session|--desktop-always-allow  Set independent desktop approval policy.",
     "  remote --no-audit|--audit-on  Set local device policy; --policy shows it.",
     "  remote --audit [--limit N]  Show recent local audit records.",
     "  aiboard mcp serve --stdio Serve local tools through this project's Runner (maximum MCP nesting depth: 2).",

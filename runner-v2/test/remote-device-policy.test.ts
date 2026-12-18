@@ -95,6 +95,29 @@ test("device controls confine remote and local MCP tools and audit refusals", { 
   principals.updatePolicy(identity, { readOnly: false, shell: false }, "local");
   assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), "permission_denied");
   principals.updatePolicy(identity, { shell: true, approvals: false }, "local");
+  assert.throws(() => principals.updatePolicy(identity, { desktopApproval: "always_allow" }, "remote"), /local user/);
+  principals.updatePolicy(identity, { desktopApproval: "disabled" }, "local");
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), "permission_denied");
+  principals.updatePolicy(identity, { desktopApproval: "always_allow", approvals: true, shell: false }, "local");
+  assert.equal(remote.requiresCommandApproval(identity, "desktop.windows_list"), false);
+  assert.equal(remote.requiresCommandApproval(identity, "image.capture_screenshot"), false);
+  assert.equal(remote.requiresCommandApproval(identity, "process.run"), true);
+  assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), process.platform === "win32" ? undefined : "permission_denied");
+  principals.updatePolicy(identity, { desktopApproval: "session", shell: true }, "local");
+  const peer = { ...identity, clientId: "second-client" };
+  principals.getOrCreate(peer);
+  assert.equal(remote.requiresCommandApproval(identity, "desktop.windows_list"), true);
+  if (process.platform === "win32") {
+    const summary = remote.summarizeCommandApproval(identity, "job", "code", "desktop.windows_list", {});
+    assert.match(summary.executable, /all tools for this session/);
+    remote.acceptDesktopSessionApproval(identity, "desktop.windows_list", summary, principals.latestPolicyNarrowing(identity) ?? null);
+    assert.equal(remote.requiresCommandApproval(identity, "desktop.paste_text"), false);
+    assert.equal(remote.requiresCommandApproval(peer, "desktop.paste_text"), true);
+    principals.updatePolicy(identity, { desktopApproval: "disabled" }, "local");
+    principals.updatePolicy(identity, { desktopApproval: "session" }, "local");
+    assert.equal(remote.requiresCommandApproval(identity, "desktop.paste_text"), true);
+  }
+  principals.updatePolicy(identity, { desktopApproval: "always_ask", approvals: false }, "local");
   assert.equal(remote.authorizeJob(identity, "desktop.windows_list", {}), process.platform === "win32" ? undefined : "permission_denied");
   assert.equal((await local.list()).some((tool) => tool.name.startsWith("desktop_")), false);
   assert.equal((await local.invoke("desktop_windows_list", {})).error?.code, "permission_denied");

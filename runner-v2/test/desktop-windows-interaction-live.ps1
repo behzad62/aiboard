@@ -57,8 +57,9 @@ function Start-Helper($request) {
  $script:stdoutTask=$script:proc.StandardOutput.ReadToEndAsync()
  $script:stderrTask=$script:proc.StandardError.ReadToEndAsync()
  $json=ConvertTo-Json $request -Compress -Depth 7
- $script:proc.StandardInput.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
- $script:proc.StandardInput.Close()
+ $requestBytes=[Text.Encoding]::ASCII.GetBytes(([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))+"`n")
+ $inputStream=$script:proc.StandardInput.BaseStream
+ $inputStream.Write($requestBytes,0,$requestBytes.Length);$inputStream.Flush();$inputStream.Close()
 }
 $timer.Add_Tick({
  try {
