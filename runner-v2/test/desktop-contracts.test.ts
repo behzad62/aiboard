@@ -2,15 +2,27 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExecutionHost } from "../src/execution-host.js";
 import { desktopRequestSchema, desktopResultSchema } from "../src/desktop-contracts.js";
-import { createWindowsDesktopBackend } from "../src/desktop-windows.js";
+import { createWindowsDesktopBackend, desktopFailure } from "../src/desktop-windows.js";
 
 const target = { windowId: "593968", processId: 41644 };
 
 test("paste preserves a multiline Unicode prompt and defaults to no submission", () => {
   const text = "First line\n\t{ second line }\r\nسلام 🌍";
   assert.deepEqual(desktopRequestSchema.parse({ operation: "paste_text", target, text }),
-    { operation: "paste_text", target, text, submit: false });
+    { operation: "paste_text", target, text, submit: false, focus: false });
   assert.equal(desktopRequestSchema.parse({ operation: "paste_text", target, text, submit: true }).operation, "paste_text");
+  assert.deepEqual(desktopRequestSchema.parse({ operation: "paste_text", target, text, focus: true, submit: true }), { operation: "paste_text", target, text, focus: true, submit: true });
+  assert.equal(desktopRequestSchema.safeParse({ operation: "paste_text", target, text, focus: "true" }).success, false);
+});
+
+test("deep inspection remains bounded and native failures have stable codes", () => {
+  assert.equal(desktopRequestSchema.safeParse({ operation: "inspect", target, maxDepth: 24 }).success, true);
+  assert.equal(desktopRequestSchema.safeParse({ operation: "inspect", target, maxDepth: 25 }).success, false);
+  assert.equal(desktopFailure(undefined).code, "desktop_execution_failed");
+  assert.equal(desktopFailure("Snapshot requires a bounded window fully inside the virtual desktop.").code, "desktop_capture_bounds");
+  assert.equal(desktopFailure("Target is not the foreground window. No further input was sent.").code, "desktop_focus_lost");
+  assert.equal(desktopFailure("Snapshot has no capturable visible area or exceeds the bounded capture size.").code, "desktop_capture_bounds");
+  assert.equal(desktopFailure("Paste was dispatched but exact insertion could not be verified; submission withheld.").code, "desktop_verification_failed");
 });
 
 test("rejects fuzzy targets, malformed identities, invalid text and additional arguments", () => {

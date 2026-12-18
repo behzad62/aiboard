@@ -1,6 +1,6 @@
 # Windows-only, opt-in live desktop test. Uses a disposable WinForms editor;
 # aborts before input unless that exact fixture is foreground.
-param([int]$TimeoutSeconds=25)
+param([int]$TimeoutSeconds=90)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -54,13 +54,15 @@ function Start-Helper($request) {
  $pi.RedirectStandardInput=$true; $pi.RedirectStandardOutput=$true; $pi.RedirectStandardError=$true
  $pi.StandardOutputEncoding=[Text.UTF8Encoding]::new($false)
  $script:proc=[Diagnostics.Process]::Start($pi)
- if($script:phase -eq 6){
+ if($script:phase -in @(1,6)){
   # Explicit test-only foreground permission from the fixture's current foreground window.
   if(-not [DesktopFixture]::AllowSetForegroundWindow([uint32]$script:proc.Id)){
    $script:outcomes.Add('OS did not grant foreground permission; exercising ordinary focus behavior')
   }
  }
- $script:proc.StandardInput.WriteLine($payload); $script:proc.StandardInput.Close()
+ $requestBytes=[Text.Encoding]::ASCII.GetBytes(($payload)+"`n")
+ $inputStream=$script:proc.StandardInput.BaseStream
+ $inputStream.Write($requestBytes,0,$requestBytes.Length);$inputStream.Flush();$inputStream.Close()
 }
 $timer.Add_Tick({
  try {
@@ -87,7 +89,16 @@ $timer.Add_Tick({
    $target=@{windowId=$script:form.Handle.ToInt64().ToString();processId=$PID}
    switch($script:phase){
     0 {$script:editor.Clear();$request=@{operation='paste_text';target=$target;text=$script:sample;submit=$false}}
-    1 {$script:editor.Clear();$request=@{operation='paste_text';target=$target;text=$script:sample;submit=$true}}
+    1 {
+     $script:editor.Clear()
+     $script:otherForm=New-Object Windows.Forms.Form
+     $script:otherForm.Text='AIBoard disposable atomic-paste focus distractor'
+     $script:otherForm.Width=300;$script:otherForm.Height=180;$script:otherForm.TopMost=$true
+     $script:otherForm.Show();$script:otherForm.Activate()
+     [void][DesktopFixture]::SetForegroundWindow($script:otherForm.Handle)
+     if([DesktopFixture]::GetForegroundWindow() -ne $script:otherForm.Handle){throw 'Atomic paste focus fixture did not become foreground'}
+     $request=@{operation='paste_text';target=$target;text=$script:sample;focus=$true;submit=$true}
+    }
     2 {$request=@{operation='keypress';target=$target;key='A';modifiers=@('Control')}}
     3 {
       $point=$script:editor.PointToScreen([Drawing.Point]::new(20,20))
@@ -150,6 +161,7 @@ $timer.Add_Tick({
    if($script:priorHadText){$clipboardCorrect=$clipboardCorrect -and ([Windows.Forms.Clipboard]::GetText() -ceq $script:priorText)}
    $script:outcomes.Add("paste submit=$($script:phase -eq 1); exactText=$exact; submissionCount=$script:submissions; clipboardRestored=$clipboardCorrect; reported=$($result.clipboard)")
    if(-not $exact -or -not $countCorrect -or -not $clipboardCorrect -or $result.clipboard -ne 'restored' -or $result.submitted -ne ($script:phase -eq 1)){throw 'Paste assertion failed'}
+   if($script:phase -eq 1){$script:otherForm.Close();$script:otherForm.Dispose();$script:otherForm=$null;$script:outcomes.Add('Atomic paste restored target focus from second fixture')}
   } elseif($script:phase -eq 2){
    $selected=($script:editor.SelectionLength -eq $script:editor.TextLength) -and ($script:shortcutCount -eq 1)
    $script:outcomes.Add("keypress Control+A selected all=$selected")

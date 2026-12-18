@@ -1241,12 +1241,14 @@ export function parseArguments(args: string[]): CliOptions {
   };
 }
 
-const REMOTE_POLICY_FLAGS: Readonly<Record<string, readonly [keyof RemoteDevicePolicy, boolean]>> = Object.freeze({
+const REMOTE_POLICY_FLAGS: Readonly<Record<string, readonly [keyof RemoteDevicePolicy, boolean | import("./remote-principal.js").DesktopApprovalMode]>> = Object.freeze({
   "--only-here": ["onlyHere", true], "--anywhere": ["onlyHere", false],
   "--read-only": ["readOnly", true], "--writable": ["readOnly", false],
   "--no-shell": ["shell", false], "--shell": ["shell", true],
   "--approve-commands": ["approvals", true], "--no-approve-commands": ["approvals", false],
   "--no-audit": ["audit", false], "--audit-on": ["audit", true],
+  "--desktop-disabled": ["desktopApproval", "disabled"], "--desktop-always-ask": ["desktopApproval", "always_ask"],
+  "--desktop-session": ["desktopApproval", "session"], "--desktop-always-allow": ["desktopApproval", "always_allow"],
 });
 
 function parseAllowOriginValue(raw: string): string[] {

@@ -41,8 +41,9 @@ function Start-Helper($request) {
  $script:stdoutTask=$script:proc.StandardOutput.ReadToEndAsync()
  $script:stderrTask=$script:proc.StandardError.ReadToEndAsync()
  $json=ConvertTo-Json $request -Compress -Depth 7
- $script:proc.StandardInput.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
- $script:proc.StandardInput.Close()
+ $requestBytes=[Text.Encoding]::ASCII.GetBytes(([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))+"`n")
+ $inputStream=$script:proc.StandardInput.BaseStream
+ $inputStream.Write($requestBytes,0,$requestBytes.Length);$inputStream.Flush();$inputStream.Close()
 }
 $timer.Add_Tick({
  try {
@@ -52,7 +53,7 @@ $timer.Add_Tick({
    $target=@{windowId=$form.Handle.ToInt64().ToString();processId=$PID}
    switch($script:phase){
     0 {$request=@{operation='snapshot';target=$target;view='raw';maxDepth=4;maxElements=30;annotated=$true}}
-    1 {$request=@{operation='snapshot';target=$target;view='control';maxDepth=4;maxElements=30;annotated=$false}}
+    1 {$form.WindowState=[Windows.Forms.FormWindowState]::Maximized;$request=@{operation='snapshot';target=$target;view='control';maxDepth=4;maxElements=30;annotated=$false}}
     2 {$request=@{operation='clipboard_get'}}
     3 {
      $script:clipSequence=[EfficiencyFixture]::GetClipboardSequenceNumber()
@@ -92,6 +93,9 @@ $timer.Add_Tick({
       if($el.Count -ne 1){throw 'Marker does not identify a unique accessibility element'}
      }
     }elseif($r.image.annotated -or $r.image.markers.Count -ne 0){throw 'Plain snapshot unexpectedly annotated'}
+    $visible=[Windows.Forms.SystemInformation]::VirtualScreen
+    $source=$r.image.source
+    if($source.x -lt $visible.Left -or $source.y -lt $visible.Top -or ($source.x+$source.width) -gt $visible.Right -or ($source.y+$source.height) -gt $visible.Bottom){throw "Capture source extends outside the visible desktop"}
     $script:outcomes.Add("Snapshot annotated=$($r.image.annotated); JPEG $($r.image.width)x$($r.image.height); elements=$($r.elements.Count); markers=$($r.image.markers.Count); bytes=$($data.Length)")
    }else{
     if($r.operation -ne 'clipboard_get' -or $r.format -notin @('text','empty','unsupported')){throw 'Clipboard observation malformed'}

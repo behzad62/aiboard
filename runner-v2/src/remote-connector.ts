@@ -53,7 +53,7 @@ export interface RemoteConnectionState {
 export interface RemoteStatusReport {
   readonly runnerVersion: string;
   readonly platform: "win32" | "darwin" | "linux";
-  readonly policy: { readonly shell: boolean; readonly approvals: boolean; readonly readOnly: boolean; readonly onlyHere: boolean; readonly audit: boolean };
+  readonly policy: { readonly shell: boolean; readonly approvals: boolean; readonly readOnly: boolean; readonly onlyHere: boolean; readonly audit: boolean; readonly desktopApproval?: import("./remote-principal.js").DesktopApprovalMode };
   /** The shells a script can run in, such as "powershell 5.1" or "pwsh 7.6" (shell-inventory.ts), so a client can pick one. */
   readonly shells?: readonly string[];
   readonly mcpTaskInput?: true;
@@ -61,6 +61,7 @@ export interface RemoteStatusReport {
   readonly desktopAccessibility?: true;
   readonly desktopInteraction?: true;
   readonly desktopEfficiency?: true;
+  readonly desktopReliability?: true;
 }
 
 export interface RemoteResponseMessage {
@@ -117,6 +118,8 @@ export interface RemoteRequestRuntime {
   supportsDesktopControl?(): boolean;
   latestPolicyNarrowing(identity: VerifiedRemoteIdentity): string | undefined;
   requiresCommandApproval?(identity: VerifiedRemoteIdentity, name: string): boolean;
+  hasDesktopSessionApproval?(identity: VerifiedRemoteIdentity, name: string): boolean;
+  acceptDesktopSessionApproval?(identity: VerifiedRemoteIdentity, name: string, summary: CommandApprovalSummary, policyFence: string | null | undefined): void;
   summarizeCommandApproval?(identity: VerifiedRemoteIdentity, jobId: string, code: string, name: string, args: unknown): CommandApprovalSummary;
   stopStartedProcess?(identity: VerifiedRemoteIdentity, processId: string): Promise<boolean>;
 }
@@ -1071,6 +1074,8 @@ export class RemoteConnector {
     if (approved) {
       this.options.admission.approve(entry.identity, jobId);
       entry.approvalGranted = true;
+      this.options.runtime.acceptDesktopSessionApproval?.(entry.identity, entry.runnerName, summary,
+        this.options.admission.policyNarrowingAtAdmission(entry.identity, jobId));
     } else {
       if (entry.approvalTimer) clearTimeout(entry.approvalTimer);
       entry.approvalTimer = undefined;
@@ -1162,6 +1167,20 @@ export class RemoteConnector {
   private pump(): void {
     if (this.closing || this.closed || this.current.state === "revoked" || this.current.state === "suspended") return;
     for (const entry of [...this.queue]) {
+      // Concurrent jobs already awaiting approval can use the same explicitly approved session grant.
+      if (!entry.settled && entry.approval && this.options.runtime.hasDesktopSessionApproval?.(entry.identity, entry.runnerName) &&
+          this.options.admission.policyNarrowingAtAdmission(entry.identity, entry.jobId) === (this.options.runtime.latestPolicyNarrowing(entry.identity) ?? null) &&
+          !this.options.runtime.authorizeJob?.(entry.identity, entry.runnerName, entry.request.payload)) {
+        if (entry.approvalDeadline !== undefined && this.now().getTime() >= entry.approvalDeadline) { this.expireApproval(entry); continue; }
+        this.options.auditApproval?.(entry.identity, entry.jobId, "approved");
+        this.options.admission.approve(entry.identity, entry.jobId);
+        entry.approval = undefined;
+        // No individual approval is granted: policy is rechecked immediately before dispatch.
+        if (entry.approvalTimer) clearTimeout(entry.approvalTimer);
+        entry.approvalTimer = undefined;
+        entry.approvalDeadline = undefined;
+        this.reportApprovals();
+      }
       if (!entry.settled && !entry.approval && !entry.approvalGranted &&
         (!entry.isPlugin || isMcpGatewayTool(entry.runnerName)) && this.options.runtime.requiresCommandApproval?.(entry.identity, entry.runnerName)) this.prepareApproval(entry);
       if (entry.approvalGranted && entry.approvalDeadline !== undefined && this.now().getTime() >= entry.approvalDeadline) {
@@ -1508,7 +1527,7 @@ export class RemoteConnector {
     if (!report) return;
     try {
       void Promise.resolve(transport.send({ type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
-        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true, desktopEfficiency: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
+        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true, desktopEfficiency: true, desktopReliability: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
     } catch { /* same */ }
   }
 }

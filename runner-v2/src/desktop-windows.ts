@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExecutionHost } from "./execution-host.js";
 import { createBoundedGitCommandExecutor } from "./git-preflight.js";
 import type { RunnerInternalOwnedProcess } from "./runner-internal-process-kernel.js";
-import { desktopRequestSchema, desktopResultSchema, type DesktopBackend, type DesktopExecutionControl, type DesktopRequest } from "./desktop-contracts.js";
+import { DesktopExecutionError, desktopRequestSchema, desktopResultSchema, type DesktopBackend, type DesktopExecutionControl, type DesktopRequest } from "./desktop-contracts.js";
 
 const script = fileURLToPath(new URL("./desktop-windows.ps1", import.meta.url));
 function powershellPath() {
@@ -14,6 +14,21 @@ function powershellPath() {
 }
 export function windowsDesktopAvailable(): boolean {
   return process.platform === "win32" && existsSync(script) && existsSync(powershellPath());
+}
+/** Classify only the fixed, bounded native helper messages; never expose input text. */
+export function desktopFailure(reason: string | undefined): DesktopExecutionError {
+  const message = reason ?? "Windows desktop operation failed; dispatched effects or clipboard recovery may be unknown.";
+  const code = reason === undefined ? "desktop_execution_failed" : /foreground|focus changed|focused control changed|window or focus changed/i.test(message) ? "desktop_focus_lost"
+    : /snapshot bounds|bounded window fully inside|capturable visible area|snapshot exceeds|window bounds changed/i.test(message) ? "desktop_capture_bounds"
+    : /target window no longer matches|observed identity/i.test(message) ? "desktop_target_stale"
+    : /authorization was withdrawn/i.test(message) ? "desktop_authorization_withdrawn"
+    : /clipboard changed|clipboard sequence/i.test(message) ? "desktop_clipboard_changed"
+    : /clipboard.*restor|clipboard recovery/i.test(message) ? "desktop_clipboard_recovery"
+    : /submission|editable control|insertion could not be verified/i.test(message) ? "desktop_verification_failed"
+    : /locked|inaccessible|interactive Windows session/i.test(message) ? "desktop_unavailable"
+    : /Windows refused|Windows did not accept/i.test(message) ? "desktop_input_rejected"
+    : "desktop_execution_failed";
+  return new DesktopExecutionError(code, message);
 }
 export function isWindowsWindowId(value: string): boolean {
   return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 0x7fffffffffffffffn;
@@ -68,7 +83,7 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
         if (!observation || observation.expiresAt <= now() || observation.windowId !== input.target.windowId ||
           observation.processId !== input.target.processId) {
           control.stopped?.("no_effect");
-          throw new Error("Accessibility observation is missing, expired, or belongs to another target; inspect again.");
+          throw new DesktopExecutionError("desktop_observation_stale", "Accessibility observation is missing, expired, or belongs to another target; inspect again.");
         }
         // No reuse, including failed or cancelled attempts.
         observations.delete(input.elementId);
@@ -151,14 +166,14 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
         signal?.throwIfAborted();
         if (protocolError || disposition.exitCode !== 0 || !resultLine) {
           const reason = stderr.toString("utf8").match(/^AIBOARD_DESKTOP: ([^\r\n]{1,256})$/m)?.[1];
-          throw new Error(reason ?? "Windows desktop operation failed; dispatched effects or clipboard recovery may be unknown.");
+          throw desktopFailure(reason);
         }
         const parsed = desktopResultSchema.parse(JSON.parse(resultLine));
         if (parsed.operation !== input.operation) throw new Error("Unexpected desktop operation result.");
         if (parsed.operation === "paste_text" && parsed.clipboard === "restore_failed") {
           const recovered = await recoverPaste();
           if (recovered === "restored") return { ...parsed, clipboard: "restored" };
-          throw new Error("Paste was dispatched but clipboard restoration could not be confirmed.");
+          throw new DesktopExecutionError("desktop_clipboard_recovery", "Paste was dispatched but clipboard restoration could not be confirmed.");
         }
         if (parsed.operation === "paste_text" || parsed.operation === "clipboard_set") clipboardConfirmed = true;
         if ((parsed.operation === "inspect" || parsed.operation === "snapshot") && (input.operation === "inspect" || input.operation === "snapshot")) {

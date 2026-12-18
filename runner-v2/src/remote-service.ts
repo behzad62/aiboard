@@ -256,9 +256,9 @@ export class RemoteService {
       },
       statusReport: () => {
         if (!runnerVersion || (platform !== "win32" && platform !== "darwin" && platform !== "linux")) return undefined;
-        const { shell, approvals, readOnly, onlyHere, audit } = this.composition.principals.policy(verified);
+        const { shell, approvals, readOnly, onlyHere, audit, desktopApproval } = this.composition.principals.policy(verified);
         const shells = knownShells();
-        return { runnerVersion, platform, policy: { shell, approvals, readOnly, onlyHere, audit }, ...(shells ? { shells } : {}) };
+        return { runnerVersion, platform, policy: { shell, approvals, readOnly, onlyHere, audit, ...(desktopApproval ? { desktopApproval } : {}) }, ...(shells ? { shells } : {}) };
       },
       ...(this.options.onShutdownStep ? { onShutdownStep: this.options.onShutdownStep } : {}),
     });

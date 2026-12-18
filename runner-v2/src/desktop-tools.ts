@@ -3,7 +3,7 @@ import type { ArtifactStore } from "./artifact-store.js";
 import { originalImageOutput } from "./image-tools.js";
 import { probeImage } from "./image-inspection.js";
 import type { NativeTool, ValidationResult } from "./agent-contracts.js";
-import { desktopInputSchema, desktopOperations, desktopRequestSchema,
+import { DesktopExecutionError, desktopInputSchema, desktopOperations, desktopRequestSchema,
   type DesktopBackend, type DesktopOperation, type ParsedDesktopRequest } from "./desktop-contracts.js";
 
 const descriptions: Record<DesktopOperation, string> = {
@@ -13,7 +13,7 @@ const descriptions: Record<DesktopOperation, string> = {
   clipboard_set: "Replace only plain text or empty clipboard with Unicode text if the approved expected sequence still matches; complex formats are refused. This is a deliberate persistent replacement.",
   windows_list: "List visible desktop windows with backend-scoped identities. Requires desktop access.",
   window_focus: "Activate an observed desktop window and confirm foreground focus.",
-  paste_text: "Paste literal Unicode text, including line breaks, tabs and braces, into the focused control of an observed foreground window. Submit with one Enter only after exact readback in the same initially empty editable control. If readback is unavailable, paste without submission, verify insertion, then send Enter separately. Dispatch alone does not prove insertion.",
+  paste_text: "Paste literal Unicode text, including line breaks, tabs and braces, into the focused control of an observed window. Set focus=true to activate the target within the same operation. Submit with one Enter only after exact readback in the same initially empty editable control. If readback is unavailable, paste without submission, verify insertion, then send Enter separately. Dispatch alone does not prove insertion.",
   click: "Click screen coordinates or a freshly observed elementId in the visible foreground target window. Element targeting re-resolves and hit-tests identity before dispatch.",
   keypress: "Dispatch one structured keyboard chord to the observed foreground window.",
   scroll: "Scroll at screen coordinates or a fresh elementId within the foreground target. Positive steps scroll up or right.",
@@ -83,7 +83,12 @@ export function createDesktopTools(backend: DesktopBackend, artifacts?: Artifact
           context.desktop.stopped?.("effect_outcome_unknown");
           return { content: [{ type: "text", text: JSON.stringify({ operation: "batch", completed, dispatched: true }) }], isError: false };
         }
-        const result = await backend.execute(input, context.desktop, context.signal);
+        let result: Awaited<ReturnType<DesktopBackend["execute"]>>;
+        try { result = await backend.execute(input, context.desktop, context.signal); }
+        catch (error) {
+          if (!(error instanceof DesktopExecutionError)) throw error;
+          return { content: [{ type: "text", text: error.message }], isError: true, error: { code: error.code, message: error.message } };
+        }
         if (result.operation === "snapshot") {
           if (!artifacts || !result.image) throw new Error("Desktop snapshot image delivery is unavailable.");
           const { image, ...metadata } = result;
@@ -115,7 +120,7 @@ export function desktopApprovalDescription(name: string, input: unknown): string
     case "clipboard_get": return "Read current plain-text clipboard contents and sequence";
     case "clipboard_set": return "Replace clipboard at sequence " + request.expectedSequence + " with " + request.text.length + " UTF-16 units";
     case "batch": return batchApprovalDescription(request);
-    case "paste_text": return `Paste ${request.text.length} UTF-16 units to${target}; submit=${request.submit}`;
+    case "paste_text": return `Paste ${request.text.length} UTF-16 units to${target}; focus=${request.focus}; submit=${request.submit}`;
     case "click": return request.elementId ? "Click" + target + " element " + request.elementId + ", " + request.button + ", count=" + request.count : `Click${target} at (${request.x},${request.y}), ${request.button}, count=${request.count}`;
     case "move": return "Move cursor" + target + (request.elementId ? " to element " + request.elementId : " to (" + request.x + "," + request.y + ")");
     case "drag": return "Drag" + target + " from (" + request.from.x + "," + request.from.y + ") to (" + request.to.x + "," + request.to.y + ")";

@@ -50,7 +50,7 @@ class FixtureTransport implements RemoteTransport {
   response(requestId: string) { return this.sent.find((frame) => frame.response.requestId === requestId); }
 }
 
-async function harness(t: test.TestContext, approvals: boolean, desktopFault?: "before" | "after" | "cancel-before" | "cancel-after") {
+async function harness(t: test.TestContext, approvals: boolean, desktopFault?: "before" | "after" | "cancel-before" | "cancel-after", desktopSession = false) {
   const root = await mkdtemp(join(tmpdir(), "aiboard-s1b2-"));
   const state = join(root, "state");
   await mkdir(state);
@@ -68,6 +68,7 @@ async function harness(t: test.TestContext, approvals: boolean, desktopFault?: "
   const audit: string[] = [];
   const origins: string[] = [];
   const notices: string[] = [];
+  let granted = false;
   const runtime: RemoteRequestRuntime = {
     latestPolicyNarrowing: () => undefined,
     invoke: async (_identity, name) => success(name),
@@ -86,8 +87,13 @@ async function harness(t: test.TestContext, approvals: boolean, desktopFault?: "
       }
       return { result: success(name), brokerInvoked: true };
     },
-    requiresCommandApproval: (_identity, name) => name.startsWith("desktop.") || (approvals && APPROVAL_TOOLS.has(name)),
-    summarizeCommandApproval: (_identity, jobId, code, name, args) => commandApprovalSummary(jobId, code, name, args, root),
+    requiresCommandApproval: (_identity, name) => name.startsWith("desktop.") ? !desktopSession || !granted : (approvals && APPROVAL_TOOLS.has(name)),
+    hasDesktopSessionApproval: (_identity, name) => desktopSession && granted && name.startsWith("desktop."),
+    acceptDesktopSessionApproval: (_identity, name, summary, fence) => { if (desktopSession && name.startsWith("desktop.") && summary.executable === "Desktop: allow all tools for this session" && fence === null) granted = true; },
+    summarizeCommandApproval: (_identity, jobId, code, name, args) => {
+      const summary = commandApprovalSummary(jobId, code, name, args, root);
+      return desktopSession && name.startsWith("desktop.") ? { ...summary, executable: "Desktop: allow all tools for this session" } : summary;
+    },
   };
   const transport = new FixtureTransport();
   let requestNumber = 0;
@@ -533,6 +539,29 @@ test("desktop paste always waits for approval and retries never dispatch twice",
   const after = await h.submit(h.request(patch));
   assert.equal(after.jobId, original.jobId);
   assert.deepEqual(h.calls, [{ name: "desktop.paste_text", approvalGranted: true }]);
+});
+
+test("one explicit desktop session grant releases queued desktop jobs but not shell approval", async (t) => {
+  const h = await harness(t, true, undefined, true);
+  const payload = { target: { windowId: "123", processId: 456 }, text: "fixture" };
+  const patch = { toolId: "desktop_paste_text", operationClass: "write" as const, payload };
+  const first = await h.submit(h.request(patch));
+  const second = await h.submit(h.request(patch));
+  assert.equal(first.status, "awaiting_approval");
+  assert.equal(second.status, "awaiting_approval");
+  assert.equal(h.calls.length, 0);
+  const pending = h.connector.pendingCommandApproval();
+  assert.ok(pending);
+  assert.equal(pending.summary.executable, "Desktop: allow all tools for this session");
+  assert.equal(h.connector.answerCommandApproval(first.jobId!, pending.nonce, true), true);
+  await h.state(first.jobId!, "completed");
+  await h.state(second.jobId!, "completed");
+  const third = await h.submit(h.request(patch));
+  await h.state(third.jobId!, "completed");
+  assert.equal(h.calls.filter((call) => call.approvalGranted).length, 1);
+  assert.equal(h.calls.length, 3);
+  const shell = await h.submit(h.request());
+  assert.equal(shell.status, "awaiting_approval");
 });
 
 for (const fault of ["before", "after"] as const) {
