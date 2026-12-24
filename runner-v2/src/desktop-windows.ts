@@ -9,11 +9,15 @@ import type { RunnerInternalOwnedProcess } from "./runner-internal-process-kerne
 import { DesktopExecutionError, desktopRequestSchema, desktopResultSchema, type DesktopBackend, type DesktopExecutionControl, type DesktopRequest } from "./desktop-contracts.js";
 
 const script = fileURLToPath(new URL("./desktop-windows.ps1", import.meta.url));
-function powershellPath() {
-  return join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+type DesktopEnvironment = Readonly<Record<string, string | undefined>>;
+function windowsVariable(environment: DesktopEnvironment, name: string): string | undefined {
+  return Object.entries(environment).find(([key]) => key.toUpperCase() === name)?.[1];
 }
-export function windowsDesktopAvailable(): boolean {
-  return process.platform === "win32" && existsSync(script) && existsSync(powershellPath());
+export function windowsDesktopPowerShell(environment: DesktopEnvironment): string {
+  return join(windowsVariable(environment, "SYSTEMROOT") ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+export function windowsDesktopAvailable(environment: DesktopEnvironment = {}): boolean {
+  return process.platform === "win32" && existsSync(script) && existsSync(windowsDesktopPowerShell(environment));
 }
 /** Classify only the fixed, bounded native helper messages; never expose input text. */
 export function desktopFailure(reason: string | undefined): DesktopExecutionError {
@@ -40,11 +44,12 @@ export function isWindowsWindowId(value: string): boolean {
 async function recoverClipboard(host: ExecutionHost): Promise<"restored" | "no_journal" | "changed_externally"> {
   // A new, independently owned process; no caller payload or cancellation token.
   // The helper restores only an encrypted journal matching its unique clipboard marker.
+  const environment = host.filteredEnvironmentSource();
   const run = createBoundedGitCommandExecutor({
     executionDeadlineMs: 15_000, terminationDeadlineMs: 15_000,
-    environment: host.filteredEnvironmentSource(), processKernel: host.internalProcesses, maxOutputBytes: 4096,
+    environment, processKernel: host.internalProcesses, maxOutputBytes: 4096,
   });
-  const result = await run(powershellPath(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+  const result = await run(windowsDesktopPowerShell(environment), ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
     "-ExecutionPolicy", "Bypass", "-File", script, "-RecoverClipboard"]);
   const outcome = result.stdout.trim();
   if (result.exitCode !== 0 || (outcome !== "restored" && outcome !== "no_journal" && outcome !== "changed_externally"))
@@ -54,8 +59,10 @@ async function recoverClipboard(host: ExecutionHost): Promise<"restored" | "no_j
 
 /** On restart, reconcile a prior encrypted lease if one exists; never replay input. */
 export async function recoverWindowsDesktopClipboardOnStartup(host: ExecutionHost): Promise<void> {
-  if (!windowsDesktopAvailable()) return;
-  const local = process.env.LOCALAPPDATA;
+  if (process.platform !== "win32") return;
+  const environment = host.filteredEnvironmentSource();
+  if (!windowsDesktopAvailable(environment)) return;
+  const local = windowsVariable(environment, "LOCALAPPDATA");
   if (!local) return;
   const directory = join(local, "AIBoard", "DesktopRecovery");
   if (!existsSync(directory) || !readdirSync(directory).some((name) => /^session-\d+\.bin$/.test(name))) return;
@@ -71,11 +78,13 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
   const observationLifetimeMs = 120_000;
   return {
     async execute(request: DesktopRequest, control: DesktopExecutionControl, signal?: AbortSignal) {
-      if (!windowsDesktopAvailable()) throw new Error("Windows desktop backend is unavailable on this platform.");
+      if (process.platform !== "win32") throw new Error("Windows desktop backend is unavailable on this platform.");
       const input = desktopRequestSchema.parse(request);
       if ("target" in input && !isWindowsWindowId(input.target.windowId)) throw new Error("Invalid Windows window identity.");
       signal?.throwIfAborted();
       if (!control.authorize()) throw new Error("Desktop operation was not authorized.");
+      const environment = host.filteredEnvironmentSource();
+      if (!windowsDesktopAvailable(environment)) throw new Error("Windows desktop backend is unavailable on this platform.");
       const observedAt = now();
       let observation: { fingerprint: string; windowId: string; processId: number; expiresAt: number } | undefined;
       if ((input.operation === "click" || input.operation === "move" || input.operation === "scroll") && input.elementId !== undefined) {
@@ -117,10 +126,10 @@ export function createWindowsDesktopBackend(host: ExecutionHost, now = Date.now)
       try {
         owned = await host.internalProcesses.launch({
           principalId: "desktop-" + randomUUID(), callId: "desktop-" + randomUUID(), runId: "runner-desktop",
-          kind: "command", executable: powershellPath(),
+          kind: "command", executable: windowsDesktopPowerShell(environment),
           arguments: ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", script, "-Governed"],
           workingDirectory: process.cwd(), environment: Object.fromEntries(
-            Object.entries(host.filteredEnvironmentSource()).filter((item): item is [string, string] => item[1] !== undefined)),
+            Object.entries(environment).filter((item): item is [string, string] => item[1] !== undefined)),
           access: [],
         });
         owned.setOutputSink((metadata, chunk) => {

@@ -63,7 +63,7 @@ function normalizedTextFile(source) {
 }
 
 function archiveFileContent(source) {
-  return [".ts", ".mts", ".mjs", ".ps1", ".md"].includes(path.extname(source).toLowerCase())
+  return [".ts", ".mts", ".mjs", ".ps1", ".py", ".md"].includes(path.extname(source).toLowerCase())
     ? normalizedTextFile(source)
     : fs.readFileSync(source);
 }

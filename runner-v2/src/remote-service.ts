@@ -98,6 +98,7 @@ export class RemoteService {
   private started = false;
   private closed = false;
   private closeRequested = false;
+  private desktopProbe?: { controller: AbortController; done: Promise<void> };
   private closeError: unknown;
 
   constructor(private readonly options: RemoteServiceOptions) {
@@ -266,6 +267,11 @@ export class RemoteService {
     this.writeStatusFile(connector.state());
     // The device status lists the shells once they are known (shell-inventory.ts); the connection never waits for them.
     void shellInventory().then(() => { if (this.connector === connector) connector.refreshStatus(); });
+    // The display probe runs in an owned helper and never blocks pairing or Remote's file/process tools.
+    const desktopProbe = new AbortController();
+    this.desktopProbe = { controller: desktopProbe, done: this.composition.runtime.prepareDesktop(desktopProbe.signal).then(() => {
+      if (this.connector === connector && !this.closeRequested) connector.refreshStatus();
+    }) };
     await connector.start();
   }
 
@@ -290,8 +296,10 @@ export class RemoteService {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closeRequested = true;
+    this.desktopProbe?.controller.abort();
     try {
       if (this.connector) await this.connector.close();
+      await this.desktopProbe?.done;
       await closeRemoteComposition(this.composition);
       this.options.onShutdownStep?.("resources-released");
       const release = this.releaseOwnerLock;

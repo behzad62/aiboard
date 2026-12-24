@@ -8,9 +8,18 @@ In **Settings â†’ Extensions**, add the downstream server as a local execut
 
 - `mcp_servers_list` lists exposed servers and their status. `mcp_tools_list` returns exact tool names, descriptions, and input schemas for a server. `mcp_tool_call` sends arguments to an allowed tool. Remote calls need a conversation session and an idempotency key. The device's shell, project-only, read-only, and command approval settings apply.
 - A remote call that outlives the relay's wait returns a job ID. Use `jobs_status` for the latest reported progress, `jobs_result` for the result, and `jobs_cancel` to request cancellation. Keep the conversation session across reconnects. The job can be queried after reconnect, and an uncertain call is never replayed automatically.
-- `capture_screenshot` preserves the native pixel dimensions and PNG bytes from an unlocked Windows desktop. Choose a monitor, a region in screen coordinates, or a foreground window by title. A window capture uses its visible desktop rectangle, including any overlay within that area. A remote capture waits for device-owner approval. Once complete, `jobs_result` returns the artifact ID, dimensions, MIME type, SHA-256 and signed URL.
+- `capture_screenshot` preserves the native pixel dimensions and PNG bytes from an unlocked Windows desktop or a supported Linux X11 desktop. Choose a monitor, a region in screen coordinates, or a foreground window by title. A window capture uses its visible desktop rectangle, including any overlay within that area. Remote capture follows the device’s desktop approval setting. Once complete, `jobs_result` returns the artifact ID, dimensions, MIME type, SHA-256 and signed URL.
 - `show_image` accepts a project path or an image artifact ID with its owning job ID. The remote MCP Apps viewer supports zoom, fullscreen where supported by the host, and original download. Links expire within five minutes and require the originating device to be online when opened. Each download rechecks the original job's artifact access. PNG, JPEG and WebP originals are capped at 20 MiB. Native MCP previews can be smaller.
 - The top-level local stdio endpoint uses the same reviewed server list and returns original image bytes as an MCP embedded resource from `show_image`. Its artifact IDs belong to the local MCP session.
+
+## Linux desktop sessions
+
+Start the Runner as the signed-in desktop user from the graphical X11 session. The Runner checks for an EWMH window manager, XTEST, X-Resource and XFixes support, the AT-SPI accessibility bus, and a supported screen-lock service. On Debian-based distributions, the Linux helper uses `python3-gi python3-gi-cairo python3-xlib gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core`. Desktop tools follow the same device, conversation, and desktop approval policy as on Windows.
+
+- Window discovery, focus, resize, pointer, keyboard, drag and batches use the X11 desktop and require an observed window identity. Inspector roles use AT-SPI names. Apps that expose fewer accessibility features may need coordinate input.
+- Screenshots capture monitor, region, or visible foreground window pixels. Snapshots include a bounded accessibility tree and may annotate observed elements.
+- Literal insertion uses the focused AT-SPI editable control and preserves X11 selections. Automatic Enter requires exact readback in the same initially empty control. Replacement of the plain-text clipboard requires a clipboard manager that accepts and retains it.
+- The desktop backend is available in a supported X11 login. Wayland, headless sessions, and forwarded X displays keep the ordinary Remote file and process tools. Locking the desktop blocks desktop requests.
 
 ## Status
 
