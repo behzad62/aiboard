@@ -1,9 +1,10 @@
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod/v4";
 import type { ExecutionHost } from "./execution-host.js";
 import type { ToolExecutionContext } from "./agent-contracts.js";
 import { createBoundedGitCommandExecutor, GitCommandExecutionError } from "./git-preflight.js";
+import { windowsDesktopPowerShell } from "./desktop-windows.js";
+import { runLinuxDesktopHelper } from "./desktop-linux.js";
 import { probeImage } from "./image-inspection.js";
 
 export const MAX_TRANSFER_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -17,10 +18,17 @@ export const screenshotSchema = z.discriminatedUnion("target", [
 
 export async function captureDesktopScreenshot(host: ExecutionHost, input: z.infer<typeof screenshotSchema>, signal?: AbortSignal,
   control?: ToolExecutionContext["screenshot"]): Promise<Buffer> {
+  if (process.platform === "linux") {
+    const result = await runLinuxDesktopHelper(host, { operation: "capture", ...input },
+      control ?? { authorize: () => true }, signal);
+    const png = (result as { png?: unknown }).png;
+    if (typeof png !== "string") throw new Error("Invalid screenshot PNG.");
+    return screenshotBytes(png);
+  }
   if (process.platform !== "win32") throw new Error("Desktop screenshot capture requires an interactive Windows session.");
   signal?.throwIfAborted();
   const environment = host.filteredEnvironmentSource();
-  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const powershell = windowsDesktopPowerShell(environment);
   const script = fileURLToPath(new URL("./screenshot-capture.ps1", import.meta.url));
   const encoded = Buffer.from(JSON.stringify(input), "utf8").toString("base64");
   let inputSupplied = false;
@@ -44,7 +52,11 @@ export async function captureDesktopScreenshot(host: ExecutionHost, input: z.inf
     const reason = answer.stderr.trim().match(/^AIBOARD_CAPTURE: ([^\r\n]{1,256})$/m)?.[1];
     throw new Error(reason ?? "Windows could not capture the requested desktop area.");
   }
-  const bytes = Buffer.from(answer.stdout.trim(), "base64");
+  return screenshotBytes(answer.stdout.trim());
+}
+
+function screenshotBytes(data: string): Buffer {
+  const bytes = Buffer.from(data, "base64");
   if (bytes.byteLength > MAX_TRANSFER_IMAGE_BYTES || probeImage(bytes).mediaType !== "image/png") throw new Error("Invalid screenshot PNG.");
   return bytes;
 }

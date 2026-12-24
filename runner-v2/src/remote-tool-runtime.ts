@@ -1,5 +1,6 @@
 import { captureDesktopScreenshot, screenshotSchema } from "./screenshot-capture.js";
 import { createDesktopTools, desktopOperationForTool, parseDesktopToolInput } from "./desktop-tools.js";
+import { createLinuxDesktopBackend, isLinuxWindowId, probeLinuxDesktop } from "./desktop-linux.js";
 import { createWindowsDesktopBackend, isWindowsWindowId, windowsDesktopAvailable } from "./desktop-windows.js";
 import { gatewayCallSchema } from "./mcp-gateway-tools.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -111,6 +112,7 @@ export class RemoteToolRuntime {
   private readonly partialBindings = new Map<string, { binding: ExecutionHostRunBinding; ledger?: SqliteToolLedger }>();
   private readonly active = new Set<Promise<ToolResult>>();
   private closing = false;
+  private linuxDesktopReady = false;
   readonly pathGuard: RemotePathGuard;
 
   constructor(private readonly options: RemoteToolRuntimeOptions) {
@@ -134,7 +136,17 @@ export class RemoteToolRuntime {
     return { result, brokerInvoked, ...(stopEvidence ? { stopEvidence } : {}) };
   }
 
-  supportsDesktopControl(): boolean { return windowsDesktopAvailable(); }
+  supportsDesktopControl(): boolean {
+    return process.platform === "linux" ? this.linuxDesktopReady : windowsDesktopAvailable(this.options.host.filteredEnvironmentSource());
+  }
+
+  async prepareDesktop(signal?: AbortSignal): Promise<void> {
+    if (process.platform === "linux" && !this.closing) this.linuxDesktopReady = await probeLinuxDesktop(this.options.host, signal);
+  }
+
+  private policyRefusal(policy: Readonly<RemoteDevicePolicy>, name: string, args: unknown, approvalGranted: boolean) {
+    return policyRefusal(policy, name, args, approvalGranted, false, isDesktopAccess(name) && this.supportsDesktopControl());
+  }
 
   /** Local principal and device policy are rechecked independently of relay claims. */
   authorizeJob(identity: VerifiedRemoteIdentity, name?: string, args?: unknown): string | undefined {
@@ -148,14 +160,12 @@ export class RemoteToolRuntime {
     }
     if (name === "image.capture_screenshot" && args !== undefined && !screenshotSchema.safeParse(args).success) return "invalid_arguments";
     const desktop = name ? desktopOperationForTool(name) : undefined;
-    if (desktop) {
-      if (!windowsDesktopAvailable()) return "permission_denied";
-      if (args !== undefined) {
-        const parsed = parseDesktopToolInput(desktop, args);
-        if (!parsed.ok || ("target" in parsed.value && !isWindowsWindowId(parsed.value.target.windowId))) return "invalid_arguments";
-      }
+    if (desktop && args !== undefined) {
+      const parsed = parseDesktopToolInput(desktop, args);
+      const validWindowId = process.platform === "linux" ? isLinuxWindowId : isWindowsWindowId;
+      if (!parsed.ok || ("target" in parsed.value && !validWindowId(parsed.value.target.windowId))) return "invalid_arguments";
     }
-    if (name) return policyRefusal(policy, name, args, true)?.code;
+    if (name) return this.policyRefusal(policy, name, args, true)?.code;
     return undefined;
   }
 
@@ -259,7 +269,7 @@ export class RemoteToolRuntime {
     if (name === "image.inspect" && args && typeof args === "object" && Object.hasOwn(args, "artifactHash")) {
       return failure(callId, name, "tool_unavailable", "Artifact-hash inspection is not authorized for remote principals.");
     }
-    let refusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
+    let refusal = this.policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
     if (refusal) return failure(callId, name, refusal.code, refusal.message);
     try { await constrainArguments(this.pathGuard, this.workspacePath, this.options.principals.policy(identity), name, args, `remote:${principal.principalId}`); }
     catch (error) { if (error instanceof RemotePathDeniedError) return failure(callId, name, error.code, error.message); throw error; }
@@ -277,13 +287,13 @@ export class RemoteToolRuntime {
     // Binding and recovery can await; revocation and narrowing must win before dispatch.
     principal = this.options.principals.find(identity)!;
     if (!principal || principal.revoked) return failure(callId, name, "principal_revoked", "Remote principal is revoked.");
-    refusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
+    refusal = this.policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
     if (refusal) return failure(callId, name, refusal.code, refusal.message);
     const authorize = (): ToolResult | undefined => {
       const current = this.options.principals.find(identity);
       if (!current || current.revoked) return failure(callId, name, "principal_revoked", "Remote principal is revoked.");
       principal = current;
-      const currentRefusal = policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
+      const currentRefusal = this.policyRefusal(this.options.principals.policy(identity), name, args, approvalGranted || !this.requiresCommandApproval(identity, name));
       if (currentRefusal) return failure(callId, name, currentRefusal.code, currentRefusal.message);
       if (this.closing || signal?.aborted) return failure(callId, name, "tool_cancelled", "Remote invocation was cancelled.");
       if (beforeBroker && !beforeBroker()) return failure(callId, name, "unauthorized", "Remote authorization changed before dispatch.");
@@ -442,7 +452,8 @@ async function createGovernedBinding(
       ...(localMcpDepth !== undefined ? { approve: async (request) => !request.outsideWorkspace } : {}) });
     const tools = [
       ...createFilesystemTools({ artifacts: options.host.artifacts, pathGuard }), ...createGitTools(binding.git),
-      ...createDesktopTools(createWindowsDesktopBackend(options.host), options.host.artifacts),
+      ...createDesktopTools(process.platform === "linux" ? createLinuxDesktopBackend(options.host) :
+        createWindowsDesktopBackend(options.host), options.host.artifacts),
       // The same process tools Build's workers get (worker-runtime.ts); a client only sees them by its own names.
       ...createProcessTools({ execution: binding.commandExecution, names: "mcp",
         support: processRunSupport(binding.managedProcesses, options.host.artifacts) }),
@@ -746,16 +757,17 @@ export class LocalMcpToolSession {
 
 function isDesktopAccess(name: string): boolean { return name === "image.capture_screenshot" || !!desktopOperationForTool(name); }
 
-function policyRefusal(policy: Readonly<RemoteDevicePolicy>, name: string, args: unknown, approvalGranted = false, local = false): { code: string; message: string } | undefined {
+function policyRefusal(policy: Readonly<RemoteDevicePolicy>, name: string, args: unknown, approvalGranted = false, local = false,
+  desktopAvailable = false): { code: string; message: string } | undefined {
   const desktop = desktopOperationForTool(name);
-  if (desktop && (local || policy.onlyHere || policy.readOnly || desktopApprovalMode(policy) === "disabled" || !windowsDesktopAvailable())) {
-    return { code: "permission_denied", message: "Desktop control requires Windows and full device access outside the project." };
+  if (desktop && (local || policy.onlyHere || policy.readOnly || desktopApprovalMode(policy) === "disabled" || !desktopAvailable)) {
+    return { code: "permission_denied", message: "Desktop control requires a supported interactive session and full device access outside the project." };
   }
   if (desktop && !approvalGranted && desktopApprovalMode(policy) !== "always_allow") {
     return { code: "approval_required", message: "A local desktop approval is required." };
   }
-  if (name === "image.capture_screenshot" && (policy.onlyHere || policy.readOnly || desktopApprovalMode(policy) === "disabled" || process.platform !== "win32")) {
-    return { code: "permission_denied", message: "Desktop capture requires Windows and device access outside the project." };
+  if (name === "image.capture_screenshot" && (policy.onlyHere || policy.readOnly || desktopApprovalMode(policy) === "disabled" || (process.platform !== "win32" && !desktopAvailable))) {
+    return { code: "permission_denied", message: "Desktop capture requires a supported interactive session and device access outside the project." };
   }
   if (policy.readOnly && isMutating(name, args)) {
     return { code: "permission_denied", message: "Device policy is read-only." };

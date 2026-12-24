@@ -75,6 +75,8 @@ function runnerFiles(version: string, channelConfig: unknown): ArchiveFile[] {
   for (const required of [
     "app/runner-v2/src/desktop-contracts.js",
     "app/runner-v2/src/desktop-tools.js",
+    "app/runner-v2/src/desktop-linux.js",
+    "app/runner-v2/src/desktop-linux.py",
     "app/runner-v2/src/desktop-windows.js",
     "app/runner-v2/src/desktop-windows.ps1",
   ]) {

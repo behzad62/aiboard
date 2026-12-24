@@ -1526,8 +1526,15 @@ export class RemoteConnector {
     try { report = this.options.statusReport?.(); } catch { return; }
     if (!report) return;
     try {
-      void Promise.resolve(transport.send({ type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
-        platform: report.platform, policy: { ...report.policy }, ...(this.options.runtime.supportsDesktopControl?.() && report.platform === "win32" ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true, desktopEfficiency: true, desktopReliability: true } : {}), ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}), ...(report.shells ? { shells: [...report.shells] } : {}) })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
+      const desktop = (report.platform === "win32" || report.platform === "linux") && this.options.runtime.supportsDesktopControl?.();
+      void Promise.resolve(transport.send({
+        type: "status", state, reasonCode, runnerVersion: report.runnerVersion,
+        platform: report.platform, policy: { ...report.policy },
+        ...(desktop ? { desktopControl: true, desktopAccessibility: true, desktopInteraction: true,
+          desktopEfficiency: true, desktopReliability: true } : {}),
+        ...(this.options.pluginTools?.invokeAdmitted ? { mcpTaskInput: true } : {}),
+        ...(report.shells ? { shells: [...report.shells] } : {}),
+      })).catch(() => { /* readiness is advisory; socket loss is handled elsewhere */ });
     } catch { /* same */ }
   }
 }

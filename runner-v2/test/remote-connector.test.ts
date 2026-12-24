@@ -756,6 +756,23 @@ test("the relay hears readiness only after the handshake, never before the proof
   assert.equal(quiet.transport.sent.some((message) => message.type === "status"), false);
 });
 
+test("Linux desktop flags arrive after the local backend proves readiness", async (t) => {
+  const report: RemoteStatusReport = { runnerVersion: "1.2.3", platform: "linux",
+    policy: { shell: true, approvals: true, readOnly: false, onlyHere: false, audit: true } };
+  let ready = false;
+  const runtime = { ...stubRuntime({ count: 0, results: [] }), supportsDesktopControl: () => ready };
+  const harness = await stubHarness(t, { runtime, statusReport: () => report });
+  await handshake(harness);
+  assert.equal(harness.transport.sent.filter(frame => frame.type === "status").at(-1)?.desktopControl, undefined);
+  ready = true;
+  harness.connector.refreshStatus();
+  assert.deepEqual(harness.transport.sent.filter(frame => frame.type === "status").at(-1), {
+    type: "status", state: "tool-ready", reasonCode: "ready", ...report,
+    desktopControl: true, desktopAccessibility: true, desktopInteraction: true, desktopEfficiency: true,
+    desktopReliability: true,
+  });
+});
+
 test("the terminal hears about a revoke, a dropped socket and a first connection that fails", async (t) => {
   const printed = (lines: string[]) => { const notices = createRemoteStateNotices(); return (state: RemoteConnectionState) => {
     const line = notices(state.state, state.reasonCode); if (line) lines.push(line); }; };
