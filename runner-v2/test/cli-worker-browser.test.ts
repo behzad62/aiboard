@@ -168,7 +168,11 @@ async function fixture(h: Harness, browser: "chromium" | null, onClose: (close: 
   });
   // The host too: its Job host and fact probe keep pipes open (cli-worker-runtime-runs.test.ts says why).
   onClose(async () => { try { await run.close(); } finally { await host.close(); } });
-  let hostFacts: CliWorkerHostFacts = { platform: process.platform, isRoot: false };
+  let hostFacts: CliWorkerHostFacts = {
+    platform: process.platform,
+    isRoot: false,
+    ...(process.platform === "linux" ? { linuxCgroupContainment: "verified" as const } : {}),
+  };
   if (ON_WINDOWS) {
     const facts = await host.windowsProcessFacts?.();
     assert.deepEqual(facts, WINDOWS_HOST_FACTS, "the injected facts reach the launches");

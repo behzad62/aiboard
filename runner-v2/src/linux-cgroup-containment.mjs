@@ -149,6 +149,10 @@ export function signalLinuxCgroup(cgroupPath, expectedIno, action, options = {})
   if (!dir || typeof expectedIno !== "string" || !/^\d+$/.test(expectedIno)) {
     return { state: "outcome_unknown" };
   }
+  const scopeName = posix.basename(dir);
+  if (!scopeName.endsWith(".scope") || !LINUX_CGROUP_UNIT_PATTERN.test(scopeName.slice(0, -".scope".length))) {
+    return { state: "identity_mismatch" };
+  }
   if (!["interrupt", "terminate", "force_terminate"].includes(action)) {
     return { state: "outcome_unknown" };
   }
@@ -182,9 +186,14 @@ export function signalLinuxCgroup(cgroupPath, expectedIno, action, options = {})
   }
   const excludePid = options.excludePid;
   const killFn = options.kill ?? process.kill;
+  let sawUnknown = false;
   for (const pid of pids) {
     if (pid === excludePid) continue;
     const live = readLinuxProcessCgroupPath(pid);
+    if (live.state === "unknown") {
+      sawUnknown = true;
+      continue;
+    }
     if (live.state !== "present") continue;
     if (live.path !== cgroupPath && !live.path.startsWith(`${cgroupPath}/`)) continue;
     try {
@@ -193,7 +202,7 @@ export function signalLinuxCgroup(cgroupPath, expectedIno, action, options = {})
       if (error?.code !== "ESRCH") return { state: "outcome_unknown" };
     }
   }
-  return { state: "signalled" };
+  return sawUnknown ? { state: "outcome_unknown" } : { state: "signalled" };
 }
 
 /** Reads total cgroup CPU usage in milliseconds from `cpu.stat` after verifying `expectedIno`. */
@@ -258,7 +267,7 @@ export function createLinuxCgroupCpuSampler({
 /** Finds an executable `systemd-run` binary on fixed paths or absolute entries of `PATH`. */
 export function resolveSystemdRunExecutable(env) {
   const candidates = [...LINUX_CGROUP_SYSTEMD_RUN_FIXED_PATHS];
-  const pathValue = env?.PATH ?? process.env.PATH ?? "";
+  const pathValue = env ? (env.PATH ?? "") : (process.env.PATH ?? "");
   for (const entry of String(pathValue).split(":")) {
     if (!entry || !posix.isAbsolute(entry)) continue;
     candidates.push(posix.join(entry, "systemd-run"));
@@ -280,16 +289,16 @@ export function resolveSystemdRunExecutable(env) {
 }
 
 /**
- * Adds systemd user-manager connection variables strictly for the `systemd-run` launcher process.
- * Does not mutate `childEnv`; the workload itself always receives untouched `config.environment`.
+ * Builds the minimal systemd user-manager environment strictly for the `systemd-run` launcher process.
+ * Never receives or forwards workload `config.environment` variables (the workload itself runs with
+ * untouched `config.environment` from `portable-process-child.mjs`).
  */
-export function systemdRunSpawnEnvironment(childEnv, hostEnv = process.env) {
-  const env = { ...childEnv };
-  for (const key of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]) {
-    if (typeof env[key] === "string" && env[key].length > 0) continue;
-    const hostValue = hostEnv?.[key];
-    if (typeof hostValue === "string" && hostValue.length > 0) env[key] = hostValue;
-  }
+export function systemdRunSpawnEnvironment(hostEnv) {
+  const env = {};
+  const xdg = hostEnv ? hostEnv.XDG_RUNTIME_DIR : process.env.XDG_RUNTIME_DIR;
+  const dbus = hostEnv ? hostEnv.DBUS_SESSION_BUS_ADDRESS : process.env.DBUS_SESSION_BUS_ADDRESS;
+  if (typeof xdg === "string" && xdg.length > 0) env.XDG_RUNTIME_DIR = xdg;
+  if (typeof dbus === "string" && dbus.length > 0) env.DBUS_SESSION_BUS_ADDRESS = dbus;
   return env;
 }
 
@@ -303,12 +312,12 @@ export function systemdRunSpawnEnvironment(childEnv, hostEnv = process.env) {
 export async function probeLinuxCgroupContainment(options = {}) {
   if (process.platform !== "linux") return "unavailable";
   if (!existsSync(posix.join(CGROUP_ROOT, "cgroup.controllers"))) return "unavailable";
-  const hostEnv = options.environment ?? process.env;
-  const systemdRun = resolveSystemdRunExecutable(hostEnv);
+  const systemdRun = resolveSystemdRunExecutable(options.environment);
   if (!systemdRun) return "unavailable";
   const timeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
     : LINUX_CGROUP_PROBE_DEFAULT_TIMEOUT_MS;
+  const probeDeadline = Date.now() + timeoutMs;
   const unit = `aiboard-probe-${randomBytes(8).toString("hex")}`;
   const probeScript = [
     "const { spawn } = require('node:child_process');",
@@ -336,7 +345,7 @@ export async function probeLinuxCgroupContainment(options = {}) {
       ["--user", "--scope", `--unit=${unit}`, "--collect", "--quiet", "--", process.execPath, "-e", probeScript],
       {
         detached: true,
-        env: systemdRunSpawnEnvironment({}, hostEnv),
+        env: systemdRunSpawnEnvironment(options.environment),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -363,8 +372,8 @@ export async function probeLinuxCgroupContainment(options = {}) {
     const killed = signalLinuxCgroup(cgroupPath, cgroupIno, "force_terminate");
     if (killed.state !== "signalled") return "unavailable";
 
-    const emptyDeadline = Math.min(Date.now() + LINUX_CGROUP_PROBE_EMPTY_WAIT_MS, Date.now() + timeoutMs);
-    while (Date.now() < emptyDeadline) {
+    const emptyDeadline = Math.min(Date.now() + LINUX_CGROUP_PROBE_EMPTY_WAIT_MS, probeDeadline);
+    while (!timedOut && Date.now() < emptyDeadline) {
       const after = inspectLinuxCgroup(cgroupPath, cgroupIno);
       if (isLinuxCgroupEmpty(after) && !isLinuxPidAliveNonZombie(probePid) && !isLinuxPidAliveNonZombie(grandchildPid)) {
         return "verified";

@@ -196,12 +196,16 @@ describe("CW5 loop: runs over time and the managed launcher", { concurrency: CLI
     const launcher = createManagedCliProcessLauncher({ managedProcesses: run.managedProcesses, executionGrants: run.executionGrants, permissionProfile: "full" });
     const facts = windows ? await managedHost.windowsProcessFacts?.() : undefined;
     const linuxCgroupContainment = process.platform === "linux" ? await managedHost.linuxCgroupContainment?.() : undefined;
-    const host: CliWorkerHostFacts = windows
-      ? { ...WINDOWS, jobContainment: facts?.jobContainment ?? "unavailable" }
-      : { platform: process.platform, isRoot: false, ...(linuxCgroupContainment ? { linuxCgroupContainment } : {}) };
-    assert.equal(facts?.jobContainment, windows ? "verified" : undefined, "the injected facts reach the launch");
     // On macOS a CLI worker is refused (CLI_WORKER_PLATFORM_REFUSALS); lift only there (and on Linux hosts without cgroup v2).
     const liftRefusal = !windows && !(process.platform === "linux" && linuxCgroupContainment === "verified");
+    const host: CliWorkerHostFacts = windows
+      ? { ...WINDOWS, jobContainment: facts?.jobContainment ?? "unavailable" }
+      : {
+          platform: process.platform,
+          isRoot: false,
+          ...(process.platform === "linux" ? { linuxCgroupContainment: liftRefusal ? "verified" : linuxCgroupContainment } : {}),
+        };
+    assert.equal(facts?.jobContainment, windows ? "verified" : undefined, "the injected facts reach the launch");
     const result = await runCliWorkerAttempt(h.deps(launcher, { rerunChecks: h.rerun, host, ...(liftRefusal ? { platformRefusal: () => undefined } : {}) }), h.input());
     assert.equal(result.type, "submitted", JSON.stringify(result));
     const ran = JSON.parse(readFileSync(record, "utf8")) as FakeCliRecord;

@@ -1239,9 +1239,12 @@ export class NativeBuildFactory {
       });
       await windowsPortableBackend.prepareInspection(Date.now() + 30_000);
     }
+    const linuxCgroupHostEnvironment = process.platform === "linux"
+      ? (this.options.executionHost?.filteredEnvironmentSource() ?? snapshotNativeBuildAmbientEnvironment())
+      : undefined;
     const linuxCgroupContainment = process.platform === "linux"
       ? await (this.linuxCgroupContainmentPromise ??= probeLinuxCgroupContainment({
-          environment: this.options.executionHost?.filteredEnvironmentSource() ?? snapshotNativeBuildAmbientEnvironment(),
+          environment: linuxCgroupHostEnvironment,
         }))
       : "unavailable";
     const processBackends = process.platform === "win32"
@@ -1271,6 +1274,7 @@ export class NativeBuildFactory {
             backend: createLinuxCgroupProcessBackend({
               stateDirectory: join(runRoot, "process-backend"),
               linuxCgroupContainment,
+              hostEnvironment: linuxCgroupHostEnvironment,
             }),
           }] : []),
           {

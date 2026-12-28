@@ -57,7 +57,7 @@ for (const path of ["applied", "retired as stale"] as const) {
       vm.runInContext(`
         const STATE_PUBLICATION_MAX_RETRY_MS = 15000, ATOMIC_REPLACEMENT_INITIAL_RETRY_MS = 1000;
         let revision = 0, lastPublishedSignature, lastPublishedStatus, handledControl = 0;
-        let posixSupervisorBirth = "supervisor-birth", posixWorkloadGroup = { groupId: 9, leaderPid: 9, leaderBirth: "b" };
+        let posixSupervisorBirth = "supervisor-birth", posixWorkloadGroup = { groupId: 9, leaderPid: 9, leaderBirth: "b" }, posixWorkloadCgroup = null;
         let posixWorkloadRetirement = { state: "active" }, launchEffect = "started", targetExitCode = 0, targetSignal = null, posixTerminalError = null;
         ${extractFunction(supervisorSource, "replaceAtomic")}
         ${extractFunction(supervisorSource, "publish")}

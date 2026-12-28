@@ -25,6 +25,7 @@ import {
   isLinuxCgroupEmpty,
   resolveSystemdRunExecutable,
   signalLinuxCgroup,
+  systemdRunSpawnEnvironment,
   type LinuxWorkloadCgroupIdentity,
 } from "./linux-cgroup-containment.mjs";
 import { PortableOutputRetirementBlockedError, runPortableFenceSnapshot } from "./portable-process-protocol.mjs";
@@ -70,6 +71,8 @@ export interface NativeOwnedProcessBackendOptions {
   readonly capabilities: ExecutionSafetyCapabilities;
   readonly containment?: "process_group" | "linux_cgroup_v2";
   readonly systemdRunPath?: string;
+  /** Trusted Runner host environment used only to resolve `systemd-run` and its user-bus connection variables. */
+  readonly hostEnvironment?: Readonly<Record<string, string | undefined>>;
   readonly operations?: NativeProcessOperations;
   readonly replayCapacityChunks?: number;
   readonly replayCapacityBytes?: number;
@@ -272,16 +275,24 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
           ...(this.inspectionOwner ? { windowsBirthAssembly: this.inspectionOwner.assembly() } : {}),
         }
       : {};
-    let linuxCgroupConfig: Readonly<{ containment: "linux_cgroup_v2"; systemdRunPath: string }> | undefined;
+    let linuxCgroupConfig: Readonly<{
+      containment: "linux_cgroup_v2";
+      systemdRunPath: string;
+      systemdRunEnvironment: Readonly<Record<string, string>>;
+    }> | undefined;
     if (this.options.containment === "linux_cgroup_v2") {
       if (this.options.platform !== "posix" || process.platform !== "linux") {
         throw new Error("Linux cgroup v2 containment is available only on Linux.");
       }
-      const systemdRunPath = this.options.systemdRunPath ?? resolveSystemdRunExecutable(request.environment);
+      const systemdRunPath = this.options.systemdRunPath ?? resolveSystemdRunExecutable(this.options.hostEnvironment);
       if (!systemdRunPath) {
         throw new Error("Linux cgroup v2 containment requires systemd-run.");
       }
-      linuxCgroupConfig = { containment: "linux_cgroup_v2", systemdRunPath };
+      linuxCgroupConfig = {
+        containment: "linux_cgroup_v2",
+        systemdRunPath,
+        systemdRunEnvironment: systemdRunSpawnEnvironment(this.options.hostEnvironment),
+      };
     }
     const encoded = Buffer.from(JSON.stringify({
       nonce,

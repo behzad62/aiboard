@@ -55,9 +55,8 @@ export function resolveSystemdRunExecutable(
   env?: Readonly<Record<string, string | undefined>>,
 ): string | undefined;
 export function systemdRunSpawnEnvironment(
-  childEnv: Readonly<Record<string, string | undefined>>,
   hostEnv?: Readonly<Record<string, string | undefined>>,
-): Record<string, string | undefined>;
+): Record<string, string>;
 export function probeLinuxCgroupContainment(options?: {
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly timeoutMs?: number;

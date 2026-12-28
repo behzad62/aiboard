@@ -230,7 +230,7 @@ child = config.platform === "windows"
       ], {
         detached: true,
         cwd: config.workingDirectory,
-        env: systemdRunSpawnEnvironment(config.environment),
+        env: systemdRunSpawnEnvironment(config.systemdRunEnvironment),
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       }))

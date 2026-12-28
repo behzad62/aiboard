@@ -1560,6 +1560,7 @@ async function createPosixBackends(input: CreateRunBindingInput, runRoot: string
       backend: createLinuxCgroupProcessBackend({
         stateDirectory: join(runRoot, "process-backend"),
         linuxCgroupContainment,
+        hostEnvironment: input.ambientEnvironment,
       }),
     }] : []),
     {

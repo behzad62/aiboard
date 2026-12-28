@@ -11,6 +11,8 @@ import {
   parseLinuxProcCgroupPath,
   probeLinuxCgroupContainment,
   resolveLinuxCgroupDirectory,
+  signalLinuxCgroup,
+  systemdRunSpawnEnvironment,
 } from "../src/linux-cgroup-containment.mjs";
 import { createLinuxCgroupProcessBackend } from "../src/linux-cgroup-process-backend.js";
 import { createExecutionHost } from "../src/execution-host.js";
@@ -61,7 +63,7 @@ async function waitForPidFile(marker: string): Promise<number> {
       const pid = Number(readFileSync(marker, "utf8").trim());
       if (Number.isSafeInteger(pid) && pid > 0) return pid;
     }
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${marker}; dbg=${existsSync(marker + ".dbg") ? JSON.stringify(readFileSync(marker + ".dbg", "utf8")) : "NO_DBG"}`);
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${marker}`);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
@@ -95,6 +97,28 @@ test("linux cgroup helpers strictly validate paths, units, and emptiness", () =>
   assert.equal(isLinuxCgroupEmpty({ state: "present", ino: "1", populated: false, pids: [], hasSubcgroups: true }), false);
   assert.equal(isLinuxCgroupEmpty({ state: "unknown" }), false);
   assert.equal(isLinuxCgroupEmpty({ state: "identity_mismatch" }), false);
+
+  assert.deepEqual(
+    signalLinuxCgroup("/user.slice/user-1000.slice/session-1.scope", "1", "force_terminate"),
+    { state: "identity_mismatch" },
+  );
+  assert.deepEqual(
+    signalLinuxCgroup("/user.slice/aiboard-other-0123456789abcdef.scope", "1", "force_terminate"),
+    { state: "identity_mismatch" },
+  );
+  assert.deepEqual(
+    systemdRunSpawnEnvironment({
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      LD_PRELOAD: "/tmp/evil.so",
+      NODE_OPTIONS: "--require=/tmp/evil.js",
+      PATH: "/tmp/evil",
+    }),
+    {
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+    },
+  );
 });
 
 test("LinuxCgroupProcessBackend.probe() refuses when containment is not verified", async () => {
