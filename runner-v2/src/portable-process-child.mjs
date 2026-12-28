@@ -7,6 +7,7 @@ import {
   isExactPosixAnchorRelease,
   parsePosixBootstrapGo,
 } from "./portable-process-posix-control.mjs";
+import { assertCgroupMatchesUnit, readLinuxProcessCgroupPath } from "./linux-cgroup-containment.mjs";
 import { runPortableFenceEffectSync } from "./portable-process-protocol.mjs";
 
 const config = JSON.parse(Buffer.from(process.argv[2] ?? "", "base64url").toString("utf8"));
@@ -35,11 +36,25 @@ function runPosixBootstrap() {
     leaderPid: process.pid,
     leaderBirth: identity.value.birth,
   };
+  let workloadCgroup;
+  if (config.containment === "linux_cgroup_v2") {
+    const cg = readLinuxProcessCgroupPath(process.pid);
+    if (cg.state !== "present" || !assertCgroupMatchesUnit(cg.path, config.cgroupUnit)) {
+      publishPosixStatus({
+        status: "error",
+        error: "POSIX bootstrap process is not inside its expected Linux cgroup v2 scope.",
+        workloadGroup,
+      });
+      process.exit(1);
+    }
+    workloadCgroup = { unit: config.cgroupUnit, path: cg.path };
+  }
   const expectedSupervisor = configuredPosixSupervisorAuthority();
   publishAtomic(config.preparedPath, {
     protocol: "aiboard-portable-process/v2-posix-prepared",
     nonce: config.nonce,
     ...workloadGroup,
+    ...(workloadCgroup ? { workloadCgroup } : {}),
   });
   publishPosixStatus({ status: "prepared", workloadGroup });
   process.on("SIGTERM", () => {});

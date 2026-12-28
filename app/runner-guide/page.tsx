@@ -248,13 +248,15 @@ aiboard models disable <provider:model>`}
           that CLI&apos;s workers cool down together, and a passing Test ends the cooldown.
         </p>
         <p className="text-sm text-muted-foreground">
-          CLI workers run on Windows only for now, and only where Windows passes the Runner&apos;s Job check; Settings
-          says when it doesn&apos;t. On Linux and macOS, every CLI worker is refused:
+          CLI workers run on Windows (where Windows passes the Runner&apos;s Job check) and on Linux (where the host
+          passes the Runner&apos;s cgroup v2 check using <code>systemd-run --user --scope</code> and{" "}
+          <code>cgroup.kill</code>); Settings says when a host doesn&apos;t pass. macOS and Linux hosts without
+          delegated cgroup v2 refuse CLI workers:
         </p>
         <ul className="list-disc space-y-1 pl-6 text-sm text-muted-foreground">
           <li>
-            on Linux, Claude Code and Codex run commands outside the process group the Runner can stop, and agy
-            wasn&apos;t measured;
+            on Linux without verified cgroup v2 containment, detached commands leave the process group the Runner can
+            stop;
           </li>
           <li>macOS wasn&apos;t measured.</li>
         </ul>

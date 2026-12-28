@@ -157,9 +157,9 @@ test("a client finds a line in a huge command's output without reading it or run
     const stopped = await call("process_signal", { processId: managed, signal: "SIGTERM" });
     assert.equal(stopped.content.length, 1);
     assert.equal(metadata(stopped).status, "stopped");
-    // A verified stop says what its backend's scope proves: the whole tree under a Job, only the group on POSIX.
+    // A verified stop says what its backend's scope proves: the whole tree under a contained workload (Windows Job / Linux cgroup v2), only the group otherwise.
     const confirmed = String(metadata(stopped).confirmed);
-    if (process.platform === "win32") assert.ok([CONTAINED_STOP_CONFIRMATION, PROCESS_GROUP_STOP_CONFIRMATION].includes(confirmed), confirmed);
+    if (process.platform === "win32" || process.platform === "linux") assert.ok([CONTAINED_STOP_CONFIRMATION, PROCESS_GROUP_STOP_CONFIRMATION].includes(confirmed), confirmed);
     else assert.equal(confirmed, PROCESS_GROUP_STOP_CONFIRMATION, "a POSIX group stop never claims the whole tree");
     assert.equal(stopped.content[0]!.type, "json");
     const after = metadata(await call("process_read_output", { processId: managed, search: { pattern: "got hi" } }));

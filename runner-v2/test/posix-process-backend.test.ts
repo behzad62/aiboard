@@ -1439,6 +1439,7 @@ test("C4 POSIX tick preserves the bootstrap identity error when workload capture
   const publications: Array<{ status: string; error?: string | null }> = [];
   const bootstrapError = "POSIX detached bootstrap identity could not be independently re-attested before go.";
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array, Error, JSON, Number, PortableAuthorityUnavailableError: Error,
     config: { directory: "root", nonce: "bootstrap-error", platform: "posix" },
     child: { pid: 9002, stdout: {}, stderr: {} },
@@ -1993,6 +1994,7 @@ test("C4 POSIX supervisor retries transient inner anchor inspection before go", 
   const writes: Array<{ path: string; value: unknown }> = [];
   let anchorChecks = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Atomics, Date, Error, JSON, Number, Int32Array, SharedArrayBuffer, PortableAuthorityUnavailableError: Error,
     child: { pid: workloadGroup.leaderPid }, childGoPath: "root/child-go.json", childPreparedPath: "root/child-prepared.json",
     config: { directory: "root", nonce, platform: "posix" }, fencePath: "root/fence.json", join, lockHolderPath: "root/lock-holder.json",
@@ -2028,6 +2030,7 @@ test("C4 POSIX supervisor does not publish go when the fenced publication is int
   const publications: Array<{ status: string; error?: string }> = [];
   const writes: Array<{ path: string; value: unknown }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error,
     JSON,
     Number,
@@ -2076,6 +2079,7 @@ test("C4 POSIX supervisor preserves its witness and reports outcome_unknown afte
   const signals: Array<{ groupId: number; action: string }> = [];
   let controlPresent = true;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     Error,
     JSON,
@@ -2127,6 +2131,7 @@ test("C4 POSIX supervisor reattests inside the fenced effect before a group sign
   let controlPresent = true;
   let reattestations = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     Error,
     JSON,
@@ -2181,6 +2186,7 @@ test("C4 POSIX supervisor consumes an inner-fence identity mismatch without sign
   const signals: Array<{ groupId: number; action: string }> = [];
   let reattestations = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error, JSON, Number, Symbol, PortableAuthorityUnavailableError: Error,
     config: { directory: "root", nonce: request.nonce, platform: "posix" },
     controlPath: "root/control.json", fencePath: "root/fence.json", lockHolderPath: "root/lock-holder.json",
@@ -2311,6 +2317,7 @@ test("C4 POSIX producer keeps the real channel unsettled until closed pipes drai
   const supervisorSource = readFileSync(new URL("../src/portable-process-supervisor.mjs", import.meta.url), "utf8");
   let exits = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     Buffer,
     Date,
@@ -2469,6 +2476,7 @@ test("C4 POSIX producer drains a closed unread tail after backpressure before te
   const supervisorSource = readFileSync(new URL("../src/portable-process-supervisor.mjs", import.meta.url), "utf8");
   let exits = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     Buffer,
     Date,
@@ -2673,6 +2681,7 @@ test("C4 POSIX supervisor retires forced workload causally and waits for output 
   let exits = 0;
   let intervalsCleared = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } },
     Error,
@@ -2802,6 +2811,7 @@ test("C4 POSIX supervisor releases an exact lone anchor only after executable ex
   let intervalsCleared = 0;
   let receiptPromotionAttempts = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } },
     Error,
@@ -2905,6 +2915,7 @@ test("C4 POSIX supervisor releases an exact lone anchor only after executable ex
   const expectedSupervisor = { supervisorPid: 9001, supervisorBirth: "supervisor-birth" } as const;
   const childSource = readFileSync(new URL("../src/portable-process-child.mjs", import.meta.url), "utf8");
   const childContext = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error,
     JSON,
     config: {
@@ -2973,6 +2984,7 @@ test("C4 POSIX tick keeps an exact in-flight release running when the leader dis
   const workloadGroup = { groupId: 9002, leaderPid: 9002, leaderBirth: "anchor-birth" } as const;
   const publications: Array<{ status: string; error?: string }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error, JSON, Number, PortableAuthorityUnavailableError: Error,
     child: { stdout: {}, stderr: {} },
     config: { directory: "root", nonce: "ubuntu-release-race", platform: "posix" },
@@ -3023,6 +3035,7 @@ test("C4 POSIX tick waits for the pending exit after an exact consumed release r
   } as const;
   const publications: Array<{ status: string; error?: string }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error, JSON, Number, PortableAuthorityUnavailableError: Error,
     child: { stdout: {}, stderr: {} },
     config: { directory: "root", nonce: "ubuntu-release-receipt", platform: "posix" },
@@ -3064,6 +3077,7 @@ test("C4 POSIX tick still fails closed for identity mismatch, foreign fence, and
   function tickWith(overrides: Record<string, unknown>) {
     const publications: Array<{ status: string; error?: string }> = [];
     const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
       Error, JSON, Number, PortableAuthorityUnavailableError: Error,
       child: { stdout: {}, stderr: {} },
       config: { directory: "root", nonce: "ubuntu-release-negatives", platform: "posix" },
@@ -3137,6 +3151,7 @@ test("C4 POSIX supervisor refuses anchor release when membership changes inside 
   const publications: Array<{ status: string; error?: string }> = [];
   let reattestations = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } },
     Error,
     JSON,
@@ -3217,6 +3232,7 @@ test("C4 POSIX supervisor retries transient inner anchor inspection while publis
   const publications: Array<{ status: string; error?: string }> = [];
   let reattestations = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } },
     Error, JSON, Number, PortableAuthorityUnavailableError: Error,
     anchorReleasePath: "root/anchor-release.json", channelAckDirectory: "root/channel/ack", channelDirectory: "root/channel", channelOutputDirectory: "root/channel/output",
@@ -3268,6 +3284,7 @@ test("C4 POSIX supervisor retries transient coordination while publishing anchor
   const publications: Array<{ status: string; error?: string }> = [];
   let fenceEffects = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } }, Error, JSON, Number, PortableAuthorityUnavailableError: Error,
     anchorReleasePath: "root/anchor-release.json", channelAckDirectory: "root/channel/ack", channelDirectory: "root/channel", channelOutputDirectory: "root/channel/output",
     config: { directory: "root", nonce, platform: "posix" }, fencePath: "root/fence.json", lockHolderPath: "root/lock-holder.json", join,
@@ -3308,6 +3325,7 @@ test("C4 POSIX supervisor replaces an unconsumed anchor release marker after a h
   const publications: Array<{ status: string; error?: string }> = [];
   const takeoverFence = { ownerId: "takeover", fencingToken: 2 } as const;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     Error,
     JSON,
@@ -3389,6 +3407,7 @@ test("C4 POSIX supervisor retains authority when an anchor exits before reportin
   const publications: Array<{ status: string; error?: string }> = [];
   let members = [workloadGroup.leaderPid];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     Error,
     JSON,
@@ -3497,6 +3516,7 @@ test("C4 POSIX supervisor rejects mismatched released records and non-clean anch
     const publications: Array<{ status: string; error?: string }> = [];
     let exits = 0;
     const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
       Error,
       JSON,
       Number,
@@ -3592,6 +3612,7 @@ test("C4 POSIX supervisor retains uncertain authority when a forced anchor exits
   const publications: Array<{ status: string; error?: string }> = [];
   let exits = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } },
     Error,
     JSON,
@@ -3650,6 +3671,7 @@ test("C4 POSIX supervisor keeps its anchor through graceful control before one e
   const writes: Array<{ path: string; value: unknown }> = [];
   const publications: Array<{ status: string; error?: string }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Array,
     child: { stdout: { readableLength: 0 }, stderr: { readableLength: 0 } },
     Error,
@@ -3753,6 +3775,7 @@ test("C4 POSIX force after authenticated anchor exit refuses a numeric group tha
   const signals: Array<[number, NodeJS.Signals]> = [];
   const publications: Array<{ status: string; error?: string }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error,
     JSON,
     Number,
@@ -3809,6 +3832,7 @@ test("C4 POSIX force after authenticated anchor exit retries an unprovable inspe
   const publications: Array<{ status: string; error?: string }> = [];
   let descendantInspections = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error,
     JSON,
     Number,
@@ -3884,6 +3908,7 @@ test("C4 POSIX post-anchor graceful control cannot block retirement or terminal 
   let exits = 0;
   const publications: Array<{ status: string; error?: string }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Date, Error, JSON, Number, Symbol, PortableAuthorityUnavailableError: Error,
     config: { directory: "root", nonce: request.nonce, platform: "posix" },
     controlPath: "root/control.json", fencePath: "root/fence.json", lockHolderPath: "root/lock-holder.json",
@@ -3932,6 +3957,7 @@ test("C4 POSIX bounds retry of one exact unavailable control inspection", () => 
   const request = { nonce: "bounded-inspection", ownerId: "owner", fencingToken: 1, sequence: 1, action: "force_terminate" } as const;
   let inspections = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error, JSON, Number, Symbol, PortableAuthorityUnavailableError: Error,
     config: { directory: "root", nonce: request.nonce, platform: "posix" },
     controlPath: "root/control.json", fencePath: "root/fence.json", lockHolderPath: "root/lock-holder.json",
@@ -3965,6 +3991,7 @@ test("C4 POSIX post-anchor force keeps the request retryable when the inner fenc
   const publications: Array<{ status: string; error?: string }> = [];
   let descendantAttestations = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error, JSON, Number, PortableAuthorityUnavailableError: Error,
     config: { directory: "root", nonce: request.nonce, platform: "posix" },
     controlPath: "root/control.json", fencePath: "root/fence.json", lockHolderPath: "root/lock-holder.json",
@@ -4015,6 +4042,7 @@ test("C4 POSIX force after authenticated anchor exit signals only a re-attested 
   const publications: Array<{ status: string; error?: string }> = [];
   let descendantAttestations = 0;
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error,
     JSON,
     Number,
@@ -4072,6 +4100,7 @@ test("C4 POSIX force after authenticated anchor exit does not signal an empty re
   const signals: Array<[number, NodeJS.Signals]> = [];
   const publications: Array<{ status: string; error?: string }> = [];
   const context = vm.createContext({
+    posixCgroupUnit: null, posixWorkloadCgroup: null,
     Error,
     JSON,
     Number,

@@ -428,6 +428,7 @@ export async function startRunner(argv: readonly string[] = process.argv.slice(2
       ...(homeLocation ? { home: homeLocation } : {}),
       windowsBatchArgv: async () => (await executionHost.windowsProcessFacts?.())?.windowsBatchArgv,
       windowsJobContainment: async () => (await executionHost.windowsProcessFacts?.())?.jobContainment,
+      linuxCgroupContainment: async () => await executionHost.linuxCgroupContainment?.(),
     });
     resources.cliWorkers = cliWorkerDetection;
     const buildFactory = new NativeBuildFactory({

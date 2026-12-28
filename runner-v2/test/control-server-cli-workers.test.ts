@@ -54,6 +54,8 @@ interface FixtureOptions {
   batch?: ProcessHostSemanticFact | "absent";
   /** The host's Job containment fact, the same way. Default "verified". */
   jobContainment?: ProcessHostSemanticFact | "absent";
+  /** The host's Linux cgroup v2 containment fact, the same way. Default "verified". */
+  linuxCgroupContainment?: ProcessHostSemanticFact | "absent";
   state?: string;
   found?: Partial<Record<string, string>>;
   absent?: string[];
@@ -93,6 +95,7 @@ async function fixture(options: FixtureOptions = {}): Promise<Fixture> {
     const now = { value: options.now ?? Date.parse("2026-11-18T00:00:00.000Z") };
     const batch = options.batch ?? "verified";
     const job = options.jobContainment ?? "verified";
+    const linuxCgroup = options.linuxCgroupContainment ?? "verified";
     const detection = new CliWorkerDetection({
       stateDirectory: state,
       processes,
@@ -100,6 +103,7 @@ async function fixture(options: FixtureOptions = {}): Promise<Fixture> {
       home: location,
       windowsBatchArgv: async () => (batch === "absent" ? undefined : batch),
       windowsJobContainment: async () => (job === "absent" ? undefined : job),
+      linuxCgroupContainment: async () => (linuxCgroup === "absent" ? undefined : linuxCgroup),
       platform: options.platform ?? "win32",
       isRoot: () => options.isRoot ?? false,
       now: () => now.value,
@@ -236,24 +240,52 @@ function assertNoCanary(f: Fixture, label: string): void {
 // ---------------------------------------------------------------------------------------------------------------
 // The free checks
 
-test("on Linux and macOS every CLI is refused with its reason, and nothing is looked up or launched", async () => {
-  for (const platform of ["linux", "darwin"] as const) {
-    const f = await fixture({ platform });
+test("on macOS every CLI is refused with its reason, and nothing is looked up or launched", async () => {
+  const f = await fixture({ platform: "darwin" });
+  try {
+    const { status, body } = await f.call("/v2/cli-workers");
+    assert.equal(status, 200);
+    assert.equal(body.platform, "darwin");
+    for (const providerId of ["codex-cli", "claude-code", "agy"] as const) {
+      const check = worker(body, providerId);
+      assert.equal(check.status, "refused", `${providerId} on darwin`);
+      assert.equal(check.code, "platform_refused");
+      assert.match(check.reason!, /not available on macOS/);
+      assert.equal(check.executable, undefined, "a refused CLI is not even looked up");
+    }
+    assert.equal(f.processes.opens.length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("on Linux a CLI runs only with verified cgroup v2 containment: otherwise it is unavailable with 409 on test", async () => {
+  for (const linuxCgroupContainment of ["unavailable", "partial", "absent"] as const) {
+    const f = await fixture({ platform: "linux", linuxCgroupContainment, scenarios: (s) => ({ [CLAUDE]: claudeScenario(s), [AGY]: agyScenario(s) }) });
     try {
-      const { status, body } = await f.call("/v2/cli-workers");
-      assert.equal(status, 200);
-      assert.equal(body.platform, platform);
-      for (const providerId of ["codex-cli", "claude-code", "agy"] as const) {
+      const { body } = await f.call("/v2/cli-workers");
+      for (const providerId of ["claude-code", "agy"] as const) {
         const check = worker(body, providerId);
-        assert.equal(check.status, "refused", `${providerId} on ${platform}`);
-        assert.equal(check.code, "platform_refused");
-        assert.match(check.reason!, platform === "linux" ? /not available on Linux/ : /not available on macOS/);
-        assert.equal(check.executable, undefined, "a refused CLI is not even looked up");
+        assert.equal(check.status, "unavailable", `${linuxCgroupContainment} ${providerId}`);
+        assert.equal(check.code, "cgroup_containment_unavailable");
+        assert.match(check.reason!, /cgroup v2 containment check/);
+        assert.equal(check.failure?.kind, "provider_unavailable");
       }
-      assert.equal(f.processes.opens.length, 0);
+      const tested = await f.call("/v2/cli-workers/claude-code/test", { method: "POST", body: { model: null } });
+      assert.equal(tested.status, 409, JSON.stringify(tested.body));
+      assert.equal(tested.body.code, "cgroup_containment_unavailable");
+      assert.equal(f.processes.opens.length, 0, `${linuxCgroupContainment}: nothing was launched`);
     } finally {
       await f.close();
     }
+  }
+  const ok = await fixture({ platform: "linux", linuxCgroupContainment: "verified", scenarios: (s) => ({ [CLAUDE]: claudeScenario(s), [AGY]: agyScenario(s) }) });
+  try {
+    const { body } = await ok.call("/v2/cli-workers");
+    assert.equal(worker(body, "claude-code").status, "ready");
+    assert.equal(worker(body, "agy").status, "ready");
+  } finally {
+    await ok.close();
   }
 });
 
@@ -581,10 +613,10 @@ test("on Windows a CLI runs only under a verified Job: otherwise it is unavailab
       await f.close();
     }
   }
-  // The rule is Windows': a POSIX host has no Job fact, and its CLIs are refused for the OS anyway (v1).
-  const g = await fixture({ platform: "linux", jobContainment: "absent" });
+  // The Job rule is Windows': a Linux host without cgroup v2 reports cgroup_containment_unavailable instead.
+  const g = await fixture({ platform: "linux", jobContainment: "absent", linuxCgroupContainment: "absent" });
   try {
-    assert.equal(worker((await g.call("/v2/cli-workers")).body, "claude-code").code, "platform_refused");
+    assert.equal(worker((await g.call("/v2/cli-workers")).body, "claude-code").code, "cgroup_containment_unavailable");
   } finally {
     await g.close();
   }
@@ -887,12 +919,12 @@ test("a passing test whose cooldown end fails still answers 200 with the saved r
 });
 
 test("a refused CLI is not tested: 409 with its reason, nothing launched or saved; bodies are checked", async () => {
-  const f = await fixture({ platform: "linux" });
+  const f = await fixture({ platform: "darwin" });
   try {
     const { status, body } = await f.call("/v2/cli-workers/claude-code/test", { method: "POST", body: { model: null } });
     assert.equal(status, 409);
     assert.equal(body.code, "platform_refused");
-    assert.match(body.error as string, /not available on Linux/);
+    assert.match(body.error as string, /not available on macOS/);
     assert.equal(f.processes.opens.length, 0);
     assert.equal(await lastTest(f, "claude-code"), undefined);
     assert.equal((await f.call("/v2/cli-workers/codex-cli/test", { method: "POST", body: { model: "gpt 5" } })).status, 400);

@@ -289,6 +289,8 @@ import {
   createProcessBackendRegistry,
 } from "./process-backend.js";
 import { createPosixProcessBackend } from "./posix-process-backend.js";
+import { createLinuxCgroupProcessBackend, LINUX_CGROUP_BACKEND_ID } from "./linux-cgroup-process-backend.js";
+import { probeLinuxCgroupContainment } from "./linux-cgroup-containment.mjs";
 import { probeProcessHostSemantics, selectWindowsProcessBackendKinds, type ProcessHostSemanticFacts } from "./process-host-semantic-probes.js";
 import { createWindowsProcessBackend, WindowsJobObjectProcessBackend } from "./windows-process-backend.js";
 import { NativeOwnedProcessBackend } from "./native-process-backend.js";
@@ -442,8 +444,12 @@ export interface NativeBuildFactoryOptions {
    * planning and after each resume. Absent, a crew's CLIs are recorded as `unchecked`.
    */
   cliWorkerFreeChecks?: CliWorkerFreeChecks;
-  /** Test seam for the CLI crew rules: the OS, root, and the Windows batch-argv and Job facts. Live callers leave it undefined. */
-  cliWorkerHost?: CliCrewHost & { windowsBatchArgv?: ProcessHostSemanticFact; jobContainment?: ProcessHostSemanticFact };
+  /** Test seam for the CLI crew rules: the OS, root, the Windows batch-argv and Job facts, and Linux cgroup containment. Live callers leave it undefined. */
+  cliWorkerHost?: CliCrewHost & {
+    windowsBatchArgv?: ProcessHostSemanticFact;
+    jobContainment?: ProcessHostSemanticFact;
+    linuxCgroupContainment?: ProcessHostSemanticFact;
+  };
   /**
    * CW5: the home's `cliWorkers` section (§3.3), read when a CLI attempt starts: each CLI's `executablePath` and
    * `maxMinutesPerAttempt`. Absent, a CLI is looked up on PATH and gets the default 90 minutes (CWD-6).
@@ -504,6 +510,7 @@ export class NativeBuildFactory {
   private browserBackendClosed = false;
   private closed = false;
   private windowsProcessFactsPromise: Promise<ProcessHostSemanticFacts> | undefined;
+  private linuxCgroupContainmentPromise: Promise<ProcessHostSemanticFact> | undefined;
 
   constructor(private readonly options: NativeBuildFactoryOptions) {
     this.artifacts = options.executionHost?.artifacts ??
@@ -1232,6 +1239,11 @@ export class NativeBuildFactory {
       });
       await windowsPortableBackend.prepareInspection(Date.now() + 30_000);
     }
+    const linuxCgroupContainment = process.platform === "linux"
+      ? await (this.linuxCgroupContainmentPromise ??= probeLinuxCgroupContainment({
+          environment: this.options.executionHost?.filteredEnvironmentSource() ?? snapshotNativeBuildAmbientEnvironment(),
+        }))
+      : "unavailable";
     const processBackends = process.platform === "win32"
       ? [
           ...(windowsBackendKinds.has("job") ? [{
@@ -1251,12 +1263,23 @@ export class NativeBuildFactory {
             backend: windowsPortableBackend!,
           }] : []),
         ]
-      : [{
-          stableAdapterId: "runner-posix-process-group-adapter-v1",
-          backendId: "runner-posix-process-group-v1",
-          codeIdentity: "runner-v2/posix-process-backend@1",
-          backend: createPosixProcessBackend({ stateDirectory: join(runRoot, "process-backend") }),
-        }];
+      : [
+          ...(process.platform === "linux" && linuxCgroupContainment === "verified" ? [{
+            stableAdapterId: "runner-linux-cgroup-v2-adapter-v1",
+            backendId: LINUX_CGROUP_BACKEND_ID,
+            codeIdentity: "runner-v2/linux-cgroup-process-backend@1",
+            backend: createLinuxCgroupProcessBackend({
+              stateDirectory: join(runRoot, "process-backend"),
+              linuxCgroupContainment,
+            }),
+          }] : []),
+          {
+            stableAdapterId: "runner-posix-process-group-adapter-v1",
+            backendId: "runner-posix-process-group-v1",
+            codeIdentity: "runner-v2/posix-process-backend@1",
+            backend: createPosixProcessBackend({ stateDirectory: join(runRoot, "process-backend") }),
+          },
+        ];
     const subprocessKernel = createSubprocessRuntimeKernel({
       registry: createProcessBackendRegistry(processBackends.map((processBackend) =>
         createProcessBackendRegistration({
@@ -3200,11 +3223,19 @@ export class NativeBuildFactory {
     }
   }
 
-  /** CW5: what a CLI launch is refused on: the crew rules' facts, and on Windows the batch-argv and Job facts. */
+  /** CW5: what a CLI launch is refused on: the crew rules' facts, and on Windows/Linux the containment facts. */
   private async cliWorkerLaunchHost() {
     const host = this.cliWorkerHost();
-    if (host.platform !== "win32") return host;
     const seam = this.options.cliWorkerHost;
+    if (host.platform === "linux") {
+      const linuxCgroupContainment = seam
+        ? seam.linuxCgroupContainment
+        : this.options.executionHost?.linuxCgroupContainment
+          ? await this.options.executionHost.linuxCgroupContainment()
+          : await this.linuxCgroupContainmentPromise;
+      return { ...host, ...(linuxCgroupContainment ? { linuxCgroupContainment } : {}) };
+    }
+    if (host.platform !== "win32") return host;
     const facts = seam ? undefined : this.options.executionHost?.windowsProcessFacts
       ? await this.options.executionHost.windowsProcessFacts()
       : await this.windowsProcessFactsPromise;

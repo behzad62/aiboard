@@ -82,7 +82,7 @@ test("POSIX: a detached child leaves the owned group, outlives its process_run a
   await mkdir(project); await mkdir(state);
   await writeFile(join(project, "detach.mjs"), DETACH);
   const markers = [join(project, "run.pid"), join(project, "start.pid")];
-  const host = createExecutionHost({ projectRoot: project, stateDirectory: state, artifacts: new ArtifactStore(join(state, "artifacts")), ambientEnvironment: snapshotNativeBuildAmbientEnvironment() });
+  const host = createExecutionHost({ projectRoot: project, stateDirectory: state, artifacts: new ArtifactStore(join(state, "artifacts")), ambientEnvironment: snapshotNativeBuildAmbientEnvironment(), linuxCgroupContainment: "unavailable" });
   const sessions = new LocalMcpSessions({ host, workspacePath: project, statePath: join(state, "owners.sqlite"), permissionProfile: "full", capabilitiesConfig: emptyRunnerCapabilitiesConfig() });
   await sessions.recover();
   const owner = sessions.mint(0);

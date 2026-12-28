@@ -18,6 +18,15 @@ import {
   signalOwnedPosixGroup,
 } from "./portable-process-posix-control.mjs";
 import {
+  assertCgroupMatchesUnit,
+  createLinuxCgroupCpuSampler,
+  inspectLinuxCgroup,
+  isLinuxCgroupEmpty,
+  readLinuxProcessCgroupPath,
+  signalLinuxCgroup,
+  systemdRunSpawnEnvironment,
+} from "./linux-cgroup-containment.mjs";
+import {
   PortableAuthorityUnavailableError,
   resumePortableOutputRetirement,
   retirePortableOutputAcknowledgement,
@@ -106,8 +115,12 @@ let windowsBirthInspectionDeadlineMs = WINDOWS_BIRTH_INSPECTION_MAX_DEADLINE_MS;
 let launchEffect = config.platform === "windows" ? "prepared" : "prepared";
 let windowsLaunchUnknownDetail = "Initial Windows process identity was not captured before discovery.";
 let rootProcess = null;
+const posixCgroupUnit = config.platform === "posix" && config.containment === "linux_cgroup_v2"
+  ? `aiboard-workload-${String(config.nonce ?? "").slice(0, 24)}`
+  : null;
 let posixSupervisorBirth = null;
 let posixWorkloadGroup = null;
+let posixWorkloadCgroup = null;
 let posixWorkloadRetirement = { state: "active" };
 let posixAnchorExited = false;
 let posixAnchorExitCode = null;
@@ -164,22 +177,11 @@ if (config.platform === "windows" && Date.now() >= startupDeadlineAt) {
 
 const childBootstrap = new URL("./portable-process-child.mjs", import.meta.url);
 const posixBootstrapSupervisor = config.platform === "posix" ? inspectPosixProcessIdentity(process.pid) : undefined;
-if (config.platform === "windows") launchEffect = "not_started";
-child = config.platform === "windows"
-  ? spawn(process.execPath, [fileURLToPath(childBootstrap), Buffer.from(JSON.stringify({
-      executable: config.executable,
-      arguments: config.arguments,
-      workingDirectory: config.workingDirectory,
-      environment: config.environment,
-      goPath: childGoPath,
-      statusPath: childStatusPath,
-    })).toString("base64url")], {
-      cwd: config.workingDirectory,
-      env: config.environment,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-  : spawnWithOutputChunkBuffers(() => spawn(process.execPath, [fileURLToPath(childBootstrap), Buffer.from(JSON.stringify({
+if (config.platform === "posix" && posixCgroupUnit && (typeof config.systemdRunPath !== "string" || !config.systemdRunPath)) {
+  throw new Error("Linux cgroup v2 containment requires systemd-run.");
+}
+const posixChildEncoded = config.platform === "posix"
+  ? Buffer.from(JSON.stringify({
       platform: "posix",
       nonce: config.nonce,
       executable: config.executable,
@@ -196,13 +198,49 @@ child = config.platform === "windows"
         ? { pid: posixBootstrapSupervisor.value.pid, birth: posixBootstrapSupervisor.value.birth }
         : undefined,
       statusPath: childStatusPath,
+      ...(posixCgroupUnit ? { containment: "linux_cgroup_v2", cgroupUnit: posixCgroupUnit } : {}),
+    })).toString("base64url")
+  : undefined;
+if (config.platform === "windows") launchEffect = "not_started";
+child = config.platform === "windows"
+  ? spawn(process.execPath, [fileURLToPath(childBootstrap), Buffer.from(JSON.stringify({
+      executable: config.executable,
+      arguments: config.arguments,
+      workingDirectory: config.workingDirectory,
+      environment: config.environment,
+      goPath: childGoPath,
+      statusPath: childStatusPath,
     })).toString("base64url")], {
-      detached: true,
       cwd: config.workingDirectory,
       env: config.environment,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
-    }));
+    })
+  : posixCgroupUnit
+    ? spawnWithOutputChunkBuffers(() => spawn(config.systemdRunPath, [
+        "--user",
+        "--scope",
+        `--unit=${posixCgroupUnit}`,
+        "--collect",
+        "--quiet",
+        "--",
+        process.execPath,
+        fileURLToPath(childBootstrap),
+        posixChildEncoded,
+      ], {
+        detached: true,
+        cwd: config.workingDirectory,
+        env: systemdRunSpawnEnvironment(config.environment),
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      }))
+    : spawnWithOutputChunkBuffers(() => spawn(process.execPath, [fileURLToPath(childBootstrap), posixChildEncoded], {
+        detached: true,
+        cwd: config.workingDirectory,
+        env: config.environment,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      }));
 // Retain error and output observers before any post-spawn await or early unwind.
 child.stdin?.on("error", () => {});
 child.once("error", (error) => { void fail(error.message); });
@@ -368,11 +406,17 @@ function recordOwnedPosixMembers(memberPids) {
 
 // T1 CPU evidence stays out of state.json: it is not a lifecycle fact and must not bump its revision.
 function samplePosixCpu(memberPids) {
-  posixCpuSampler ??= createPosixCpuSampler({
-    groupId: posixWorkloadGroup.groupId,
-    leaderPid: posixWorkloadGroup.leaderPid,
-    publish: (sample) => writeAtomic(usagePath, JSON.stringify({ nonce: config.nonce, ...sample })),
-  });
+  posixCpuSampler ??= posixWorkloadCgroup
+    ? createLinuxCgroupCpuSampler({
+        cgroupPath: posixWorkloadCgroup.path,
+        cgroupIno: posixWorkloadCgroup.ino,
+        publish: (sample) => writeAtomic(usagePath, JSON.stringify({ nonce: config.nonce, ...sample })),
+      })
+    : createPosixCpuSampler({
+        groupId: posixWorkloadGroup.groupId,
+        leaderPid: posixWorkloadGroup.leaderPid,
+        publish: (sample) => writeAtomic(usagePath, JSON.stringify({ nonce: config.nonce, ...sample })),
+      });
   posixCpuSampler.tick(memberPids);
 }
 
@@ -413,18 +457,38 @@ function tickPosix() {
       publish("running");
       return;
     }
-    const members = listOwnedPosixGroupMembers(posixWorkloadGroup.groupId);
-    if (members === undefined) {
-      publish("outcome_unknown", "POSIX workload group could not be enumerated after anchor exit.");
-      return;
-    }
-    if (members.length === 0 && hasCausalPosixAnchorRelease()) {
-      retirePosixWorkload("anchor_release");
-      return;
-    }
-    if (members.length === 0 && posixForceControlApplied) {
-      retirePosixWorkload("force_terminate");
-      return;
+    if (posixWorkloadCgroup) {
+      const cgroup = inspectLinuxCgroup(posixWorkloadCgroup.path, posixWorkloadCgroup.ino);
+      if (cgroup.state === "identity_mismatch") {
+        publish("outcome_unknown", "POSIX workload cgroup identity changed after anchor exit.");
+        return;
+      }
+      if (cgroup.state === "unknown") {
+        publish("outcome_unknown", "POSIX workload cgroup could not be inspected after anchor exit.");
+        return;
+      }
+      if (isLinuxCgroupEmpty(cgroup) && hasCausalPosixAnchorRelease()) {
+        retirePosixWorkload("anchor_release");
+        return;
+      }
+      if (isLinuxCgroupEmpty(cgroup) && posixForceControlApplied) {
+        retirePosixWorkload("force_terminate");
+        return;
+      }
+    } else {
+      const members = listOwnedPosixGroupMembers(posixWorkloadGroup.groupId);
+      if (members === undefined) {
+        publish("outcome_unknown", "POSIX workload group could not be enumerated after anchor exit.");
+        return;
+      }
+      if (members.length === 0 && hasCausalPosixAnchorRelease()) {
+        retirePosixWorkload("anchor_release");
+        return;
+      }
+      if (members.length === 0 && posixForceControlApplied) {
+        retirePosixWorkload("force_terminate");
+        return;
+      }
     }
     if (launchEffect === "unknown") {
       publish("outcome_unknown", "POSIX executable startup was never proven before anchor exit.");
@@ -479,7 +543,9 @@ function tickPosix() {
     publish("running");
     return;
   }
-  if (targetExited && anchor.members.length === 1 && anchor.members[0] === posixWorkloadGroup.leaderPid) {
+  if (targetExited && (posixWorkloadCgroup
+    ? isSoleLinuxCgroupAnchor()
+    : anchor.members.length === 1 && anchor.members[0] === posixWorkloadGroup.leaderPid)) {
     const release = requestPosixAnchorRelease();
     if (release === "deferred") {
       publish("running");
@@ -866,6 +932,26 @@ function initializePosixBootstrap() {
     return;
   }
   posixWorkloadGroup = workloadGroup;
+  if (posixCgroupUnit) {
+    const reported = prepared?.workloadCgroup;
+    if (!reported || reported.unit !== posixCgroupUnit || typeof reported.path !== "string" ||
+        !assertCgroupMatchesUnit(reported.path, posixCgroupUnit)) {
+      publishPosixBootstrapUnknown("POSIX detached bootstrap did not publish an exact Linux cgroup v2 scope identity.");
+      return;
+    }
+    const procCgroup = readLinuxProcessCgroupPath(child.pid);
+    if (procCgroup.state !== "present" || procCgroup.path !== reported.path ||
+        !assertCgroupMatchesUnit(procCgroup.path, posixCgroupUnit)) {
+      publishPosixBootstrapUnknown("POSIX detached bootstrap process cgroup did not match its expected scope.");
+      return;
+    }
+    const cgroup = inspectLinuxCgroup(procCgroup.path);
+    if (cgroup.state !== "present" || !cgroup.populated || !cgroup.pids.includes(child.pid)) {
+      publishPosixBootstrapUnknown("POSIX Linux cgroup v2 scope did not contain the bootstrap anchor before go.");
+      return;
+    }
+    posixWorkloadCgroup = { unit: posixCgroupUnit, path: procCgroup.path, ino: cgroup.ino };
+  }
   if (!waitForExactPosixLockHolder(5_000)) {
     launchEffect = "unknown";
     publish("outcome_unknown", "POSIX supervisor fence-holder birth identity is unavailable before go.");
@@ -885,6 +971,12 @@ function initializePosixBootstrap() {
       const currentAnchor = reattestOwnedPosixAnchor(posixWorkloadGroup);
       if (currentAnchor.state === "outcome_unknown") return "deferred";
       if (currentAnchor.state !== "ready") throw new Error("POSIX detached bootstrap identity changed before go.");
+      if (posixWorkloadCgroup) {
+        const currentCgroup = inspectLinuxCgroup(posixWorkloadCgroup.path, posixWorkloadCgroup.ino);
+        if (currentCgroup.state === "unknown") return "deferred";
+        if (currentCgroup.state !== "present" || !currentCgroup.pids.includes(child.pid))
+          throw new Error("POSIX Linux cgroup v2 scope identity changed before go.");
+      }
       writeAtomic(childGoPath, JSON.stringify({
         protocol: "aiboard-portable-process/v2-posix-go",
         nonce: config.nonce,
@@ -1011,6 +1103,13 @@ function hasCausalPosixAnchorRelease() {
   return posixChildReleasedAnchorRelease !== null && posixAnchorExitCode === 0 && posixAnchorExitSignal === null;
 }
 
+function isSoleLinuxCgroupAnchor() {
+  if (!posixWorkloadCgroup || !posixWorkloadGroup) return false;
+  const cgroup = inspectLinuxCgroup(posixWorkloadCgroup.path, posixWorkloadCgroup.ino);
+  return cgroup.state === "present" && !cgroup.hasSubcgroups &&
+    cgroup.pids.length === 1 && cgroup.pids[0] === posixWorkloadGroup.leaderPid;
+}
+
 function requestPosixAnchorRelease() {
   const current = readCurrentFence();
   if (!current || !Number.isSafeInteger(current.fencingToken) || current.fencingToken < 1) return "invalid";
@@ -1020,6 +1119,12 @@ function requestPosixAnchorRelease() {
     if (anchor.state === "outcome_unknown") return "deferred";
     if (anchor.state !== "ready" || anchor.members.length !== 1 || anchor.members[0] !== posixWorkloadGroup.leaderPid)
       throw new Error("POSIX workload no longer consists of its exact anchor alone.");
+    if (posixWorkloadCgroup) {
+      const cgroup = inspectLinuxCgroup(posixWorkloadCgroup.path, posixWorkloadCgroup.ino);
+      if (cgroup.state === "unknown") return "deferred";
+      if (cgroup.state !== "present" || cgroup.hasSubcgroups || cgroup.pids.length !== 1 || cgroup.pids[0] !== posixWorkloadGroup.leaderPid)
+        return "deferred";
+    }
     writeAtomic(anchorReleasePath, JSON.stringify({
       protocol: "aiboard-portable-process/v2-posix-anchor-release",
       nonce: config.nonce,
@@ -1183,6 +1288,49 @@ function handleControl() {
       publish("outcome_unknown", ownershipInspectionDetail);
       return;
     }
+  } else if (posixWorkloadCgroup) {
+    const observed = inspectLinuxCgroup(posixWorkloadCgroup.path, posixWorkloadCgroup.ino);
+    if (isLinuxCgroupEmpty(observed)) {
+      completeControl(request, () => {
+        if (request.action === "force_terminate") posixForceControlApplied = true;
+        return { state: "signalled" };
+      });
+      return;
+    }
+    if (observed.state === "unknown") {
+      posixControlInspectionDeferred = true;
+      posixControlInspectionFailures += 1;
+      posixControlInspectionDetail = `POSIX Linux cgroup v2 inspection is unavailable (attempt ${posixControlInspectionFailures} of ${POSIX_CONTROL_INSPECTION_FAILURE_LIMIT}).`;
+      return;
+    }
+    if (observed.state !== "present") {
+      publish("outcome_unknown", "POSIX Linux cgroup v2 identity changed at the control boundary; refusing control.");
+      return;
+    }
+    const applied = completeControl(request, () => {
+      const result = signalLinuxCgroup(
+        posixWorkloadCgroup.path,
+        posixWorkloadCgroup.ino,
+        request.action,
+        request.action === "force_terminate" ? undefined : { excludePid: posixWorkloadGroup?.leaderPid },
+      );
+      if (result.state === "empty") {
+        if (request.action === "force_terminate") posixForceControlApplied = true;
+        return { state: "signalled" };
+      }
+      if (result.state === "outcome_unknown") {
+        posixControlInspectionDeferred = true;
+        posixControlInspectionFailures += 1;
+        posixControlInspectionDetail = `POSIX Linux cgroup v2 control was unavailable inside the fence (attempt ${posixControlInspectionFailures} of ${POSIX_CONTROL_INSPECTION_FAILURE_LIMIT}).`;
+        return Symbol.for("aiboard.runner-v2.posix-control-deferred");
+      }
+      if (result.state !== "signalled") return { state: "cgroup_mismatch" };
+      if (request.action === "force_terminate") posixForceControlApplied = true;
+      return { state: "signalled" };
+    });
+    if (applied?.state === "cgroup_mismatch")
+      publish("outcome_unknown", "POSIX Linux cgroup v2 identity changed at the control boundary; refusing control.");
+    return;
   } else {
     // Force after an authenticated child-exit must still control remaining
     // descendants, but only after a recorded birth witness proves the numeric
@@ -1554,6 +1702,7 @@ function publish(status, error = config.platform === "posix" ? posixTerminalErro
         supervisorPid: process.pid,
         supervisorBirth: posixSupervisorBirth,
         workloadGroup: posixWorkloadGroup,
+        ...(posixWorkloadCgroup ? { workloadCgroup: posixWorkloadCgroup } : {}),
         workloadGroupRetirement: posixWorkloadRetirement,
         launchEffect,
         rootProcess: null,

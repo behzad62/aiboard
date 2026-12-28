@@ -191,13 +191,15 @@ describe("CW5 loop: outcomes and case 1", { concurrency: CLI_RUNTIME_TEST_CONCUR
 
     assert.deepEqual(await refused({ ...WINDOWS, jobContainment: "partial" }),
       { type: "settled", outcome: { type: "failed", reason: `${PROCESS_LAUNCH_UNPROVEN_PREFIX}job_containment_unverified` } });
-    assert.deepEqual(await refused({ platform: "linux", isRoot: false }),
+    assert.deepEqual(await refused({ platform: "linux", isRoot: false, linuxCgroupContainment: "unavailable" }),
+      { type: "settled", outcome: { type: "failed", reason: `${PROCESS_LAUNCH_UNPROVEN_PREFIX}cgroup_containment_unverified` } });
+    assert.deepEqual(await refused({ platform: "darwin", isRoot: false }),
       { type: "settled", outcome: { type: "failed", reason: `${PROCESS_LAUNCH_UNPROVEN_PREFIX}cli_worker_platform_refused` } });
-    // Codex CLI stays refused on Linux and macOS; on Windows it runs (§3.11c).
-    for (const platform of ["linux", "darwin"] as const) {
-      assert.deepEqual(await refused({ ...WINDOWS, platform }, { runtimeId: "codex-cli:default", providerId: "codex-cli", model: null }),
-        { type: "settled", outcome: { type: "failed", reason: `${PROCESS_LAUNCH_UNPROVEN_PREFIX}cli_worker_platform_refused` } });
-    }
+    // Codex CLI stays refused on macOS; on Windows (verified Job) and Linux (verified cgroup v2) it runs.
+    assert.deepEqual(await refused({ ...WINDOWS, platform: "darwin" }, { runtimeId: "codex-cli:default", providerId: "codex-cli", model: null }),
+      { type: "settled", outcome: { type: "failed", reason: `${PROCESS_LAUNCH_UNPROVEN_PREFIX}cli_worker_platform_refused` } });
+    assert.deepEqual(await refused({ platform: "linux", isRoot: false, linuxCgroupContainment: "partial" }, { runtimeId: "codex-cli:default", providerId: "codex-cli", model: null }),
+      { type: "settled", outcome: { type: "failed", reason: `${PROCESS_LAUNCH_UNPROVEN_PREFIX}cgroup_containment_unverified` } });
     assert.equal(launcher.starts.length, 0);
     assert.equal(records(h).length, 0);
 
