@@ -210,6 +210,7 @@ jobs:
         run: >-
           node node_modules/tsx/dist/cli.mjs --test --test-concurrency=1
           runner-v2/test/posix-process-backend.test.ts
+          runner-v2/test/linux-cgroup-process-backend.test.ts
       - name: Run T1 input-wait evidence and acceptance on POSIX hosts
         if: runner.os != 'Windows'
         run: >-

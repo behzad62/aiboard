@@ -911,12 +911,13 @@ test("§3.11c: a Codex result taken before the exit (turn.completed and a whole 
 test("facts for CW3 and CW4: the per-OS refusals of §3.11 and the root refusal of §3.12, stated, not enforced", () => {
   const allowed = (id: CliWorkerProviderId, platform: NodeJS.Platform) => cliWorkerPlatformRefusal(id, platform) === undefined;
   assert.deepEqual(CLI_WORKER_PROVIDER_IDS.map((id) => [id, allowed(id, "win32"), allowed(id, "linux"), allowed(id, "darwin"), allowed(id, "freebsd")]), [
-    // §3.11c: Codex runs on Windows; Linux and macOS stay refused for every CLI.
-    ["codex-cli", true, false, false, false],
-    ["claude-code", true, false, false, false],
-    ["agy", true, false, false, false],
+    // Codex, Claude Code and agy run on Windows (verified Job) and Linux (verified cgroup v2); macOS and unknown OSes stay refused.
+    ["codex-cli", true, true, false, false],
+    ["claude-code", true, true, false, false],
+    ["agy", true, true, false, false],
   ]);
-  assert.match(cliWorkerPlatformRefusal("codex-cli", "linux")!, /Codex runs its commands outside the process group AIBoard can stop/);
+  assert.equal(cliWorkerPlatformRefusal("codex-cli", "linux"), undefined);
+  assert.match(cliWorkerPlatformRefusal("codex-cli", "darwin")!, /not available on macOS/);
   assert.match(cliWorkerRootRefusal("claude-code")!, /refuses to skip its permission prompts as root/);
   assert.equal(cliWorkerRootRefusal("codex-cli"), undefined);
   assert.equal(cliWorkerRootRefusal("agy"), undefined);

@@ -19,6 +19,15 @@ import {
 import type { ExecutionLifecycleScope, ExecutionSafetyCapabilities, ProcessEscalationAction, ProcessOutputStream } from "./execution-safety-contracts.js";
 import { createPortableProcessChannelProvider, validatePortableAcknowledgementEvidence } from "./portable-process-channel.js";
 import { parsePosixGroupMembers } from "./portable-process-posix-control.mjs";
+import {
+  assertCgroupMatchesUnit,
+  inspectLinuxCgroup,
+  isLinuxCgroupEmpty,
+  resolveSystemdRunExecutable,
+  signalLinuxCgroup,
+  systemdRunSpawnEnvironment,
+  type LinuxWorkloadCgroupIdentity,
+} from "./linux-cgroup-containment.mjs";
 import { PortableOutputRetirementBlockedError, runPortableFenceSnapshot } from "./portable-process-protocol.mjs";
 import { WINDOWS_JOB_START_CEILING_MS } from "./cleanup-timeouts.js";
 import { assertUsableWorkingDirectory } from "./windows-path-limits.mjs";
@@ -60,6 +69,10 @@ export interface NativeOwnedProcessBackendOptions {
   readonly backendId: string;
   readonly lifecycleScope: ExecutionLifecycleScope;
   readonly capabilities: ExecutionSafetyCapabilities;
+  readonly containment?: "process_group" | "linux_cgroup_v2";
+  readonly systemdRunPath?: string;
+  /** Trusted Runner host environment used only to resolve `systemd-run` and its user-bus connection variables. */
+  readonly hostEnvironment?: Readonly<Record<string, string | undefined>>;
   readonly operations?: NativeProcessOperations;
   readonly replayCapacityChunks?: number;
   readonly replayCapacityBytes?: number;
@@ -129,6 +142,7 @@ interface PosixIdentity {
   readonly supervisorPid: number;
   readonly supervisorBirth: string;
   readonly workloadGroup: PosixWorkloadGroup;
+  readonly workloadCgroup?: LinuxWorkloadCgroupIdentity;
   readonly fence?: ProcessEffectFence;
 }
 type Identity = LegacyIdentity | PosixIdentity;
@@ -157,6 +171,7 @@ interface PosixSupervisorStateV2 extends Omit<SupervisorStateBase, "protocol"> {
   readonly protocol: "aiboard-portable-process/v2";
   readonly supervisorBirth: string;
   readonly workloadGroup: PosixWorkloadGroup;
+  readonly workloadCgroup?: LinuxWorkloadCgroupIdentity;
   readonly workloadGroupRetirement:
     | { readonly state: "active" }
     | { readonly state: "retired"; readonly cause: "anchor_release" | "force_terminate"; readonly at: string };
@@ -260,6 +275,25 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
           ...(this.inspectionOwner ? { windowsBirthAssembly: this.inspectionOwner.assembly() } : {}),
         }
       : {};
+    let linuxCgroupConfig: Readonly<{
+      containment: "linux_cgroup_v2";
+      systemdRunPath: string;
+      systemdRunEnvironment: Readonly<Record<string, string>>;
+    }> | undefined;
+    if (this.options.containment === "linux_cgroup_v2") {
+      if (this.options.platform !== "posix" || process.platform !== "linux") {
+        throw new Error("Linux cgroup v2 containment is available only on Linux.");
+      }
+      const systemdRunPath = this.options.systemdRunPath ?? resolveSystemdRunExecutable(this.options.hostEnvironment);
+      if (!systemdRunPath) {
+        throw new Error("Linux cgroup v2 containment requires systemd-run.");
+      }
+      linuxCgroupConfig = {
+        containment: "linux_cgroup_v2",
+        systemdRunPath,
+        systemdRunEnvironment: systemdRunSpawnEnvironment(this.options.hostEnvironment),
+      };
+    }
     const encoded = Buffer.from(JSON.stringify({
       nonce,
       directory,
@@ -274,6 +308,7 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
       replayCapacityBytes: this.options.replayCapacityBytes ?? 256 * 1024,
       fence: { ...request.fence },
       ...windowsHelpers,
+      ...(linuxCgroupConfig ?? {}),
     })).toString("base64url");
     if (Date.now() >= startupDeadline || request.signal?.aborted) {
       rmSync(directory, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 });
@@ -319,6 +354,8 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
       if (this.options.platform === "posix") {
         if (!isValidPosixSupervisorStateV2(state) || state.supervisorBirth !== supervisorBirthFingerprint)
           throw new Error("Portable POSIX workload identity was not durably published before launch acceptance.");
+        if (this.options.containment === "linux_cgroup_v2" && !validLinuxWorkloadCgroup(state.workloadCgroup, nonce))
+          throw new Error("Portable Linux cgroup v2 workload identity was not durably published before launch acceptance.");
         identity = {
           version: 2,
           backendId: this.options.backendId,
@@ -327,6 +364,7 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
           supervisorPid: child.pid,
           supervisorBirth: supervisorBirthFingerprint,
           workloadGroup: state.workloadGroup,
+          ...(state.workloadCgroup ? { workloadCgroup: state.workloadCgroup } : {}),
           fence: Object.freeze({ ...request.fence }),
         };
       }
@@ -477,6 +515,16 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
     if (validation === "mismatch") throw new Error("Owned process identity mismatch.");
     if (validation === "unknown") throw new Error("Owned process identity inspection is unavailable.");
     if (validation === "exited") {
+      if (this.options.platform === "posix" && this.options.containment === "linux_cgroup_v2" &&
+          identity.version === 2 && identity.workloadCgroup && action === "force_terminate") {
+        const cgroup = identity.workloadCgroup;
+        const result = await this.fencedEffect(identity, _fence, "signal", () =>
+          signalLinuxCgroup(cgroup.path, cgroup.ino, "force_terminate"),
+        );
+        if (result.state === "identity_mismatch") throw new Error("Owned Linux cgroup identity mismatch.");
+        if (result.state === "outcome_unknown") throw new Error("Owned Linux cgroup termination failed after supervisor exit.");
+        return this.signalState(await this.waitForKnownEmptiness(identity, true, POSIX_FORCE_SETTLEMENT_DEADLINE_MS));
+      }
       const remaining = await this.emptiness(identity);
       if (remaining === "empty") return { state: "exited" };
       if (remaining === "identity_mismatch") throw new Error("Owned descendant identity mismatch.");
@@ -558,7 +606,12 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
             if ((finalValidation !== "live" && finalValidation !== "exited") || !this.hasTerminalStoppedProof(identity) || this.emptiness(identity) !== "empty")
               throw new OwnedProcessIdentityMismatchError("Owned process empty proof lost terminal identity attestation.");
             assertPortableOutputSettled(identity);
-            return { empty: true, proofArtifactId: `native-empty:${identity.nonce}` };
+            return {
+              empty: true,
+              proofArtifactId: identity.version === 2 && identity.workloadCgroup
+                ? `linux-cgroup-empty:${identity.nonce}`
+                : `native-empty:${identity.nonce}`,
+            };
           });
         } catch { return { empty: false, detail: "Owned process empty proof could not be fenced and re-attested." }; }
       }
@@ -709,6 +762,10 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
     const identity = value as PosixIdentity;
     if (identity.workloadGroup.groupId !== identity.workloadGroup.leaderPid)
       throw new Error("Owned POSIX workload group identity is invalid.");
+    if (identity.workloadCgroup !== undefined && !validLinuxWorkloadCgroup(identity.workloadCgroup, identity.nonce))
+      throw new Error("Owned Linux cgroup workload identity is invalid.");
+    if (this.options.containment === "linux_cgroup_v2" && !identity.workloadCgroup)
+      throw new Error("Owned Linux cgroup workload identity is missing.");
     const expected = birthDiscriminator(identity);
     if (binding.birthFingerprint.discriminator !== expected || binding.rootPid !== identity.supervisorPid)
       throw new OwnedProcessIdentityMismatchError("Owned process birth fingerprint is invalid.");
@@ -767,6 +824,17 @@ export class NativeOwnedProcessBackend implements ProcessBackend {
       }
       const snapshot = this.posixWorkloadSnapshot(identity);
       if (snapshot.state !== "ready") return snapshot.state;
+      if (this.options.containment === "linux_cgroup_v2" || identity.workloadCgroup) {
+        if (!identity.workloadCgroup || !snapshot.value.workloadCgroup ||
+            !sameLinuxWorkloadCgroup(snapshot.value.workloadCgroup, identity.workloadCgroup)) {
+          return "identity_mismatch";
+        }
+        const cgroup = inspectLinuxCgroup(identity.workloadCgroup.path, identity.workloadCgroup.ino);
+        if (cgroup.state === "identity_mismatch") return "identity_mismatch";
+        if (cgroup.state === "unknown") return "outcome_unknown";
+        if (!isLinuxCgroupEmpty(cgroup)) return "nonempty";
+        return snapshot.value.workloadGroupRetirement.state === "retired" ? "empty" : "outcome_unknown";
+      }
       if (snapshot.value.workloadGroupRetirement.state === "retired") return "empty";
       const inspection = this.operations.inspectProcessBirth(identity.workloadGroup.leaderPid, "posix");
       if (inspection.state === "unknown") return "outcome_unknown";
@@ -1103,6 +1171,7 @@ interface OpaqueIdentityInput {
   readonly supervisorPid?: unknown;
   readonly supervisorBirth?: unknown;
   readonly workloadGroup?: unknown;
+  readonly workloadCgroup?: unknown;
   readonly fence?: unknown;
 }
 function validIdentityBase(value: OpaqueIdentityInput): value is OpaqueIdentityInput & {
@@ -1152,11 +1221,28 @@ function isValidPosixSupervisorStateV2(value: SupervisorState): value is PosixSu
       (retirement.cause === "anchor_release" || retirement.cause === "force_terminate") &&
       typeof retirement.at === "string" && retirement.at.length > 0);
 }
+function validLinuxWorkloadCgroup(value: unknown, nonce?: string): value is LinuxWorkloadCgroupIdentity {
+  if (!value || typeof value !== "object") return false;
+  const cgroup = value as Partial<LinuxWorkloadCgroupIdentity>;
+  if (typeof cgroup.unit !== "string" || typeof cgroup.path !== "string" || typeof cgroup.ino !== "string") return false;
+  if (!/^\d+$/.test(cgroup.ino)) return false;
+  if (nonce !== undefined && cgroup.unit !== `aiboard-workload-${nonce.slice(0, 24)}`) return false;
+  return assertCgroupMatchesUnit(cgroup.path, cgroup.unit);
+}
+function sameLinuxWorkloadCgroup(left: LinuxWorkloadCgroupIdentity, right: LinuxWorkloadCgroupIdentity): boolean {
+  return left.unit === right.unit && left.path === right.path && left.ino === right.ino;
+}
 function samePosixWorkloadIdentity(state: PosixSupervisorStateV2, identity: PosixIdentity): boolean {
-  return state.nonce === identity.nonce && state.supervisorPid === identity.supervisorPid &&
+  const base = state.nonce === identity.nonce && state.supervisorPid === identity.supervisorPid &&
     state.supervisorBirth === identity.supervisorBirth && state.workloadGroup.groupId === identity.workloadGroup.groupId &&
     state.workloadGroup.leaderPid === identity.workloadGroup.leaderPid &&
     state.workloadGroup.leaderBirth === identity.workloadGroup.leaderBirth;
+  if (!base) return false;
+  if (identity.workloadCgroup !== undefined || state.workloadCgroup !== undefined) {
+    return !!identity.workloadCgroup && !!state.workloadCgroup &&
+      sameLinuxWorkloadCgroup(state.workloadCgroup, identity.workloadCgroup);
+  }
+  return true;
 }
 async function osProcessBirthAsync(pid: number, platform: "posix" | "windows", signal: AbortSignal): Promise<ProcessBirthInspection> {
   if (signal.aborted) return { state: "unknown" };
@@ -1372,7 +1458,9 @@ function launchResult(identity: Identity, startedAt: string) {
 }
 function birthDiscriminator(identity: Identity): string {
   const payload = identity.version === 2
-    ? `${identity.nonce}\0${identity.supervisorBirth}\0${identity.workloadGroup.groupId}\0${identity.workloadGroup.leaderPid}\0${identity.workloadGroup.leaderBirth}`
+    ? identity.workloadCgroup
+      ? `${identity.nonce}\0${identity.supervisorBirth}\0${identity.workloadGroup.groupId}\0${identity.workloadGroup.leaderPid}\0${identity.workloadGroup.leaderBirth}\0${identity.workloadCgroup.unit}\0${identity.workloadCgroup.path}\0${identity.workloadCgroup.ino}`
+      : `${identity.nonce}\0${identity.supervisorBirth}\0${identity.workloadGroup.groupId}\0${identity.workloadGroup.leaderPid}\0${identity.workloadGroup.leaderBirth}`
     : `${identity.nonce}\0${identity.supervisorBirth}`;
   return createHash("sha256").update(payload).digest("hex");
 }

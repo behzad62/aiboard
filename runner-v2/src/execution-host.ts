@@ -41,11 +41,14 @@ import {
   createProcessBackendRegistry,
 } from "./process-backend.js";
 import { createPosixProcessBackend } from "./posix-process-backend.js";
+import { createLinuxCgroupProcessBackend, LINUX_CGROUP_BACKEND_ID } from "./linux-cgroup-process-backend.js";
+import { probeLinuxCgroupContainment } from "./linux-cgroup-containment.mjs";
 import { NativeOwnedProcessBackend } from "./native-process-backend.js";
 import { InspectionConstructionOwner, assertSubprocessCleanupSettled, assertStreamingCleanupSettled, awaitInspectionConstruction, inheritedSubprocessResidue, releasedWindowsJobRecords, type SettledSubprocessBindings } from "./inspection-cleanup.js";
 import {
   probeProcessHostSemantics,
   selectWindowsProcessBackendKinds,
+  type ProcessHostSemanticFact,
   type ProcessHostSemanticFacts,
 } from "./process-host-semantic-probes.js";
 import { createWindowsProcessSemanticProbeSource } from "./windows-process-semantic-probes.js";
@@ -112,6 +115,8 @@ export interface ExecutionHostOptions {
   /** Pre-started Job-host spares for the default Windows Job host (ignored with an injected windowsJobHost). Absent: none. */
   readonly windowsJobSpare?: WindowsJobSpareOptions;
   readonly processHostFacts?: ProcessHostSemanticFacts;
+  /** Test/override seam for Linux cgroup v2 containment probing (mirrors processHostFacts). */
+  readonly linuxCgroupContainment?: ProcessHostSemanticFact;
   readonly streamingStoreOptions?: SqliteStreamingSessionStoreOptions;
   /** Optional override for internal streaming recovery passes (construction rollback and close). */
   readonly streamingRecoveryMaxRecords?: number;
@@ -298,6 +303,11 @@ export interface ExecutionHost {
    * verified) without starting anything; nothing it reads changes what a launch may do.
    */
   windowsProcessFacts?(): Promise<ProcessHostSemanticFacts | undefined>;
+  /**
+   * Returns whether Linux cgroup v2 containment (`systemd-run --user --scope` + `cgroup.kill`) is verified on this host;
+   * undefined off Linux.
+   */
+  linuxCgroupContainment?(): Promise<ProcessHostSemanticFact | undefined>;
   close(): Promise<void>;
 }
 
@@ -358,6 +368,7 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
   let closePromise: Promise<void> | undefined;
   let managedProcessesClosed = false;
   let windowsFactsPromise: Promise<ProcessHostSemanticFacts> | undefined;
+  let linuxCgroupPromise: Promise<ProcessHostSemanticFact> | undefined;
 
   const resolveWindowsFacts = async (): Promise<ProcessHostSemanticFacts> => {
     if (options.processHostFacts) return options.processHostFacts;
@@ -365,6 +376,12 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
       ...createWindowsProcessSemanticProbeSource({ ambientEnvironment, registerCleanup: (cleanup) => { inspectionOwners.add(cleanup); } }),
       activeJobCreateClose: async () => await windowsJobHost.probeActiveJobCreateClose(),
     }));
+  };
+
+  const resolveLinuxCgroupContainment = async (): Promise<ProcessHostSemanticFact> => {
+    if (options.linuxCgroupContainment) return options.linuxCgroupContainment;
+    if (platform !== "posix" || process.platform !== "linux") return "unavailable";
+    return await (linuxCgroupPromise ??= probeLinuxCgroupContainment({ environment: ambientEnvironment }));
   };
 
   const host: ExecutionHost = Object.freeze({
@@ -437,6 +454,7 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
           ...(options.escapeSweep ? { escapeSweep: options.escapeSweep } : {}),
           ...(options.escapeSweepFault ? { escapeSweepFault: options.escapeSweepFault } : {}),
           resolveWindowsFacts,
+          resolveLinuxCgroupContainment,
           // Only the shared Job host keeps records past a run. A transient run's private host is removed whole after
           // its proven stop, and its supervisor wait reads the host's own records, so retention never runs there.
           ...(transient ? {} : { jobRecordRetention: { track: trackRetention } }),
@@ -528,7 +546,8 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
                 ...createWindowsProcessSemanticProbeSource({ ambientEnvironment, registerCleanup: (cleanup) => { constructionOwner.addInspection(cleanup); } }),
                 activeJobCreateClose: async () => await windowsJobHost.probeActiveJobCreateClose(),
               }));
-            }, onClosed: () => undefined });
+            },
+          resolveLinuxCgroupContainment, onClosed: () => undefined });
           if (closed) throw new Error("ExecutionHost closed before historical Git inspection.");
           result = await inspect(binding.git.lifecycle("inspection"));
         } catch (error) { failed = true; primary = error; }
@@ -561,16 +580,30 @@ export function createExecutionHost(options: ExecutionHostOptions): ExecutionHos
       return Object.freeze({ ...ambientEnvironment });
     },
     prepare() {
-      if (closed || platform !== "windows" || options.processHostFacts) return Promise.resolve();
-      const warm = resolveWindowsFacts().then(() => undefined, () => undefined);
-      inspectionOperations.add(warm);
-      void warm.finally(() => inspectionOperations.delete(warm));
-      return warm;
+      if (closed) return Promise.resolve();
+      if (platform === "windows" && !options.processHostFacts) {
+        const warm = resolveWindowsFacts().then(() => undefined, () => undefined);
+        inspectionOperations.add(warm);
+        void warm.finally(() => inspectionOperations.delete(warm));
+        return warm;
+      }
+      if (platform === "posix" && process.platform === "linux" && !options.linuxCgroupContainment) {
+        const warm = resolveLinuxCgroupContainment().then(() => undefined, () => undefined);
+        inspectionOperations.add(warm);
+        void warm.finally(() => inspectionOperations.delete(warm));
+        return warm;
+      }
+      return Promise.resolve();
     },
     async windowsProcessFacts() {
       if (platform !== "windows") return undefined;
       if (closed) throw new Error("ExecutionHost is closed.");
       return await resolveWindowsFacts();
+    },
+    async linuxCgroupContainment() {
+      if (platform !== "posix" || process.platform !== "linux") return undefined;
+      if (closed) throw new Error("ExecutionHost is closed.");
+      return await resolveLinuxCgroupContainment();
     },
     async close() {
       if (closeComplete) return;
@@ -733,6 +766,7 @@ interface CreateRunBindingInput {
   readonly escapeSweep?: ProcessEscapeSweeper;
   readonly escapeSweepFault?: ExecutionHostOptions["escapeSweepFault"];
   readonly resolveWindowsFacts: () => Promise<ProcessHostSemanticFacts>;
+  readonly resolveLinuxCgroupContainment: () => Promise<ProcessHostSemanticFact>;
   readonly onClosed: () => void;
   /**
    * Job-host record retention after a settled close, only for a binding on the shared Job host; `track` takes the
@@ -1497,14 +1531,7 @@ async function createRunBackendRegistry(
 ) {
   const backends = input.platform === "windows"
     ? await createWindowsBackends(input, runRoot)
-    : [{
-        stableAdapterId: "runner-posix-process-group-adapter-v1",
-        backendId: "runner-posix-process-group-v1",
-        codeIdentity: "runner-v2/posix-process-backend@1",
-        backend: createPosixProcessBackend({
-          stateDirectory: join(runRoot, "process-backend"),
-        }),
-      }];
+    : await createPosixBackends(input, runRoot);
   return Object.freeze({
     registry: createProcessBackendRegistry(backends.map((entry) =>
       createProcessBackendRegistration({
@@ -1519,6 +1546,32 @@ async function createRunBackendRegistry(
     )),
     channelBackends: new Map(backends.map((entry) => [entry.backendId, entry.backend])),
   });
+}
+
+async function createPosixBackends(input: CreateRunBindingInput, runRoot: string) {
+  const linuxCgroupContainment = process.platform === "linux"
+    ? await input.resolveLinuxCgroupContainment()
+    : "unavailable";
+  return [
+    ...(process.platform === "linux" && linuxCgroupContainment === "verified" ? [{
+      stableAdapterId: "runner-linux-cgroup-v2-adapter-v1",
+      backendId: LINUX_CGROUP_BACKEND_ID,
+      codeIdentity: "runner-v2/linux-cgroup-process-backend@1",
+      backend: createLinuxCgroupProcessBackend({
+        stateDirectory: join(runRoot, "process-backend"),
+        linuxCgroupContainment,
+        hostEnvironment: input.ambientEnvironment,
+      }),
+    }] : []),
+    {
+      stableAdapterId: "runner-posix-process-group-adapter-v1",
+      backendId: "runner-posix-process-group-v1",
+      codeIdentity: "runner-v2/posix-process-backend@1",
+      backend: createPosixProcessBackend({
+        stateDirectory: join(runRoot, "process-backend"),
+      }),
+    },
+  ];
 }
 
 async function createWindowsBackends(input: CreateRunBindingInput, runRoot: string) {

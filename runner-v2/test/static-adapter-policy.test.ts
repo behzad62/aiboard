@@ -24,6 +24,7 @@ const allowedRawProcessBoundaries = new Set([
   "src/machine-hint.ts",
   "src/windows-reboot-recovery.ts",
   "src/shell-inventory.ts",
+  "src/linux-cgroup-containment.mjs",
 ]);
 const allowedNativeScriptProcessBoundaries = new Set([
   "src/managed-process-job-host.ps1",

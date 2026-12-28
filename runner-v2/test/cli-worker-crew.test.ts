@@ -109,14 +109,13 @@ test("CW4 a Build with a CLI worker under project or guarded access is refused; 
 
 test("CW4 a CLI refused on this OS or under root is refused with the refusal's reason", () => {
   const cases: [CliWorkerProviderId, CliCrewHost, string, RegExp][] = [
-    // Codex runs on Windows since §3.11c (below); Linux and macOS stay refused (CWD-11).
-    ["codex-cli", { platform: "linux", isRoot: false }, "cli_worker_platform_refused", /not available on Linux/],
+    // Codex, Claude Code and agy run on Windows (verified Job) and Linux (verified cgroup v2); macOS and unknown OSes stay refused.
     ["codex-cli", { platform: "darwin", isRoot: false }, "cli_worker_platform_refused", /Codex CLI workers are not available on macOS/],
-    ["claude-code", { platform: "linux", isRoot: false }, "cli_worker_platform_refused", /Claude Code workers are not available on Linux/],
     ["claude-code", { platform: "darwin", isRoot: false }, "cli_worker_platform_refused", /not available on macOS/],
-    ["agy", { platform: "linux", isRoot: false }, "cli_worker_platform_refused", /agy workers are not available on Linux yet/],
+    ["agy", { platform: "darwin", isRoot: false }, "cli_worker_platform_refused", /agy workers are not available on macOS yet/],
     ["agy", { platform: "freebsd", isRoot: false }, "cli_worker_platform_refused", /not available on freebsd/],
     ["claude-code", { platform: "win32", isRoot: true }, "cli_worker_root_refused", /when AIBoard runs as root/],
+    ["claude-code", { platform: "linux", isRoot: true }, "cli_worker_root_refused", /when AIBoard runs as root/],
   ];
   for (const [providerId, host, code, message] of cases) {
     const runtimeId = `${providerId}:default`;
@@ -125,9 +124,10 @@ test("CW4 a CLI refused on this OS or under root is refused with the refusal's r
     assert.equal(refused.runtimeId, runtimeId);
     assert.match(refused.message, message);
   }
-  // §3.11c: Codex is a crew worker on Windows, as root too (only Claude Code refuses root).
+  // §3.11c: Codex is a crew worker on Windows and Linux, as root too (only Claude Code refuses root).
   assert.doesNotThrow(() => assertCliCrewRules(CONFIGS, spec({ workerRuntimeIds: ["google:gemini", "codex-cli:default"] }), WINDOWS));
   assert.doesNotThrow(() => assertCliCrewRules(CONFIGS, spec({ workerRuntimeIds: ["codex-cli:default"] }), { platform: "win32", isRoot: true }));
+  assert.doesNotThrow(() => assertCliCrewRules(CONFIGS, spec({ workerRuntimeIds: ["codex-cli:default", "claude-code:default", "agy:default"] }), { platform: "linux", isRoot: false }));
   // agy runs as root (only Claude Code refuses it), and API-only crews pass on every host.
   assert.doesNotThrow(() => assertCliCrewRules(CONFIGS, spec({ workerRuntimeIds: ["agy:default"] }), { platform: "win32", isRoot: true }));
   for (const platform of ["win32", "linux", "darwin", "freebsd"] as const) {
@@ -144,7 +144,7 @@ test("CW4 selectRuntimeCandidates applies the rules and marks CLI runtimes worke
   ]);
   assert.deepEqual(selected.workers.map((candidate) => candidate.runtimeId), ["google:gemini", "agy:default"]);
   // A crew change and a recovered spec go through the same function.
-  assert.equal(refusal(() => selectRuntimeCandidates(CONFIGS, spec({ workerRuntimeIds: ["codex-cli:default"] }), { platform: "linux", isRoot: false })).code, "cli_worker_platform_refused");
+  assert.equal(refusal(() => selectRuntimeCandidates(CONFIGS, spec({ workerRuntimeIds: ["codex-cli:default"] }), { platform: "darwin", isRoot: false })).code, "cli_worker_platform_refused");
   assert.equal(refusal(() => selectRuntimeCandidates(CONFIGS, spec({ reviewerRuntimeId: "agy:default" }), WINDOWS)).code, "cli_runtime_role_refused");
   // API-only selection is unchanged: no candidate is marked.
   assert.equal(selectRuntimeCandidates(CONFIGS, spec(), WINDOWS).all.some((candidate) => "workerOnly" in candidate), false);

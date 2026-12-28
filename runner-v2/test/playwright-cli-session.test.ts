@@ -1018,7 +1018,7 @@ test("CW8: a CLI worker's browser that outlives its owner's stop, or cannot be r
   };
   const reruns: boolean[] = [];
   const rerunChecks: typeof h.rerun = async (input) => { reruns.push(input.browserUnavailable); return await h.rerun(input); };
-  const deps = h.deps(ownerStop, { rerunChecks, browser, platformRefusal: () => undefined, host: { platform: "linux", isRoot: false } });
+  const deps = h.deps(ownerStop, { rerunChecks, browser, platformRefusal: () => undefined, host: { platform: "linux", isRoot: false, linuxCgroupContainment: "verified" } });
 
   // Unreadable at the stop: not known to be stopped.
   readable = false;

@@ -89,6 +89,9 @@ const RAW_EXECUTION_ALLOWLIST: readonly RawExecutionRule[] = [
   { file: "shell-inventory.ts", container: "pwshExecutable", kinds: ["powershell-launcher"], reason: "looks up pwsh on PATH for the inventory" },
   { file: "shell-inventory.ts", container: "powerShellVersion", kinds: ["child-process-execFile"], reason: "bounded version probe of an installed PowerShell (pwsh as found on PATH) for the inventory, outside any run" },
   { file: "windows-job-process-host.ts", container: "processIsAlive", kinds: ["process-kill"], reason: "non-destructive signal-zero existence probe only" },
+  { file: "linux-cgroup-containment.mjs", container: "<module>", kinds: ["child-process-import"], reason: "Linux cgroup v2 active containment probe import only" },
+  { file: "linux-cgroup-containment.mjs", container: "signalLinuxCgroup", kinds: ["process-kill"], reason: "default process.kill reference used only for owned scope PIDs after unit and inode checks" },
+  { file: "linux-cgroup-containment.mjs", container: "probeLinuxCgroupContainment", kinds: ["child-process-spawn", "member-kill"], reason: "bounded systemd-run --user --scope active containment probe and cleanup of its own probe child" },
 ] as const;
 
 type AmbientEnvironmentRule = Readonly<{ file: string; container: string; reads: readonly string[]; reason: string }>;
@@ -125,6 +128,8 @@ const AMBIENT_ENVIRONMENT_ALLOWLIST: readonly AmbientEnvironmentRule[] = [
   { file: "shell-inventory.ts", container: "onPath", reads: ["process.env.PATH", "process.env.Path"], reason: "PATH, to find installed shells" },
   { file: "terminal-style.ts", container: "colorEnabled", reads: ["environment = process.env"], reason: "default for the environment it reads terminal color flags (NO_COLOR, FORCE_COLOR) from" },
   { file: "terminal-style.ts", container: "styleFor", reads: ["environment = process.env"], reason: "default for the environment it reads terminal color flags (NO_COLOR, FORCE_COLOR) from" },
+  { file: "linux-cgroup-containment.mjs", container: "resolveSystemdRunExecutable", reads: ["process.env.PATH"], reason: "PATH fallback when locating systemd-run outside /usr/bin and /bin, never from workload environment" },
+  { file: "linux-cgroup-containment.mjs", container: "systemdRunSpawnEnvironment", reads: ["process.env.DBUS_SESSION_BUS_ADDRESS", "process.env.XDG_RUNTIME_DIR"], reason: "host user-session systemd bus variables for systemd-run --user only, never workload environment" },
 ] as const;
 
 type Finding = Readonly<{

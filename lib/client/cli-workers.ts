@@ -319,6 +319,7 @@ const UNAVAILABLE_LABELS: Record<string, string> = {
   usage_limit: "Out of usage",
   executable_refused: "Path refused",
   job_containment_unavailable: "Can't run here",
+  cgroup_containment_unavailable: "Can't run here",
   cmd_shim_schema: "Needs the .exe",
   cmd_launch_unavailable: "Can't launch .cmd",
   cmd_argument_unsafe: "Can't launch .cmd",

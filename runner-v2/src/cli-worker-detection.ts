@@ -100,6 +100,7 @@ export type CliWorkerCheckCode =
   | "executable_refused"
   | "executable_unknown"
   | "job_containment_unavailable"
+  | "cgroup_containment_unavailable"
   | "cmd_shim_schema"
   | "cmd_launch_unavailable"
   | "cmd_argument_unsafe"
@@ -167,6 +168,12 @@ export interface CliWorkerDetectionOptions {
    * `verified` the check reports the CLI unavailable, launching nothing, and a Test is refused.
    */
   windowsJobContainment?: () => Promise<ProcessHostSemanticFact | undefined>;
+  /**
+   * The host's Linux cgroup v2 containment fact: on Linux a CLI runs only inside a verified transient cgroup v2
+   * scope (`systemd-run --user --scope` and `cgroup.kill`), because the process-group fallback cannot stop detached
+   * descendants. When it is not `verified`, the check reports the CLI unavailable without launching it and Tests are refused.
+   */
+  linuxCgroupContainment?: () => Promise<ProcessHostSemanticFact | undefined>;
   /** Test seams. */
   platform?: NodeJS.Platform;
   isRoot?: () => boolean;
@@ -334,6 +341,14 @@ export class CliWorkerDetection {
       // A fact of this host, not the CLI's login: `provider_unavailable` marks it unhealthy with a 5-minute cooldown
       // (CW4 checks again at each Build start and resume), never the 24 h cooldown of `authentication`.
       return unavailable("job_containment_unavailable", `This PC can't run ${name} as a worker: Windows did not pass AIBoard's check that a Job object holds a CLI and everything it starts.`, { executable }, "provider_unavailable");
+    }
+    if (this.platform === "linux" && (await this.options.linuxCgroupContainment?.()) !== "verified") {
+      return unavailable(
+        "cgroup_containment_unavailable",
+        `This Linux host can't run ${name} as a worker: AIBoard's cgroup v2 containment check (systemd-run --user --scope and cgroup.kill) did not pass here.`,
+        { executable },
+        "provider_unavailable",
+      );
     }
 
     if (executable.form === "cmd") {
@@ -564,7 +579,7 @@ export class CliWorkerDetection {
 
     // Outcomes the free checks already decide, without a launch.
     if (this.closing) throw new CliWorkerShutdownError();
-    if (check.status === "refused" || (check.code && check.code.startsWith("cmd_")) || check.code === "executable_refused" || check.code === "job_containment_unavailable")
+    if (check.status === "refused" || (check.code && check.code.startsWith("cmd_")) || check.code === "executable_refused" || check.code === "job_containment_unavailable" || check.code === "cgroup_containment_unavailable")
       throw new CliWorkerTestRefusedError(check);
     if (check.code === "not_installed") return await saved("not_installed", check.reason);
     if (check.code === "not_logged_in") return await saved("not_logged_in", check.reason);

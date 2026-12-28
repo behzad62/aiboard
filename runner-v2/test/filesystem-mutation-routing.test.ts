@@ -40,6 +40,9 @@ const privateOwners = new Set([
   // integration-manager.ts also writes its atomic baseline-sync journal under <state>/baseline-sync/<runSegment>.json
   // via exclusive temp + rename, and never touches the user project tree.
   "integration-manager.ts", "managed-process-record.ts",
+  // Reviewed 2026-12-28 (docs/runner-v2/filesystem-owner-review-2026-12-28-linux-cgroup.md): writes only literal "1"
+  // to /sys/fs/cgroup/.../aiboard-(workload|probe)-<hex>.scope/cgroup.kill after verifying unit name and kernel inode.
+  "linux-cgroup-containment.mjs",
   "managed-process-supervisor.mjs", "managed-process.ts", "native-build-factory.ts", "native-process-backend.ts",
   "oci-execution-isolation-provider.ts", "owned-fence-lock.mjs", "permission-store.ts", "plugin-loader.ts",
   "portable-process-channel.ts", "portable-process-child.mjs", "portable-process-protocol.mjs", "portable-process-supervisor.mjs",

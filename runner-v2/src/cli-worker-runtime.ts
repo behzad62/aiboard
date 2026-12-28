@@ -153,6 +153,8 @@ export interface CliWorkerHostFacts {
   windowsBatchArgv?: ProcessHostSemanticFact;
   /** Windows: CLI workers run only when this host's Job containment is verified. */
   jobContainment?: ProcessHostSemanticFact;
+  /** Linux: CLI workers run only when this host's cgroup v2 containment is verified. */
+  linuxCgroupContainment?: ProcessHostSemanticFact;
 }
 
 /**
@@ -896,6 +898,8 @@ function launchRefusal(host: CliWorkerHostFacts, providerId: CliWorkerProviderId
   if (host.isRoot && cliWorkerRootRefusal(providerId)) return { code: "cli_worker_root_refused" };
   // CW3's rule (§3.11): on Windows a CLI runs only inside a Job this host verified it can hold.
   if (host.platform === "win32" && host.jobContainment !== "verified") return { code: "job_containment_unverified" };
+  // On Linux a CLI runs only inside a cgroup v2 scope this host verified can contain detached descendants.
+  if (host.platform === "linux" && host.linuxCgroupContainment !== "verified") return { code: "cgroup_containment_unverified" };
   // The executable is gone, or the home names one AIBoard does not launch: the owner must fix the setup (§3.8).
   if (executable.status === "missing") return { type: "provider_failure", failure: cliExecutableMissingFailure(providerId) };
   if (executable.status === "refused") return { type: "provider_failure", failure: cliProviderFailure("authentication", executable.reason, Date.now()) };

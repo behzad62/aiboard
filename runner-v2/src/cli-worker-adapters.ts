@@ -48,25 +48,26 @@ import type { ProviderFailure } from "./provider-health.js";
 export type CliPlatform = "win32" | "linux" | "darwin";
 
 /**
- * Where each CLI may run as a worker in v1 (§3.11, CWD-10, CWD-11). CW3 reports these in the free checks and CW4
- * refuses them as crew rules; this table only states them. An OS not listed is refused: nothing was measured there.
+ * Where each CLI may run as a worker (§3.11, CWD-10, CWD-11). CW3 reports these in the free checks and CW4 refuses
+ * them as crew rules; this table only states them. An OS not listed is refused: nothing was measured there.
  *
  * Codex runs on Windows since its Job escape was traced and closed (§3.11c): Codex ran every command through the Store
  * pwsh it found by name on its PATH, and a packaged program an unpackaged process in the Job starts is created outside
  * the Job. R3 takes the WindowsApps folders off every managed child's PATH, so Codex falls to an unpackaged
  * PowerShell, and the Codex desktop app's own packaged codex.exe is refused (`resolveCliExecutable`).
+ *
+ * On Linux, all three CLIs run when the host verifies cgroup v2 containment (`systemd-run --user --scope` and
+ * `cgroup.kill`, gated in `cli-worker-detection.ts` and `cli-worker-runtime.ts`); hosts without it refuse them.
+ * macOS remains refused until measured.
  */
 export const CLI_WORKER_PLATFORM_REFUSALS: Readonly<Record<CliWorkerProviderId, Readonly<Partial<Record<CliPlatform, string>>>>> = Object.freeze({
   "codex-cli": Object.freeze({
-    linux: "Codex CLI workers are not available on Linux: Codex runs its commands outside the process group AIBoard can stop.",
-    darwin: "Codex CLI workers are not available on macOS: Codex's commands were not measured there, and on Linux they leave the process group AIBoard can stop.",
+    darwin: "Codex CLI workers are not available on macOS: Codex's commands were not measured there, and on POSIX without cgroup v2 containment they leave the process group AIBoard can stop.",
   }),
   "claude-code": Object.freeze({
-    linux: "Claude Code workers are not available on Linux: Claude Code runs its commands outside the process group AIBoard can stop.",
-    darwin: "Claude Code workers are not available on macOS: Claude Code's commands were not measured there, and on Linux they leave the process group AIBoard can stop.",
+    darwin: "Claude Code workers are not available on macOS: Claude Code's commands were not measured there, and on POSIX without cgroup v2 containment they leave the process group AIBoard can stop.",
   }),
   agy: Object.freeze({
-    linux: "agy workers are not available on Linux yet: whether agy's commands stay in the process group AIBoard can stop was not measured.",
     darwin: "agy workers are not available on macOS yet: whether agy's commands stay in the process group AIBoard can stop was not measured.",
   }),
 });
