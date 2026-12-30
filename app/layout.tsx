@@ -122,7 +122,7 @@ export default function RootLayout({
                 Remote
               </Link>
               <a href={`mailto:${SITE_CONTACT_EMAIL}`} className={footerLink}>
-                Contact
+                Support: {SITE_CONTACT_EMAIL}
               </a>
               <Link href="/terms" className={footerLink}>
                 Terms
